@@ -1,0 +1,16 @@
+{
+  "name": "atolye-design-studio",
+  "title": "Atölye",
+  "description": "YouTrack projeleri için ortak tasarım tuvali.",
+  "version": "0.1.0",
+  "minYouTrackVersion": "2026.2.0",
+  "widgets": [
+    {
+      "key": "studio",
+      "name": "Atölye",
+      "extensionPoint": "PROJECT_TAB",
+      "indexPath": "studio/index.html",
+      "permissions": ["READ_ISSUE"]
+    }
+  ]
+}

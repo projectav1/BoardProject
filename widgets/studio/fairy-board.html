@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1c1c1d">
+  <title data-tr="Ekran panosu · Atölye">Screen board · Atölye</title>
+  <link rel="stylesheet" href="fairy.css">
+  <link rel="stylesheet" href="fairy-board.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="fairy.html" id="board-editor">
+      <img class="brand-mark" src="byte_logo_white.png" alt="BYTE" width="78" height="23">
+      <span>Atölye</span>
+    </a>
+    <span class="separator" aria-hidden="true"></span>
+    <div class="top-context"><strong id="board-title"><span data-tr="Ekran panosu">Screen board</span></strong><span id="board-revision" class="muted"></span></div>
+    <div class="top-actions" aria-label="Board zoom" data-tr-aria-label="Pano yakınlaştırması">
+      <select class="language-select" id="language" aria-label="Language" data-tr-aria-label="Dil"><option value="en" lang="en" selected>English</option><option value="tr" lang="tr">Türkçe</option></select>
+      <button class="icon-button" id="board-out" type="button" aria-label="Zoom out" data-tr-aria-label="Uzaklaştır">−</button>
+      <select id="board-zoom" aria-label="Board zoom" data-tr-aria-label="Pano yakınlaştırması">
+        <option value="fit" data-tr="Genişliğe sığdır">Fit to width</option><option value=".5" data-tr="%50">50%</option><option value=".75" data-tr="%75">75%</option>
+        <option value="1" selected data-tr="%100">100%</option><option value="1.25" data-tr="%125">125%</option><option value="1.5" data-tr="%150">150%</option>
+        <option value="2" data-tr="%200">200%</option><option value="current" hidden></option>
+      </select>
+      <button class="icon-button" id="board-in" type="button" aria-label="Zoom in" data-tr-aria-label="Yakınlaştır">+</button>
+    </div>
+  </header>
+  <main class="screen-board">
+    <aside class="board-side">
+      <h1 data-tr="Ekran panosu">Screen board</h1>
+      <nav id="board-packages" aria-label="FairyGUI packages" data-tr-aria-label="FairyGUI paketleri"></nav>
+      <label class="search"><input id="board-search" type="search" aria-label="Search screens or groups" data-tr-aria-label="Ekran veya grup ara" placeholder="Search screens or groups…" data-tr-placeholder="Ekran veya grup ara…"></label>
+      <label class="board-filter" id="board-branch-field" hidden><span data-tr="Varyant">Branch</span><select id="board-branch"></select></label>
+      <label class="board-filter"><span data-tr="Gruba git">Jump to group</span><select id="board-group"><option value="" data-tr="Grup seç">Select a group</option></select></label>
+    </aside>
+    <section class="board-scroll" tabindex="0" aria-label="Grouped screens" data-tr-aria-label="Gruplanmış ekranlar" id="board-scroll">
+      <div id="board-groups" class="board-groups"></div>
+      <p id="board-status" class="board-status muted" role="status" data-tr="Ekranlar yükleniyor…">Loading screens…</p>
+    </section>
+  </main>
+  <script type="module" src="fairy-board.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1c1c1e">
+  <title>FairyGUI · Atölye</title>
+  <link rel="stylesheet" href="fairy.css">
+  <link rel="stylesheet" href="fairy-image-resource.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="index.html" aria-label="Return to the Atölye canvas" data-tr-aria-label="Atölye tuvaline dön">
+      <img class="brand-mark" src="byte_logo_white.png" alt="BYTE" width="78" height="23">
+      <span>Atölye</span>
+    </a>
+    <span class="separator" aria-hidden="true"></span>
+    <div class="top-context">
+      <button type="button" id="projects" class="bare" title="Show projects" data-tr-title="Projeleri göster" data-tr="Projeler">Projects</button>
+      <span data-icon="chevron-right"></span>
+      <span id="project-name">FairyGUI</span>
+    </div>
+    <div class="top-actions">
+      <select class="language-select" id="language" aria-label="Language" data-tr-aria-label="Dil"><option value="en" lang="en" selected>English</option><option value="tr" lang="tr">Türkçe</option></select>
+      <details class="active-people" id="active-people" hidden></details>
+      <a id="screen-board" class="button secondary" target="_blank" rel="opener" hidden data-tr="Ekran panosu">Screen board</a>
+      <button type="button" class="revision-label bare" id="revision" title="Return to current revision" data-tr-title="Güncel revizyona dön" hidden disabled></button>
+      <button type="button" id="settings" class="icon-button" aria-label="Project settings" data-tr-aria-label="Proje ayarları" title="Project settings" data-tr-title="Proje ayarları" data-icon="settings" hidden></button>
+      <button type="button" id="versions" class="icon-button" aria-label="Revision history" data-tr-aria-label="Revizyon geçmişi" title="Revision history" data-tr-title="Revizyon geçmişi" data-icon="history" hidden></button>
+      <button type="button" id="save" class="button secondary" hidden disabled><span data-icon="check"></span><span data-tr="Kaydet">Save</span></button>
+      <button type="button" id="download" class="button primary" hidden><span data-icon="download"></span><span data-tr="FairyGUI projesi">FairyGUI project</span></button>
+    </div>
+  </header>
+
+  <main class="projects-page" id="landing" aria-labelledby="projects-heading">
+    <div class="projects-content">
+      <div class="projects-heading">
+        <div><h1 id="projects-heading" data-tr="Projeler">Projects</h1><p data-tr="FairyGUI paketlerini aç ve ortak çalışma alanında düzenle.">Open FairyGUI packages and edit them in a shared workspace.</p></div>
+        <div class="project-actions">
+          <button type="button" id="import-resource" class="button secondary"><span data-icon="package"></span><span data-tr="Kaynak paketi aç">Open resource package</span></button>
+          <button type="button" id="import-folder" class="button primary"><span data-icon="folder"></span><span data-tr="Kaynak klasörü seç">Choose source folder</span></button>
+        </div>
+        <input id="folder-input" type="file" webkitdirectory multiple hidden>
+        <input id="resource-input" type="file" accept=".fairypackage" hidden>
+      </div>
+      <div id="project-cards" class="project-cards" aria-live="polite"></div>
+      <div class="progress" id="progress" hidden><progress id="progress-bar"></progress><span id="progress-label"></span></div>
+      <p id="start-error" class="error" role="status" hidden></p>
+    </div>
+  </main>
+
+  <main class="workspace" id="workspace" hidden>
+    <aside class="left-panel" id="left-panel" aria-label="Packages and hierarchy" data-tr-aria-label="Paketler ve hiyerarşi">
+      <section class="library-panel" id="packages-panel" aria-label="Packages" data-tr-aria-label="Paketler">
+        <div class="panel-heading sidebar-heading">
+          <div class="sidebar-tabs" id="library-tabs" role="group" aria-label="Package views" data-tr-aria-label="Paket görünümleri">
+            <button type="button" data-library-pane="library" aria-pressed="true" data-tr="Kütüphane">Library</button>
+            <button type="button" data-library-pane="favorites" aria-pressed="false" data-tr="Favoriler">Favorites</button>
+            <button type="button" data-library-pane="search" aria-pressed="false" data-tr="Ara">Search</button>
+          </div>
+          <button type="button" id="new-component" class="icon-button" aria-label="New component" data-tr-aria-label="Yeni bileşen" title="New component" data-tr-title="Yeni bileşen" data-icon="plus"></button>
+        </div>
+        <div class="library-filter">
+          <div class="library-query"><label class="search"><span data-icon="search"></span><input id="component-search" type="search" aria-label="Search packages" data-tr-aria-label="Paketlerde ara" placeholder="Search packages…" data-tr-placeholder="Paketlerde ara…"></label><span id="library-count" class="muted"></span></div>
+          <div class="library-selects">
+            <select id="package-filter" aria-label="Package filter" data-tr-aria-label="Paket filtresi"></select>
+            <select id="resource-kind" aria-label="Resource type" data-tr-aria-label="Kaynak türü"><option value="all" selected data-tr="Tüm kaynaklar">All resources</option><option value="component" data-tr="Bileşenler">Components</option><option value="image" data-tr="Görseller">Images</option></select>
+          </div>
+          <label class="inline library-view" id="library-view-field"><span data-tr="Görünüm">View</span><select id="library-view"><option value="flat" data-tr="Düz liste">Flat list</option><option value="tree" selected data-tr="Klasör ağacı">Folder tree</option></select></label>
+        </div>
+        <div id="component-list" class="component-list"></div>
+      </section>
+      <div id="packages-height" class="section-resize" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Packages panel height" data-tr-aria-label="Paketler paneli yüksekliği" aria-controls="packages-panel"></div>
+      <section class="hierarchy-panel" aria-label="Hierarchy and transitions" data-tr-aria-label="Hiyerarşi ve geçişler">
+        <div class="panel-heading sidebar-heading">
+          <div class="sidebar-tabs" id="hierarchy-tabs" role="group" aria-label="Hierarchy views" data-tr-aria-label="Hiyerarşi görünümleri">
+            <button type="button" data-object-pane="hierarchy" aria-pressed="true" data-tr="Hiyerarşi">Hierarchy</button>
+            <button type="button" data-object-pane="transitions" aria-pressed="false" data-tr="Geçişler">Transitions</button>
+          </div>
+          <button type="button" id="add-node" class="icon-button" aria-label="Add FairyGUI item" data-tr-aria-label="FairyGUI öğesi ekle" title="Add FairyGUI item" data-tr-title="FairyGUI öğesi ekle" data-icon="plus"></button>
+        </div>
+        <div class="library-filter" id="hierarchy-filter"><label class="search"><span data-icon="search"></span><input id="node-search" type="search" aria-label="Search hierarchy" data-tr-aria-label="Hiyerarşide ara" placeholder="Search items…" data-tr-placeholder="Öğe ara…"></label></div>
+        <div id="object-tree" class="object-tree"></div>
+        <details id="hierarchy-preview" class="hierarchy-preview" hidden>
+          <summary><span data-tr="Önizleme">Preview</span><output id="hierarchy-preview-size"></output></summary>
+          <svg id="hierarchy-preview-art" aria-hidden="true"><use href="#atolye-active-canvas"></use></svg>
+        </details>
+      </section>
+      <div id="library-resize" class="panel-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Left panel width" data-tr-aria-label="Sol panel genişliği" aria-controls="left-panel" aria-valuemin="185" aria-valuemax="480" aria-valuenow="264"></div>
+    </aside>
+
+    <section class="canvas-panel" aria-label="Component preview" data-tr-aria-label="Bileşen önizlemesi">
+      <div class="canvas-top">
+        <button type="button" id="library-toggle" class="icon-button panel-toggle" aria-label="Package and hierarchy panel" data-tr-aria-label="Paket ve hiyerarşi paneli" aria-controls="left-panel" aria-expanded="true" title="Package and hierarchy panel" data-tr-title="Paket ve hiyerarşi paneli" data-icon="panel-left"></button>
+        <button type="button" id="inspect-toggle" class="icon-button panel-toggle" aria-label="Properties panel" data-tr-aria-label="Özellikler paneli" aria-controls="right-panel" aria-expanded="true" title="Properties panel" data-tr-title="Özellikler paneli" data-icon="panel-right"></button>
+        <button type="button" id="component-back" class="icon-button" aria-label="Back to parent component" data-tr-aria-label="Üst bileşene dön" data-icon="back" hidden></button>
+        <span class="canvas-title" id="empty-component-title" data-tr="Bileşen seç">Select a component</span>
+        <nav class="component-tabs" id="component-tabs" aria-label="Open components" data-tr-aria-label="Açık bileşenler" hidden></nav>
+        <div class="canvas-tools">
+          <button type="button" id="move-tool" class="icon-button" aria-pressed="true" title="Move on canvas" data-tr-title="Tuvalde taşı" aria-label="Move on canvas" data-tr-aria-label="Tuvalde taşı" data-icon="move"></button>
+          <button type="button" id="alignment-guides" class="icon-button" title="Alignment guides" data-tr-title="Hizalama kılavuzları" aria-label="Alignment guides" data-tr-aria-label="Hizalama kılavuzları" aria-pressed="true" data-icon="align"></button>
+          <button type="button" id="undo" class="icon-button" title="Undo (Ctrl+Z)" data-tr-title="Geri al (Ctrl+Z)" aria-label="Undo" data-tr-aria-label="Geri al" aria-keyshortcuts="Control+Z Meta+Z" data-shortcut="Ctrl+Z" data-icon="undo" disabled></button>
+          <button type="button" id="redo" class="icon-button" title="Redo (Ctrl+Shift+Z)" data-tr-title="Yinele (Ctrl+Shift+Z)" aria-label="Redo" data-tr-aria-label="Yinele" aria-keyshortcuts="Control+Shift+Z Control+Y Meta+Shift+Z" data-icon="redo" disabled></button>
+          <button type="button" id="grid" class="icon-button" aria-label="Canvas grid" data-tr-aria-label="Tuval ızgarası" aria-pressed="true" title="Canvas grid" data-tr-title="Tuval ızgarası" data-icon="grid"></button>
+          <button type="button" id="fit" class="icon-button" aria-label="Fit to canvas" data-tr-aria-label="Tuvale sığdır" title="Fit to canvas" data-tr-title="Tuvale sığdır" data-icon="fit"></button>
+        </div>
+      </div>
+      <div class="preview-tools" id="preview-tools">
+        <select id="canvas-mode" aria-label="Canvas mode" data-tr-aria-label="Tuval kipi"><option value="edit" data-tr="Düzenleme">Edit</option><option value="preview" data-tr="Önizleme">Preview</option></select>
+        <button type="button" id="play-mode" class="button quiet" aria-pressed="false" disabled><span data-icon="play"></span><span id="play-mode-label" data-tr="Oynat">Play</span></button>
+        <div class="device-controls">
+          <label class="inline"><span data-tr="Profil">Device</span><select id="device"><option value="" data-tr="Bileşen ölçüsü">Component size</option></select></label>
+          <button type="button" id="device-prev" class="icon-button" aria-label="Previous device" data-tr-aria-label="Önceki cihaz" title="Previous device (Q, Alt+↑)" data-tr-title="Önceki cihaz (Q, Alt+↑)" aria-keyshortcuts="Q Alt+ArrowUp" aria-controls="device" data-shortcut="Q" data-icon="up" disabled></button>
+          <button type="button" id="device-next" class="icon-button" aria-label="Next device" data-tr-aria-label="Sonraki cihaz" title="Next device (E, Alt+↓)" data-tr-title="Sonraki cihaz (E, Alt+↓)" aria-keyshortcuts="E Alt+ArrowDown" aria-controls="device" data-shortcut="E" data-icon="down" disabled></button>
+        </div>
+        <label class="inline" id="branch-field" hidden><span data-tr="Varyant">Branch</span><select id="branch"></select></label>
+        <button type="button" id="safe-area" class="button quiet" disabled><span data-icon="fit"></span><span data-tr="Güvenli alan">Safe area</span></button>
+        <button type="button" id="preview-states" class="button quiet" aria-controls="states-strip" disabled><span data-icon="toggle"></span><span data-tr="Durumlar">States</span></button>
+        <button type="button" id="transitions" class="button quiet" disabled><span data-icon="play"></span><span data-tr="Geçişler">Transitions</span></button>
+      </div>
+      <div id="states-strip" class="preview-strip states-strip" role="group" aria-label="Controller states" data-tr-aria-label="Controller durumları" hidden></div>
+      <div id="preview-strip" class="preview-strip" hidden></div>
+      <div class="canvas-stage">
+        <div id="canvas-rail" class="canvas-rail" role="toolbar" aria-orientation="vertical" aria-label="Canvas tools" data-tr-aria-label="Tuval araçları" hidden>
+          <button type="button" class="icon-button" data-canvas-tool="select" aria-pressed="true" aria-controls="canvas-viewport" aria-label="Select" data-tr-aria-label="Seçim" title="Select" data-tr-title="Seçim" data-shortcut="Alt" data-icon="cursor"></button>
+          <button type="button" class="icon-button" data-canvas-tool="hand" aria-pressed="false" aria-controls="canvas-viewport" aria-label="Hand tool" data-tr-aria-label="El aracı" title="Hand tool (hold Space)" data-tr-title="El aracı (Boşluk tuşunu basılı tut)" data-icon="hand"></button>
+          <div id="canvas-create-tools" class="canvas-rail-section" role="group" aria-label="Create items" data-tr-aria-label="Öğe oluştur">
+            <button type="button" class="icon-button" data-create-tool="text" aria-label="Add text" data-tr-aria-label="Metin ekle" title="Add text" data-tr-title="Metin ekle" data-icon="text"></button>
+            <button type="button" class="icon-button" data-create-tool="richtext" aria-label="Add rich text" data-tr-aria-label="Zengin metin ekle" title="Add rich text" data-tr-title="Zengin metin ekle" data-icon="rich-text"></button>
+            <button type="button" class="icon-button" data-create-tool="inputtext" aria-label="Add text input" data-tr-aria-label="Metin girişi ekle" title="Add text input" data-tr-title="Metin girişi ekle" data-icon="input-text"></button>
+            <button type="button" class="icon-button" data-create-tool="graph" aria-label="Add shape" data-tr-aria-label="Şekil ekle" title="Add shape" data-tr-title="Şekil ekle" data-icon="shape"></button>
+            <button type="button" class="icon-button" data-create-tool="list" aria-label="Add list" data-tr-aria-label="Liste ekle" title="Add list" data-tr-title="Liste ekle" data-icon="list"></button>
+            <button type="button" class="icon-button" data-create-tool="image" aria-label="Add image" data-tr-aria-label="Görsel ekle" title="Add image" data-tr-title="Görsel ekle" data-icon="image"></button>
+            <button type="button" class="icon-button" data-create-tool="loader" aria-label="Add loader" data-tr-aria-label="Yükleyici ekle" title="Add loader" data-tr-title="Yükleyici ekle" data-icon="loader"></button>
+            <button type="button" class="icon-button" data-create-tool="loader3d" aria-label="Add 3D loader" data-tr-aria-label="3B yükleyici ekle" title="Add 3D loader" data-tr-title="3B yükleyici ekle" data-icon="cube"></button>
+          </div>
+          <div id="canvas-arrange-tools" class="canvas-arrange-tools">
+            <div class="canvas-rail-section" role="group" aria-label="Grouping" data-tr-aria-label="Gruplama">
+              <button type="button" class="icon-button" data-group-tool="group" aria-label="Group selection" data-tr-aria-label="Seçimi grupla" title="Group selection (Ctrl+G)" data-tr-title="Seçimi grupla (Ctrl+G)" data-icon="group"></button>
+              <button type="button" class="icon-button" data-group-tool="ungroup" aria-label="Ungroup selection" data-tr-aria-label="Grubu çöz" title="Ungroup selection (Ctrl+Shift+G)" data-tr-title="Grubu çöz (Ctrl+Shift+G)" data-icon="ungroup"></button>
+            </div>
+            <div class="canvas-rail-section" role="group" aria-label="Align and match size" data-tr-aria-label="Hizala ve boyut eşitle">
+              <button type="button" class="icon-button" data-arrange-tool="left" aria-label="Align left" data-tr-aria-label="Sola hizala" title="Align left" data-tr-title="Sola hizala" data-icon="align-left"></button>
+              <button type="button" class="icon-button" data-arrange-tool="center" aria-label="Center horizontally" data-tr-aria-label="Yatayda ortala" title="Center horizontally" data-tr-title="Yatayda ortala" data-icon="align-center"></button>
+              <button type="button" class="icon-button" data-arrange-tool="right" aria-label="Align right" data-tr-aria-label="Sağa hizala" title="Align right" data-tr-title="Sağa hizala" data-icon="align-right"></button>
+              <button type="button" class="icon-button" data-arrange-tool="top" aria-label="Align top" data-tr-aria-label="Üste hizala" title="Align top" data-tr-title="Üste hizala" data-icon="align-top"></button>
+              <button type="button" class="icon-button" data-arrange-tool="middle" aria-label="Center vertically" data-tr-aria-label="Dikeyde ortala" title="Center vertically" data-tr-title="Dikeyde ortala" data-icon="align-middle"></button>
+              <button type="button" class="icon-button" data-arrange-tool="bottom" aria-label="Align bottom" data-tr-aria-label="Alta hizala" title="Align bottom" data-tr-title="Alta hizala" data-icon="align-bottom"></button>
+              <button type="button" class="icon-button" data-arrange-tool="width" aria-label="Match width" data-tr-aria-label="Genişlikleri eşitle" title="Match width to the active item or container" data-tr-title="Genişliği etkin öğeye veya kapsayıcıya eşitle" data-icon="match-width"></button>
+              <button type="button" class="icon-button" data-arrange-tool="height" aria-label="Match height" data-tr-aria-label="Yükseklikleri eşitle" title="Match height to the active item or container" data-tr-title="Yüksekliği etkin öğeye veya kapsayıcıya eşitle" data-icon="match-height"></button>
+            </div>
+            <div class="canvas-rail-section" role="group" aria-label="Distribute and arrange" data-tr-aria-label="Dağıt ve düzenle">
+              <button type="button" class="icon-button" data-arrange-tool="rows" aria-label="Distribute vertically" data-tr-aria-label="Dikeyde eşit aralık bırak" title="Distribute vertically" data-tr-title="Dikeyde eşit aralık bırak" data-icon="distribute-rows"></button>
+              <button type="button" class="icon-button" data-arrange-tool="columns" aria-label="Distribute horizontally" data-tr-aria-label="Yatayda eşit aralık bırak" title="Distribute horizontally" data-tr-title="Yatayda eşit aralık bırak" data-icon="distribute-columns"></button>
+              <button type="button" class="icon-button" data-arrange-tool="grid" aria-label="Arrange in a grid" data-tr-aria-label="Izgara olarak diz" title="Arrange in a grid" data-tr-title="Izgara olarak diz" data-icon="arrange-grid"></button>
+            </div>
+          </div>
+        </div>
+        <div id="canvas-viewport" class="canvas-viewport has-grid" tabindex="0" aria-label="FairyGUI canvas" data-tr-aria-label="FairyGUI tuvali">
+          <div id="scene" class="scene"></div>
+          <div id="canvas-message" class="canvas-message" role="status"><span data-tr="Paketlerden bir bileşen seç.">Select a component from the package library.</span></div>
+        </div>
+        <aside id="shortcut-guide" class="shortcut-guide" aria-label="Studio shortcuts" data-tr-aria-label="Atölye kısayolları" hidden>
+          <dl>
+            <div><dt><kbd>Alt</kbd> + <span data-tr="tıkla">click</span></dt><dd data-tr="Bir alttaki katmanı seç">Select the next layer underneath</dd></div>
+            <div><dt><kbd>Q</kbd> / <kbd>E</kbd></dt><dd data-tr="Önceki veya sonraki cihaz">Previous or next device</dd></div>
+            <div><dt><kbd>Delete</kbd></dt><dd data-tr="Seçili öğeleri kaldır">Remove selected items</dd></div>
+            <div><dt><kbd>Ctrl+Z</kbd></dt><dd data-tr="Geri al">Undo</dd></div>
+            <div><dt><kbd>Enter</kbd></dt><dd data-tr="Seçili bileşenin şablonunu aç">Open the selected component template</dd></div>
+            <div><dt><kbd>&quot;</kbd></dt><dd data-tr="Bu ipuçlarını kapat">Hide these shortcuts</dd></div>
+          </dl>
+        </aside>
+      </div>
+      <footer class="canvas-footer">
+        <span id="canvas-size" class="canvas-size"></span>
+        <span id="status" role="status" aria-live="polite"></span>
+        <div class="zoom-tools" aria-label="Zoom" data-tr-aria-label="Yakınlaştırma">
+          <button type="button" id="zoom-out" class="icon-button" aria-label="Zoom out" data-tr-aria-label="Uzaklaştır" data-icon="minus"></button>
+          <select id="zoom-level" aria-label="Canvas zoom" data-tr-aria-label="Tuval yakınlaştırması">
+            <option value="fit" data-tr="Tuvale sığdır">Fit to canvas</option>
+            <option value=".1" data-tr="%10">10%</option><option value=".25" data-tr="%25">25%</option><option value=".5" data-tr="%50">50%</option>
+            <option value=".75" data-tr="%75">75%</option><option value="1" data-tr="%100">100%</option><option value="1.5" data-tr="%150">150%</option>
+            <option value="2" data-tr="%200">200%</option><option value="4" data-tr="%400">400%</option><option value="current" hidden></option>
+          </select>
+          <button type="button" id="zoom-in" class="icon-button" aria-label="Zoom in" data-tr-aria-label="Yakınlaştır" data-icon="plus"></button>
+        </div>
+      </footer>
+    </section>
+
+    <aside class="right-panel" id="right-panel" aria-label="Properties" data-tr-aria-label="Özellikler">
+      <nav class="tabs" aria-label="Properties panel" data-tr-aria-label="Özellik paneli">
+        <button type="button" id="properties-tab" aria-pressed="true" data-tr="Özellikler">Properties</button>
+        <button type="button" id="validation-tab" aria-pressed="false"><span data-tr="Denetim">Validation</span> <span id="warning-count" hidden></span></button>
+      </nav>
+      <div id="inspector" class="inspector"></div>
+      <div id="inspector-resize" class="panel-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Right panel width" data-tr-aria-label="Sağ panel genişliği" aria-controls="right-panel" aria-valuemin="185" aria-valuemax="480" aria-valuenow="294"></div>
+    </aside>
+  </main>
+
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <header class="dialog-header"><h2 id="dialog-title"></h2><button type="button" id="dialog-close" class="icon-button" aria-label="Close" data-tr-aria-label="Kapat" data-icon="close"></button></header>
+    <div id="dialog-body" class="dialog-body"></div>
+  </dialog>
+  <script type="module" src="fairy-editor.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,457 @@
+const csv = (value) => value ? value.split(",") : [];
+const round = (value, digits) => Number(value.toFixed(digits));
+
+export function alignmentGuides(bounds, offset, targets, tolerance) {
+  const adjusted = offset.slice();
+  const best = [null, null];
+  const edges = (box, axis) => [box[axis], (box[axis] + box[axis + 2]) / 2, box[axis + 2]];
+  for (const axis of [0, 1]) {
+    const own = edges(bounds, axis);
+    for (const target of targets) {
+      const candidates = edges(target, axis);
+      for (const [i, origin] of own.entries()) {
+        for (const [j, position] of candidates.entries()) {
+          if ((i === 1) !== (j === 1)) continue;
+          const delta = position - origin - offset[axis];
+          if (Math.abs(delta) > tolerance || best[axis] && Math.abs(delta) >= Math.abs(best[axis].delta)) continue;
+          best[axis] = { delta, position, target };
+        }
+      }
+    }
+    if (best[axis]) adjusted[axis] += best[axis].delta;
+  }
+  const lines = [];
+  for (const [axis, guide] of best.entries()) {
+    if (!guide) continue;
+    const cross = 1 - axis;
+    const start = Math.min(bounds[cross] + adjusted[cross], guide.target[cross]);
+    const end = Math.max(bounds[cross + 2] + adjusted[cross], guide.target[cross + 2]);
+    lines.push(axis === 0 ? [guide.position, start, guide.position, end] : [start, guide.position, end, guide.position]);
+  }
+  return { offset: adjusted, lines };
+}
+
+export function movePositions(root, node, offset, controllers, viewSize, locked = () => false, includeMembers = true) {
+  const entries = root.children.find((entry) => entry.tag === "displayList")?.children ?? [];
+  const pages = new Map(controllers.map(({ name, selected }) => [name, selected]));
+  const authoredSize = csv(root.attrs?.size);
+  const sourceSize = [800, 600].map((fallback, axis) => {
+    const extent = Number(authoredSize[axis]);
+    return authoredSize[axis] !== "" && Number.isFinite(extent) ? Math.min(1e6, Math.max(1, extent)) : fallback;
+  });
+  const hasPosition = (value) => typeof value === "string" && value !== "" && value !== "-";
+  const edits = [];
+  const visited = new Set();
+  function move(entry) {
+    if (visited.has(entry.key) || locked(entry)) return;
+    visited.add(entry.key);
+    const gear = entry.children.findLast(({ tag, attrs }) => tag === "gearXY" && pages.has(attrs.controller));
+    const gearPages = csv(gear?.attrs.pages);
+    const values = gear?.attrs.values?.split("|") ?? [];
+    const page = gear && pages.get(gear.attrs.controller);
+    const index = gearPages.indexOf(page);
+    const stored = [values[index], gear?.attrs.default].find(hasPosition);
+    const coordinates = csv(stored ?? (entry.attrs.xy || "0,0"));
+    if (coordinates.length >= 2 && coordinates.slice(0, 2).every((value) => value !== "" && Number.isFinite(+value))) {
+      const next = offset.map((delta, axis) => round(+coordinates[axis] + delta, 2));
+      if (gear && page) {
+        const tail = coordinates.slice(2);
+        if (["true", "1"].includes(gear.attrs.positionsInPercent) && viewSize.every((size) => size > 0)) {
+          const completePair = stored !== undefined && tail.length >= 2 &&
+            tail.slice(0, 2).every((value) => value !== "" && Number.isFinite(Number(value)));
+          for (let axis = 0; axis < 2; axis++) {
+            // The recorded position comes from the source canvas; the drag delta comes from the preview.
+            const ratio = completePair ? Number(tail[axis]) : +coordinates[axis] / sourceSize[axis];
+            const change = offset[axis] / viewSize[axis];
+            next[axis] = change === 0 ? coordinates[axis] : round(+coordinates[axis] + change * sourceSize[axis], 2);
+            if (!completePair || change !== 0) tail[axis] = round(ratio + change, 8);
+          }
+        }
+        while (values.length < gearPages.length) values.push(gear.attrs.default ?? "-");
+        if (index < 0) {
+          gearPages.push(page);
+          values.push([...next, ...tail].join(","));
+          edits.push({ key: gear.key, attribute: "pages", value: gearPages.join(",") });
+        } else values[index] = [...next, ...tail].join(",");
+        edits.push({ key: gear.key, attribute: "values", value: values.join("|") });
+      } else edits.push({ key: entry.key, attribute: "xy", value: next.join(",") });
+    }
+    if (includeMembers && entry.tag === "group" && entry.attrs.id) {
+      for (const member of entries) if (member.attrs.group === entry.attrs.id) move(member);
+    }
+  }
+  move(node);
+  return edits;
+}
+
+const alignment = new Map([
+  ["left", [0, 0]], ["center", [0, .5]], ["right", [0, 1]],
+  ["top", [1, 0]], ["middle", [1, .5]], ["bottom", [1, 1]],
+]);
+const boxValues = ({ x, y, width, height }) => [x, y, width, height];
+const layoutBox = (item) => boxValues(item.layoutBounds ?? item.bounds);
+
+function gridTracks(boxes, axis) {
+  const span = axis + 2;
+  const tracks = [];
+  const ordered = boxes.slice().sort((a, b) => a.box[axis] - b.box[axis] || a.box[1 - axis] - b.box[1 - axis]);
+  for (const item of ordered) {
+    const track = tracks.at(-1);
+    const reference = track?.[0].box;
+    if (reference) {
+      const offset = item.box[axis] - reference[axis];
+      const sizeDifference = item.box[span] - reference[span];
+      const tolerance = Math.max(.5, Math.min(12, Math.min(item.box[span], reference[span]) / 5));
+      const closestEdge = Math.min(Math.abs(offset), Math.abs(offset + sizeDifference / 2), Math.abs(offset + sizeDifference));
+      if (closestEdge <= tolerance) {
+        track.push(item);
+        continue;
+      }
+    }
+    tracks.push([item]);
+  }
+  return tracks;
+}
+
+function gridRows(boxes) {
+  return gridTracks(boxes, 1).map((row) => row.sort((a, b) => a.box[0] - b.box[0]));
+}
+
+function trackGaps(tracks, axis) {
+  const bounds = tracks.map((track) => ({
+    start: Math.min(...track.map(({ box }) => box[axis])),
+    end: Math.max(...track.map(({ box }) => box[axis] + box[axis + 2])),
+  }));
+  return bounds.slice(1).map(({ start }, index) => start - bounds[index].end);
+}
+
+export function measureGrid(items) {
+  const boxes = items.map((item) => ({ key: item.key, box: layoutBox(item) }));
+  const rows = gridRows(boxes);
+  const columns = Math.max(1, ...rows.map((row) => row.length));
+  const columnTracks = gridTracks(boxes, 0);
+  const measuredColumns = columns === columnTracks.length ? trackGaps(columnTracks, 0) :
+    rows.flatMap((row) => trackGaps(row.map((item) => [item]), 0));
+  const mean = (gaps) => gaps.length ? round(gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length, 2) : 0;
+  return { columns, columnGap: mean(measuredColumns), rowGap: mean(trackGaps(rows, 1)) };
+}
+
+export function resizeFromHandle(size, direction, offset, keepAspect, pivot) {
+  const fixed = direction.map((side, axis) => pivot?.[axis] ?? (1 - side) / 2);
+  let extent = size.map((value, axis) => {
+    const side = direction[axis];
+    if (!side) return value;
+    const distance = (1 + side) / 2 - fixed[axis];
+    const change = offset[axis] / (Math.abs(distance) < .000001 ? side : distance);
+    return round(Math.max(.01, value + change), 2);
+  });
+  if (keepAspect) {
+    const ratios = extent.map((value, axis) => value / size[axis]);
+    const dominant = Math.abs(ratios[0] - 1) >= Math.abs(ratios[1] - 1) ? ratios[0] : ratios[1];
+    const factor = Math.max(dominant, .01 / Math.min(...size));
+    extent = size.map((value) => round(value * factor, 2));
+  }
+  return { extent, fixed, origin: size.map((value, axis) => (value - extent[axis]) * fixed[axis]) };
+}
+
+export function resizeAnchorDelta(before, after, fixed) {
+  const point = ({ bounds, editTransform }) => {
+    const [a, b, c, d, x, y] = editTransform.matrix;
+    const u = bounds.width * fixed[0], v = bounds.height * fixed[1];
+    return [a * u + c * v + x, b * u + d * v + y];
+  };
+  const start = point(before);
+  const end = point(after);
+  const [x, y] = start.map((axis, index) => axis - end[index]);
+  const [a, b, c, d] = after.editTransform.owner;
+  const determinant = a * d - b * c;
+  if (Math.abs(determinant) < 1e-9) return [0, 0];
+  return [(d * x - c * y) / determinant, (a * y - b * x) / determinant]
+    .map((offset, axis) => offset / (after.editTransform.placement[axis] || 1));
+}
+
+const maxOffset = (values) => values.reduce((largest, value) => Math.max(largest, Math.abs(value)), 0);
+const dot = (left, right) => left.reduce((sum, value, index) => sum + value * right[index], 0);
+const addOffset = (base, offset, scale) => base.map((value, index) => value + scale * offset[index]);
+
+export async function solveCanvasMove(initial, expected, measure) {
+  if (!initial.length || initial.length !== expected.length ||
+      initial.some((value) => !Number.isFinite(value)) || expected.some((value) => !Number.isFinite(value))) return null;
+
+  const tolerance = .02;
+  let best;
+  async function sample(deltas) {
+    const result = await measure(deltas);
+    if (result?.points?.length !== expected.length || result.points.some((value) => !Number.isFinite(value))) return null;
+    const residual = expected.map((point, index) => point - result.points[index]);
+    const candidate = { points: result.points, changes: result.changes, error: maxOffset(residual) };
+    const score = dot(residual, residual);
+    const state = { candidate, residual, score, deltas };
+    if (!best || candidate.error < best.candidate.error ||
+        candidate.error === best.candidate.error && score < best.score) best = state;
+    return state;
+  }
+
+  const start = await sample(initial.slice());
+  if (!start) return null;
+  const step = Math.min(32, Math.max(8, maxOffset(initial) * .02));
+  const limit = Math.max(32, 8 * (maxOffset(initial) + start.candidate.error));
+  for (let pass = 0; pass < 2 && best.candidate.error > tolerance; pass++) {
+    const origin = best;
+    const basis = [];
+    let residual = origin.residual;
+    let correction = initial.map(() => 0);
+    const axes = initial.length <= 8 ? Array.from(initial.keys()).sort((a, b) => Math.abs(residual[b]) - Math.abs(residual[a])) : null;
+    const probes = axes?.length ?? (pass === 0 ? 6 : 3);
+
+    for (let index = 0; index < probes; index++) {
+      const residualScale = maxOffset(residual);
+      if (residualScale <= tolerance / 2) break;
+      // Large selections probe the remaining error directions to bound the number of layout passes.
+      let input = axes ? initial.map((_, axis) => Number(axis === axes[index])) : residual.map((value) => value / residualScale);
+      const result = await sample(addOffset(origin.deltas, input, step));
+      if (!result) return null;
+      if (best.candidate.error <= tolerance) return best.candidate;
+      let output = result.candidate.points.map((point, axis) => (point - origin.candidate.points[axis]) / step);
+      const response = dot(output, output);
+
+      // Orthogonalize the measured displacement and its matching source delta together.
+      for (const previous of basis) {
+        const overlap = dot(output, previous.output) / previous.length;
+        output = addOffset(output, previous.output, -overlap);
+        input = addOffset(input, previous.input, -overlap);
+      }
+      const length = dot(output, output);
+      if (length <= Math.max(1e-14, response * 1e-8)) {
+        if (!axes) break;
+        continue;
+      }
+      basis.push({ input, output, length });
+      const amount = dot(residual, output) / length;
+      correction = addOffset(correction, input, amount);
+      residual = addOffset(residual, output, -amount);
+    }
+
+    const magnitude = maxOffset(correction);
+    if (magnitude > .0001 && Number.isFinite(magnitude)) {
+      const scale = Math.min(1, limit / magnitude);
+      const result = await sample(addOffset(origin.deltas, correction, scale));
+      if (!result) return null;
+      if (result.candidate.error > origin.candidate.error && !await sample(addOffset(origin.deltas, correction, scale / 2))) return null;
+    }
+    if (best === origin) break;
+  }
+  return best.candidate;
+}
+
+export function arrangementTargets(command, items, containerSize, activeKey, grid) {
+  if (!items.length) return [];
+  const boxes = items.map((item) => ({ key: item.key, box: layoutBox(item) }));
+  const origin = [0, 1].map((axis) => Math.min(...boxes.map(({ box }) => box[axis])));
+  const end = [0, 1].map((axis) => Math.max(...boxes.map(({ box }) => box[axis] + box[axis + 2])));
+  const aligned = alignment.get(command);
+  if (aligned) {
+    const [axis, side] = aligned;
+    const edge = boxes.length === 1 ? containerSize[axis] * side : origin[axis] + (end[axis] - origin[axis]) * side;
+    return boxes.map(({ key, box }) => ({ key, axis, delta: edge - box[axis] - box[axis + 2] * side }));
+  }
+  if (command === "width" || command === "height") {
+    const axis = command === "width" ? 0 : 1;
+    const reference = boxes.find(({ key }) => key === activeKey) ?? boxes.at(-1);
+    const size = boxes.length === 1 ? containerSize[axis] : reference.box[axis + 2];
+    return boxes.map(({ key }) => ({ key, axis, size }));
+  }
+  if (command === "rows" || command === "columns") {
+    if (boxes.length < 3) return [];
+    const axis = command === "rows" ? 1 : 0;
+    const ordered = boxes.slice().sort((a, b) => a.box[axis] - b.box[axis]);
+    const last = ordered.at(-1).box;
+    const totalSize = ordered.reduce((sum, { box }) => sum + box[axis + 2], 0);
+    let start = ordered[0].box[axis];
+    const gap = (last[axis] + last[axis + 2] - start - totalSize) / (ordered.length - 1);
+    return ordered.map(({ key, box }) => {
+      const delta = start - box[axis];
+      start += box[axis + 2] + gap;
+      return { key, axis, delta };
+    });
+  }
+  if (command !== "grid" || !grid || boxes.length < 2) return [];
+  const columns = Math.min(boxes.length, Math.max(1, Math.trunc(grid.columns)));
+  const ordered = gridRows(boxes).flat();
+  const cellWidths = Array(columns).fill(0);
+  const cellHeights = Array(Math.ceil(ordered.length / columns)).fill(0);
+  for (const [index, { box }] of ordered.entries()) {
+    const column = index % columns, row = Math.floor(index / columns);
+    cellWidths[column] = Math.max(cellWidths[column], box[2]);
+    cellHeights[row] = Math.max(cellHeights[row], box[3]);
+  }
+  const offsets = (extents, gap, start) => extents.map((extent) => {
+    const position = start;
+    start += extent + gap;
+    return position;
+  });
+  const xs = offsets(cellWidths, grid.columnGap, origin[0]);
+  const ys = offsets(cellHeights, grid.rowGap, origin[1]);
+  return ordered.flatMap(({ key, box }, index) => [
+    { key, axis: 0, delta: xs[index % columns] - box[0] },
+    { key, axis: 1, delta: ys[Math.floor(index / columns)] - box[1] },
+  ]);
+}
+
+function pageGear(node, tag, pages) {
+  const gear = node.children.findLast((child) => child.tag === tag && pages.has(child.attrs.controller));
+  const page = gear && pages.get(gear.attrs.controller);
+  return page != null && page !== "" ? { gear, page } : null;
+}
+
+function limitedExtent(node, axis, extent) {
+  const limits = csv(node.attrs.restrictSize).map(Number);
+  const minimum = Math.max(0, limits[axis * 2] || 0);
+  const maximum = limits[axis * 2 + 1] > 0 ? limits[axis * 2 + 1] : Infinity;
+  return round(Math.max(minimum, Math.min(maximum, extent)), 2);
+}
+
+function resizeSource(node, next, fallback, state) {
+  const authored = csv(node.attrs.size);
+  const { gear, page } = state ?? {};
+  const pages = csv(gear?.attrs.pages);
+  const values = gear?.attrs.values?.split("|") ?? [];
+  const index = pages.indexOf(page);
+  const value = [values[index], gear?.attrs.default].find((candidate) => candidate && candidate !== "-");
+  const parts = csv(value);
+  const tuple = [0, 1].map((axis) => parts[axis] ?? authored[axis] ?? fallback[axis]);
+  let changed = false;
+  for (const [axis, extent] of next.entries()) {
+    if (extent === undefined || Math.abs(Number(tuple[axis]) - extent) < .005) continue;
+    tuple[axis] = extent;
+    changed = true;
+  }
+  if (!changed) return [];
+  if (!gear) return [{ key: node.key, attribute: "size", value: tuple.join(",") }];
+  const scale = csv(node.attrs.scale);
+  tuple.push(parts[2] ?? scale[0] ?? 1, parts[3] ?? scale[1] ?? 1, ...parts.slice(4));
+  while (values.length < pages.length) values.push(gear.attrs.default ?? "-");
+  const edits = [];
+  if (index < 0) {
+    values.splice(pages.length, 0, tuple.join(","));
+    pages.push(page);
+    edits.push({ key: gear.key, attribute: "pages", value: pages.join(",") });
+  } else values[index] = tuple.join(",");
+  edits.push({ key: gear.key, attribute: "values", value: values.join("|") });
+  return edits;
+}
+
+const edges = [new Set(["left", "center", "right"]), new Set(["top", "middle", "bottom"])];
+
+export function arrangementEdits(root, targets, elements, controllers, sourceSize, viewSize, isLocked = () => false) {
+  const nodes = root.children.find((node) => node.tag === "displayList")?.children ?? [];
+  const metadata = new Map(elements.map((item) => [item.key, item]));
+  const nodesById = new Map(nodes.filter(({ attrs }) => attrs.id).map((node) => [node.attrs.id, node]));
+  const pages = new Map(controllers.map(({ name, selected }) => [name, selected]));
+  const available = new Map(nodes.filter((node) => !isLocked(node) && metadata.has(node.key)).map((node) => [node.key, node]));
+  const positions = new Map();
+  const sizes = [new Map(), new Map()];
+  function move(key, axis, delta, visited = new Set()) {
+    const node = available.get(key);
+    if (!node || visited.has(key)) return;
+    visited.add(key);
+    if (!positions.has(key)) positions.set(key, [undefined, undefined]);
+    positions.get(key)[axis] = delta;
+    if (node.tag === "group" && node.attrs.id) for (const child of nodes) {
+      if (child.attrs.group === node.attrs.id) move(child.key, axis, delta, visited);
+    }
+  }
+  for (const target of targets) {
+    if (target.delta != null) move(target.key, target.axis, target.delta);
+    else if (available.has(target.key)) sizes[target.axis].set(target.key, target.size);
+  }
+  const ownerSource = [0, 0, ...sourceSize], owner = [0, 0, ...viewSize];
+  function relationTarget(relation) {
+    if (!relation.attrs.target) return { layout: owner, source: ownerSource };
+    const node = nodesById.get(relation.attrs.target);
+    const item = metadata.get(node?.key);
+    if (item) return { node, layout: layoutBox(item), source: boxValues(item.sourceBounds ?? item.bounds) };
+    return null;
+  }
+  const solved = [new Map(), new Map()];
+  function solveMove(node, axis, visiting = new Set()) {
+    if (solved[axis].has(node.key)) return solved[axis].get(node.key);
+    if (visiting.has(node.key)) return { source: 0, layout: 0 };
+    visiting.add(node.key);
+    const gear = pageGear(node, "gearXY", pages);
+    let gain = 1, incoming = 0;
+    if (!["true", "1"].includes(gear?.gear.attrs.positionsInPercent)) for (const relation of node.children.filter((entry) => entry.tag === "relation")) {
+      const target = relationTarget(relation);
+      if (!target) continue;
+      const pairs = csv(relation.attrs.sidePair).filter((rule) => {
+        const [side, linked = side] = rule.toLowerCase().replace(/%$/, "").split("-");
+        return edges[axis].has(side) && edges[axis].has(linked);
+      });
+      if (!pairs.length) continue;
+      const shift = target.node ? solveMove(target.node, axis, visiting) : { source: 0, layout: 0 };
+      for (const pair of pairs) {
+        const factor = pair.endsWith("%") && target.source[axis + 2] > 0 ? target.layout[axis + 2] / target.source[axis + 2] : 1;
+        incoming = incoming * factor + shift.layout - shift.source * factor;
+        gain *= factor;
+      }
+    }
+    const requested = positions.get(node.key)?.[axis];
+    const saved = requested !== undefined && Math.abs(gain) > 1e-9 ? (requested - incoming) / gain : 0;
+    const result = { saved, source: gear ? 0 : saved, layout: incoming + saved * gain };
+    visiting.delete(node.key);
+    solved[axis].set(node.key, result);
+    return result;
+  }
+  const edits = [];
+  for (const key of positions.keys()) {
+    const node = available.get(key);
+    const offset = [0, 1].map((axis) => solveMove(node, axis).saved);
+    if (offset.some((value) => Math.abs(value) >= .005)) edits.push(...movePositions(root, node, offset, controllers, viewSize, isLocked, false));
+  }
+  const solvedSizes = [new Map(), new Map()];
+  function solveSize(node, axis, visiting = new Set()) {
+    const { key } = node;
+    if (solvedSizes[axis].has(key)) return solvedSizes[axis].get(key);
+    const item = metadata.get(key);
+    const initial = { source: boxValues(item.sourceBounds ?? item.bounds)[axis + 2], layout: layoutBox(item)[axis + 2] };
+    if (visiting.has(key)) return initial;
+    visiting.add(key);
+    const original = { gain: 1, bias: 0 };
+    const next = { gain: 1, bias: 0 };
+    const dimension = axis === 0 ? "width" : "height";
+    for (const relation of node.children.filter((entry) => entry.tag === "relation")) {
+      const target = relationTarget(relation);
+      if (!target) continue;
+      const pairs = csv(relation.attrs.sidePair).filter((pair) => pair.replace(/%$/, "") === dimension || pair.replace(/%$/, "") === dimension + "-" + dimension);
+      if (!pairs.length) continue;
+      const initialTarget = { source: target.source[axis + 2], layout: target.layout[axis + 2] };
+      const nextTarget = target.node ? solveSize(target.node, axis, visiting) : initialTarget;
+      for (const pair of pairs) for (const [geometry, result] of [[initialTarget, original], [nextTarget, next]]) {
+        if (pair.endsWith("%") && geometry.source > 0) {
+          const factor = geometry.layout / geometry.source;
+          result.gain *= factor;
+          result.bias *= factor;
+        } else result.bias += geometry.layout - geometry.source;
+      }
+    }
+    const size = sizes[axis].get(key);
+    const state = pageGear(node, "gearSize", pages);
+    const raw = (initial.layout - original.bias) / (original.gain || 1);
+    const requested = size !== undefined && Math.abs(next.gain) > 1e-9;
+    const saved = requested ? limitedExtent(node, axis, (size - next.bias) / next.gain) : raw;
+    const result = { saved, state, source: requested && !state ? saved : initial.source, layout: next.gain * saved + next.bias };
+    visiting.delete(key);
+    solvedSizes[axis].set(key, result);
+    return result;
+  }
+  const resizedKeys = new Set([...sizes[0].keys(), ...sizes[1].keys()]);
+  for (const key of resizedKeys) {
+    const node = available.get(key);
+    const item = metadata.get(key);
+    const fallback = boxValues(item.sourceBounds ?? item.bounds).slice(2);
+    const axes = sizes.map((targets, axis) => targets.has(key) ? solveSize(node, axis) : undefined);
+    const state = axes.find(Boolean)?.state;
+    edits.push(...resizeSource(node, axes.map((axis) => axis?.saved), fallback, state));
+  }
+  return edits;
+}

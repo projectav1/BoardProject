@@ -1,0 +1,550 @@
+import { imageSize, withinImagePreviewLimit } from "./fairy-image-binary.mjs";
+import { locale, t } from "./fairy-i18n.mjs";
+
+const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
+const integer = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
+const fileSize = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+const percentage = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 0 });
+
+function fetchResource(url, options) {
+  const headers = new Headers(options?.headers);
+  headers.set("Accept-Language", locale);
+  return fetch(url, { ...options, headers });
+}
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function button(text, className, action) {
+  const node = element("button", "button " + className, text);
+  node.type = "button";
+  node.addEventListener("click", action);
+  return node;
+}
+
+function radios(name, label, values, change) {
+  const group = element("div", "fairy-image-choice");
+  group.setAttribute("role", "radiogroup");
+  group.setAttribute("aria-label", label);
+  const inputs = values.map(([value, title]) => {
+    const option = element("label");
+    const field = element("input");
+    Object.assign(field, { type: "radio", name, value });
+    field.addEventListener("change", () => field.checked && change(value));
+    option.append(field, element("span", "", title));
+    group.append(option);
+    return field;
+  });
+  return { group, inputs };
+}
+
+function select(options, value) {
+  const node = element("select");
+  for (const [key, title] of options) {
+    const option = element("option", "", title);
+    option.value = key;
+    node.append(option);
+  }
+  if (!options.some(([key]) => key === value)) {
+    const option = element("option", "", value);
+    option.value = value;
+    node.append(option);
+  }
+  node.value = value;
+  return node;
+}
+
+function line(label, control, className = "") {
+  const item = element(control.tagName === "DIV" ? "div" : "label", "fairy-image-field " + className);
+  item.append(element("span", "", label), control);
+  return item;
+}
+
+function bytesLabel(bytes) {
+  if (bytes < 1024) return integer.format(bytes) + " B";
+  const megabytes = bytes >= 1024 ** 2;
+  return fileSize.format(bytes / (megabytes ? 1024 ** 2 : 1024)) +
+    (megabytes ? " MiB" : " KiB");
+}
+
+function numericalInput(label, min, max) {
+  const input = element("input");
+  input.type = "number";
+  input.min = String(min);
+  input.max = String(max);
+  input.step = "1";
+  input.setAttribute("aria-label", label);
+  return input;
+}
+
+export function visibleAlphaBounds(pixels, width, height) {
+  let left = width, top = height, right = -1, bottom = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (pixels[(y * width + x) * 4 + 3] === 0) continue;
+      if (x < left) left = x;
+      if (x > right) right = x;
+      if (y < top) top = y;
+      bottom = y;
+    }
+  }
+  return right < 0 ? null : [left, top, right - left + 1, bottom - top + 1];
+}
+
+function adjustedSlice(grid, [left, top, width, height]) {
+  const x = Math.max(0, grid[0] - left);
+  const y = Math.max(0, grid[1] - top);
+  const right = Math.min(width, grid[0] + grid[2] - left);
+  const bottom = Math.min(height, grid[1] + grid[3] - top);
+  return right > x && bottom > y ? [x, y, right - x, bottom - y] : null;
+}
+
+export async function openImageResource({ resource, assetUrl, workspaceId, revision, readOnly = false, request = fetchResource, onSaved }) {
+  if (resource?.kind !== "image" || !workspaceId) return;
+  const endpoint = "/api/workspaces/" + encodeURIComponent(workspaceId) + "/image-resource?" +
+    new URLSearchParams({ path: resource.path });
+  let info;
+  let image;
+  let blob;
+  let previewUrl;
+  let replacement;
+  let retry;
+  let closed = false;
+  let busy = false;
+  let loading = true;
+  let zoom = "fit";
+  const initialRequest = new AbortController();
+
+  const dialog = element("dialog", "fairy-image-dialog");
+  dialog.setAttribute("aria-labelledby", "fairy-image-title");
+  const title = element("h2", "", resource.name);
+  title.id = "fairy-image-title";
+  dialog.append(title);
+
+  const layout = element("div", "fairy-image-layout");
+  const preview = element("section", "fairy-image-preview");
+  const viewport = element("div", "fairy-image-viewport");
+  viewport.tabIndex = 0;
+  viewport.setAttribute("aria-label", t("Görsel önizlemesi", "Image preview"));
+  const content = element("div", "fairy-image-content");
+  const art = element("div", "fairy-image-art");
+  art.hidden = true;
+  const guides = element("span", "fairy-image-guides");
+  guides.hidden = true;
+  guides.setAttribute("aria-hidden", "true");
+  art.append(guides);
+  const notice = element("p", "fairy-image-notice", t("Görsel yükleniyor…", "Loading image…"));
+  content.append(art, notice);
+  viewport.append(content);
+  const zoomControl = radios("fairy-image-zoom", t("Önizleme yakınlaştırması", "Preview zoom"), [
+    ["fit", t("Sığdır", "Fit")], ...[1, 2, 4].map((value) => [String(value), percentage.format(value)])
+  ], (value) => { zoom = value; paint(); });
+  zoomControl.inputs[0].checked = true;
+  preview.append(viewport, zoomControl.group);
+
+  const form = element("fieldset", "fairy-image-settings");
+  form.setAttribute("aria-label", t("Kaynak ayarları", "Resource settings"));
+  const imageDimensions = element("div", "fairy-image-measures");
+  const width = element("output", "", "—");
+  const height = element("output", "", "—");
+  const size = element("output", "", "—");
+  const sizeField = element("div", "fairy-image-field");
+  sizeField.append(element("span", "", t("Dosya boyutu", "Data size")), size);
+  width.setAttribute("aria-label", t("Görsel genişliği", "Image width"));
+  height.setAttribute("aria-label", t("Görsel yüksekliği", "Image height"));
+  size.setAttribute("aria-label", t("Dosya boyutu", "Data size"));
+  for (const [name, value] of [["W", width], ["H", height]]) {
+    const dimension = element("span");
+    dimension.append(element("small", "", name), value);
+    imageDimensions.append(dimension);
+  }
+  const scaleLabel = t("Ölçekleme", "Scaling");
+  const mode = radios("fairy-image-scale", scaleLabel, [
+    ["none", t("Yok", "None")], ["9grid", t("Dilim", "Slice")], ["tile", t("Döşe", "Tile")]
+  ], () => {
+    if (scale() === "9grid" && sliceFields.some((field) => field.value === "") && image) {
+      const grid = [Math.floor(image.width / 3), Math.floor(image.height / 3),
+        Math.max(1, Math.ceil(image.width / 3)), Math.max(1, Math.ceil(image.height / 3))];
+      sliceFields.forEach((field, index) => { field.value = String(grid[index]); });
+    }
+    update();
+  });
+  const sliceFields = ["X", "Y", "W", "H"].map((label, index) => numericalInput(t("Dilim ", "Slice ") + label, index < 2 ? 0 : 1, 16384));
+  const sliceValues = element("div", "fairy-image-slices");
+  for (const [index, item] of sliceFields.entries()) {
+    const field = element("label");
+    field.append(element("small", "", ["X", "Y", "W", "H"][index]), item);
+    sliceValues.append(field);
+  }
+  const sliceRow = line(t("Dilim alanı", "Slice rectangle"), sliceValues);
+  const tileLabel = t("Döşenen dilimler", "Tiled slices");
+  const tileValues = element("div", "fairy-image-choice fairy-image-tiles");
+  tileValues.setAttribute("role", "group");
+  tileValues.setAttribute("aria-label", tileLabel);
+  const tileFields = [];
+  for (const [bit, name] of [
+    [0], [1, t("Üst", "Top")], [0],
+    [4, t("Sol", "Left")], [16, t("Orta", "Center")], [8, t("Sağ", "Right")],
+    [0], [2, t("Alt", "Bottom")], [0],
+  ]) {
+    if (!bit) {
+      const corner = element("i");
+      corner.setAttribute("aria-hidden", "true");
+      tileValues.append(corner);
+      continue;
+    }
+    const label = element("label");
+    const input = element("input");
+    input.type = "checkbox";
+    label.append(input, element("span", "", name));
+    tileValues.append(label);
+    tileFields.push({ bit, input });
+  }
+  const tileRow = line(tileLabel, tileValues);
+  const smoothing = element("input");
+  smoothing.type = "checkbox";
+  const qualityChoices = [["default", t("Proje ayarı", "Project default")], ["source", t("Kaynak", "Source")], ["custom", t("Özel", "Custom")]];
+  let qualityOption = select(qualityChoices, "default");
+  qualityOption.title = t("Uyumlu platformlarda yayınlama sıkıştırmasının kalitesini belirler.", "Sets the compression quality for publishing on supported platforms.");
+  const qualityRow = line(t("Kalite", "Quality"), qualityOption);
+  const quality = numericalInput(t("Özel kalite yüzdesi", "Custom quality percentage"), 0, 100);
+  const customQuality = line(t("Özel kalite %", "Custom quality (%)"), quality);
+  const mainAtlas = ["default", t("Ana atlas", "Main atlas")];
+  let atlas = select([mainAtlas], "default");
+  const atlasRow = line("Atlas", atlas);
+  const padding = element("input");
+  padding.type = "checkbox";
+  padding.title = t("Atlas üretilirken görselin kenar piksellerini bir piksel genişletir.", "Extends the image edge pixels by one pixel when generating the atlas.");
+  const trim = element("input");
+  trim.type = "checkbox";
+  trim.title = t("Yayınlama sırasında bu görselin saydam kenarlarının otomatik kırpılmasını engeller.", "Keeps the image’s transparent edges when publishing.");
+  form.append(
+    line(t("Görsel boyutu", "Image size"), imageDimensions), sizeField,
+    line(scaleLabel, mode.group), sliceRow, tileRow, line(t("Yumuşatma", "Smoothing"), smoothing),
+    qualityRow, customQuality, atlasRow, line(t("Kenar pikselini çoğalt", "Duplicate padding"), padding),
+    line(t("Atlas kırpmasını engelle", "Prevent atlas trimming"), trim)
+  );
+  layout.append(preview, form);
+  dialog.append(layout);
+
+  const actions = element("footer", "fairy-image-actions");
+  const status = element("p", "fairy-image-status");
+  status.setAttribute("role", "status");
+  const fileInput = element("input");
+  fileInput.type = "file";
+  fileInput.hidden = true;
+  const importing = button(t("İçe aktar…", "Import…"), "secondary", () => fileInput.click());
+  const cut = button(t("Saydam kenarı kırp", "Trim transparent edges"), "secondary", () => void crop());
+  const save = button(t("Kaydet", "Save"), "primary", () => void persist(true));
+  const apply = button(t("Uygula", "Apply"), "secondary", () => void persist(false));
+  const close = button(t("Kapat", "Close"), "quiet", requestClose);
+  const left = element("div", "fairy-image-action-group");
+  left.append(importing, cut);
+  const right = element("div", "fairy-image-action-group");
+  right.append(save, apply, close);
+  actions.append(left, status, right);
+  dialog.append(actions, fileInput);
+
+  function say(message = "", error = false) {
+    status.textContent = message;
+    status.classList.toggle("error", error);
+  }
+
+  function scale() {
+    return mode.inputs.find((field) => field.checked)?.value ?? "none";
+  }
+
+  function settings() {
+    const scaling = scale();
+    return {
+      scale: scaling,
+      grid: scaling === "9grid" ? sliceFields.map((field) => field.valueAsNumber) : null,
+      gridTile: scaling === "9grid" ? tileFields.reduce((mask, { bit, input }) => input.checked ? mask | bit : mask, 0) : 0,
+      smoothing: smoothing.checked, qualityOption: qualityOption.value,
+      quality: qualityOption.value === "custom" ? quality.valueAsNumber : 80,
+      atlas: atlas.value, duplicatePadding: padding.checked, disableTrim: trim.checked,
+    };
+  }
+
+  function dirty() {
+    if (!info || readOnly) return false;
+    const before = { ...info.settings };
+    if (before.scale !== "9grid") before.grid = null;
+    before.gridTile = before.scale === "9grid" ? before.gridTile ?? 0 : 0;
+    if (before.qualityOption !== "custom") before.quality = 80;
+    return Boolean(replacement) || Object.entries(settings()).some(([key, value]) =>
+      Array.isArray(value) ? value.join(",") !== before[key]?.join(",") : value !== before[key]);
+  }
+
+  function paint() {
+    if (!image) return;
+    const ratio = zoom === "fit"
+      ? Math.max(.01, Math.min(1, (viewport.clientWidth - 28) / image.width, (viewport.clientHeight - 28) / image.height))
+      : Number(zoom);
+    art.style.width = Math.round(image.width * ratio) + "px";
+    art.style.height = Math.round(image.height * ratio) + "px";
+    image.node.style.imageRendering = smoothing.checked ? "auto" : "pixelated";
+    const [x, y, w, h] = sliceFields.map((field) => field.valueAsNumber);
+    const shown = scale() === "9grid" && [x, y, w, h].every(Number.isFinite) &&
+      x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= image.width && y + h <= image.height;
+    guides.hidden = !shown;
+    if (shown) {
+      guides.style.left = (x / image.width * 100) + "%";
+      guides.style.top = (y / image.height * 100) + "%";
+      guides.style.width = (w / image.width * 100) + "%";
+      guides.style.height = (h / image.height * 100) + "%";
+    }
+  }
+
+  function update() {
+    form.disabled = !info || readOnly || busy || loading;
+    importing.disabled = !info?.file.mime || readOnly || busy || loading;
+    cut.disabled = info?.file.mime !== "image/png" || !image || !blob || readOnly || busy || loading;
+    save.disabled = apply.disabled = busy || loading || !dirty();
+    close.disabled = busy;
+    sliceRow.hidden = scale() !== "9grid";
+    tileRow.hidden = sliceRow.hidden;
+    customQuality.hidden = qualityOption.value !== "custom";
+    paint();
+  }
+
+  function showMeasures(w, h, bytes) {
+    width.value = Number.isFinite(w) ? integer.format(w) : "—";
+    height.value = Number.isFinite(h) ? integer.format(h) : "—";
+    size.value = bytesLabel(bytes);
+    size.title = integer.format(bytes) + " " + t("bayt", bytes === 1 ? "byte" : "bytes");
+  }
+
+  function syncFields(metadata) {
+    info = metadata;
+    const state = info.settings;
+    for (const field of mode.inputs) field.checked = field.value === state.scale;
+    sliceFields.forEach((field, index) => { field.value = state.grid?.[index] ?? ""; });
+    for (const { bit, input } of tileFields) input.checked = Boolean(state.gridTile & bit);
+    smoothing.checked = state.smoothing;
+    const qualitySelect = select(qualityChoices, state.qualityOption);
+    qualitySelect.title = qualityOption.title;
+    qualityOption.replaceWith(qualitySelect);
+    qualityOption = qualitySelect;
+    quality.value = Number.isInteger(state.quality) ? String(state.quality) : "";
+    const atlasSelect = select([
+      mainAtlas,
+      ...info.atlases.map(({ value, name }) => [value, name]),
+      ["alone", t("Tekil · 2’nin kuvveti", "Standalone · power of two")],
+      ["alone_npot", t("Tekil · orijinal boyut", "Standalone · original size")],
+      ["alone_mof", t("Tekil · 4’ün katı", "Standalone · multiple of four")]
+    ], state.atlas);
+    atlas.replaceWith(atlasSelect);
+    atlas = atlasSelect;
+    padding.checked = state.duplicatePadding;
+    trim.checked = state.disableTrim;
+    showMeasures(image?.width ?? info.file.width, image?.height ?? info.file.height, info.file.size);
+    update();
+  }
+
+  async function loadPreview(data) {
+    const url = URL.createObjectURL(data);
+    const node = element("img");
+    node.alt = resource.name;
+    node.src = url;
+    try {
+      await node.decode().catch(() => { throw new Error(t("Görsel çözümlenemedi.", "The image could not be decoded.")); });
+      if (closed) return false;
+      if (!node.naturalWidth || !node.naturalHeight) throw new Error(t("Görsel boyutu okunamadı.", "Could not read the image dimensions."));
+      const old = previewUrl;
+      if (image) image.node.replaceWith(node);
+      else art.prepend(node);
+      image = { node, width: node.naturalWidth, height: node.naturalHeight };
+      blob = data;
+      previewUrl = url;
+      if (old) URL.revokeObjectURL(old);
+      notice.hidden = true;
+      art.hidden = false;
+      showMeasures(image.width, image.height, data.size);
+      return true;
+    } finally {
+      if (previewUrl !== url) URL.revokeObjectURL(url);
+    }
+  }
+
+  async function stage(data) {
+    const dimensions = data.size <= MAX_IMAGE_BYTES ? imageSize(new Uint8Array(await data.arrayBuffer()), info.file.mime) : null;
+    if (!dimensions) {
+      const format = info.file.mime === "image/png" ? "PNG" : "JPEG";
+      throw new Error(t(
+        `Kaynak ile aynı biçimde bir ${format} seçin. Dosya boyutu 64 MiB sınırını aşmamalı.`,
+        `Choose a ${format} file to match the source. The file must be 64 MiB or smaller.`
+      ));
+    }
+    if (!withinImagePreviewLimit(...dimensions)) throw new Error(t("Yeni görsel önizleme boyutu sınırını aşıyor.", "The replacement image exceeds the preview size limit."));
+    if (!await loadPreview(data.type === info.file.mime ? data : data.slice(0, data.size, info.file.mime))) return;
+    replacement = blob;
+    say(t("Görsel kaydedilmeye hazır.", "The image is ready to save."));
+  }
+
+  async function crop() {
+    if (cut.disabled) return;
+    const w = image.width, h = image.height;
+    if (!withinImagePreviewLimit(w, h)) {
+      say(t("16 megapikselden büyük görseller kırpılamıyor.", "Trimming supports images up to 16 megapixels."), true);
+      return;
+    }
+    busy = true;
+    update();
+    try {
+      const canvas = element("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      context.drawImage(image.node, 0, 0);
+      const bounds = visibleAlphaBounds(context.getImageData(0, 0, w, h).data, w, h);
+      if (!bounds || (bounds[2] === w && bounds[3] === h)) {
+        say(bounds
+          ? t("Kırpılacak saydam kenar yok.", "There are no transparent edges to trim.")
+          : t("Görselin tamamı saydam.", "The entire image is transparent."));
+        return;
+      }
+      const next = element("canvas");
+      next.width = bounds[2];
+      next.height = bounds[3];
+      next.getContext("2d").drawImage(canvas, ...bounds, 0, 0, bounds[2], bounds[3]);
+      const data = await new Promise((resolve) => next.toBlob(resolve, "image/png"));
+      if (!data) throw new Error(t("Kırpılan PNG oluşturulamadı.", "Could not create the trimmed PNG."));
+      const grid = scale() === "9grid" ? settings().grid : null;
+      await stage(data);
+      if (grid) {
+        const nextGrid = adjustedSlice(grid, bounds);
+        sliceFields.forEach((field, index) => { field.value = nextGrid?.[index] ?? ""; });
+        if (!nextGrid) say(t("Kırpılan görsel için dilim alanını yeniden girin.", "Enter a new slice rectangle for the trimmed image."));
+      }
+    } catch (error) {
+      say(error.message, true);
+    } finally {
+      busy = false;
+      update();
+    }
+  }
+
+  async function checkedRequest(url, options) {
+    let response;
+    try { response = await request(url, options); }
+    catch (cause) {
+      if (cause instanceof TypeError) throw new Error(t("Görsel kaynağı servisine bağlanılamadı.", "Could not connect to the image resource service."));
+      throw cause;
+    }
+    if (!response.ok) {
+      const failure = await response.json().catch(() => ({}));
+      throw new Error(failure.message || t("Görsel kaynağı işlemi tamamlanamadı.", "Could not complete the image resource operation."));
+    }
+    return response;
+  }
+
+  async function persist(closeAfter) {
+    if (readOnly || busy || loading || !dirty()) return;
+    const proposed = settings();
+    if (proposed.scale === "9grid" && (!proposed.grid.every(Number.isInteger) ||
+        !sliceFields.every((field) => field.checkValidity()))) {
+      say(t("Dilim için geçerli X, Y, W ve H değerleri girin.", "Enter valid X, Y, W and H values for the slice."), true);
+      return;
+    }
+    if (proposed.qualityOption === "custom" && (!Number.isInteger(proposed.quality) || !quality.checkValidity())) {
+      say(t("Özel kalite 0 ile 100 arasında olmalı.", "Custom quality must be between 0 and 100."), true);
+      return;
+    }
+    const values = JSON.stringify(proposed);
+    if (!retry || retry.values !== values || retry.replacement !== replacement) {
+      retry = { values, replacement, mutationId: crypto.randomUUID() };
+    }
+    busy = true;
+    update();
+    say(t("Kaydediliyor…", "Saving…"));
+    try {
+      const packed = encodeURIComponent(JSON.stringify({
+        baseRevision: info.revision, mutationId: retry.mutationId,
+        registryHash: info.registry.hash, imageHash: info.file.hash, settings: proposed
+      }));
+      const response = await checkedRequest(endpoint, {
+        method: "POST", body: replacement,
+        headers: { "Content-Type": "application/octet-stream", "X-Atolye-Image-Edit": packed }
+      });
+      const result = await response.json();
+      replacement = undefined;
+      retry = undefined;
+      syncFields(result.image);
+      say(result.applied ? t("Görsel kaynağı güncellendi.", "Image resource updated.") : t("Kaydedilecek değişiklik yok.", "No changes to save."));
+      try { await onSaved?.(result); }
+      catch { say(t("Görsel kaydedildi. Editörü yeniden açarak görünümü güncelleyebilirsiniz.", "Image saved. Reopen the editor to refresh the view."), true); }
+      if (closeAfter) dialog.close();
+    } catch (error) {
+      say(error.message, true);
+    } finally {
+      busy = false;
+      if (!closed) update();
+    }
+  }
+
+  function requestClose() {
+    if (busy) return;
+    if (!dirty() || window.confirm(t("Kaydedilmeyen görsel değişiklikleri silinsin mi?", "Discard unsaved changes to this image?"))) dialog.close();
+  }
+
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = "";
+    if (!file || importing.disabled) return;
+    busy = true;
+    update();
+    try { await stage(file); } catch (error) { say(error.message, true); }
+    finally { busy = false; update(); }
+  });
+  form.addEventListener("input", update);
+  form.addEventListener("change", update);
+  dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    requestClose();
+  });
+  const observer = new ResizeObserver(paint);
+  dialog.addEventListener("close", () => {
+    closed = true;
+    initialRequest.abort();
+    observer.disconnect();
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    dialog.remove();
+  }, { once: true });
+  document.body.append(dialog);
+  update();
+  dialog.showModal();
+  observer.observe(viewport);
+  try {
+    const metadataUrl = Number.isSafeInteger(revision) ? endpoint + "&rev=" + encodeURIComponent(revision) : endpoint;
+    const response = await checkedRequest(metadataUrl, { signal: initialRequest.signal });
+    const metadata = await response.json();
+    if (closed) return;
+    syncFields(metadata);
+    if (info.file.mime === "image/png") fileInput.accept = ".png,image/png";
+    else if (info.file.mime === "image/jpeg") fileInput.accept = ".jpg,.jpeg,image/jpeg";
+    if (readOnly) say(t("Bu revizyon salt okunur.", "This revision is read-only."));
+    const imageUrl = assetUrl?.(info.file.path, info.revision) ??
+      "/api/workspaces/" + encodeURIComponent(workspaceId) + "/file?" + new URLSearchParams({ path: info.file.path, rev: info.revision });
+    if (info.file.mime && (!info.file.width || !info.file.height)) {
+      notice.textContent = t("Görsel biçimi okunamadı.", "Could not read the image format.");
+    } else if (info.file.width && info.file.height && !withinImagePreviewLimit(info.file.width, info.file.height)) {
+      notice.textContent = t("Görsel önizleme sınırını aşıyor.", "The image exceeds the preview size limit.");
+    } else {
+      const source = await checkedRequest(imageUrl, { signal: initialRequest.signal });
+      const data = await source.blob();
+      if (!closed) await loadPreview(data);
+    }
+  } catch (error) {
+    if (!closed) {
+      notice.textContent = t("Görsel önizlenemedi.", "Could not preview the image.");
+      say(error.message, true);
+    }
+  }
+  loading = false;
+  if (!closed) update();
+}

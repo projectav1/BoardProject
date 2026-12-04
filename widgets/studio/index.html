@@ -1,0 +1,2855 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1c1c1e">
+  <meta name="description" content="Atölye shared design canvas" data-tr-content="Atölye ortak tasarım tuvali">
+  <title>Atölye</title>
+  <style>
+:root {
+  color-scheme: dark;
+  --paper: #242426;
+  --chrome: #1c1c1e;
+  --line: #363639;
+  --surface: #303033;
+  --hover: #313136;
+  --ink: #f1f1f4;
+  --muted: #afb0ba;
+  --faint: #999ba6;
+  --accent: #369eff;
+  --accent-light: #9dccff;
+  --action: #0969c4;
+  --action-hover: #1676d0;
+  --active: #233c57;
+  --stage: #1d1d1f;
+  --select: #2795ff;
+  --panel-header: 46px;
+  --stage-footer: 31px;
+  --shadow: 0 14px 30px #0006, 0 2px 6px #0004;
+  font: 14px Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--chrome);
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; height: 100vh; height: 100dvh; overflow: hidden; display: flex; flex-direction: column; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .36; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible, #board:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:focus:not(:focus-visible), #board:focus:not(:focus-visible) { outline: none; }
+button, input, select, textarea, a { -webkit-tap-highlight-color: transparent; }
+h1, h2, h3, p { margin: 0; }
+[hidden] { display: none !important; }
+.svg-icon { width: 18px; height: 18px; flex: 0 0 auto; vertical-align: middle; }
+[data-icon] { display: inline-flex; align-items: center; justify-content: center; }
+
+.topbar { min-height: 57px; padding: 0 16px 0 13px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); background: var(--chrome); z-index: 5; }
+.identity, .top-actions { display: flex; align-items: center; min-width: 0; }
+.identity { gap: 10px; }
+.top-actions { gap: 7px; flex: 0 0 auto; }
+.brand { display: inline-flex; align-items: center; gap: 9px; border: 0; background: transparent; padding: 3px 4px 3px 0; border-radius: 6px; font-weight: 720; letter-spacing: -.025em; font-size: 16px; white-space: nowrap; }
+.brand-mark { display: block; flex: none; width: 78px; height: 23px; object-fit: contain; }
+.brand-chevron { color: var(--muted); }
+.brand-chevron .svg-icon { width: 13px; height: 13px; }
+.top-divider { height: 22px; width: 1px; background: var(--line); flex: 0 0 auto; }
+.action-divider { margin: 0 2px; }
+.document-title { width: 211px; max-width: 28vw; min-width: 0; border: 1px solid transparent; border-radius: 5px; padding: 6px 8px; background: transparent; font-weight: 620; text-overflow: ellipsis; }
+.document-title:hover, .document-title:focus { border-color: var(--line); background: var(--paper); }
+.save-status { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; color: var(--muted); font-size: .82rem; white-space: nowrap; }
+.save-status .svg-icon { width: 16px; height: 16px; color: var(--accent-light); }
+.save-status[data-state="error"], .save-status[data-state="error"] .svg-icon { color: #f7b480; }
+.button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid transparent; border-radius: 6px; padding: 6px 11px; min-height: 34px; white-space: nowrap; font-size: .91rem; font-weight: 620; text-decoration: none; }
+.button .svg-icon { width: 16px; height: 16px; }
+.button-quiet { background: transparent; color: var(--muted); }
+.button-quiet:hover { background: var(--hover); color: var(--ink); }
+.button-primary { color: white; background: var(--action); border-color: #3187d8; }
+.button-primary:hover { background: var(--action-hover); }
+.button-secondary { background: var(--paper); border-color: #414148; color: var(--ink); }
+.button-secondary:hover { background: var(--hover); }
+.issue-button { max-width: 150px; }
+#issue-label { overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 850px) { #fairy-launcher { display: none; } }
+
+.workspace { --rail-width: 52px; --layers-width: 230px; --inspector-width: 274px; position: relative; display: grid; grid-template-columns: var(--rail-width) var(--layers-width) minmax(0, 1fr) var(--inspector-width); min-height: 0; flex: 1; }
+.layers-panel, .inspector { background: var(--paper); display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.layers-panel { border-right: 1px solid var(--line); }
+.inspector { border-left: 1px solid var(--line); }
+.panel-heading { height: var(--panel-header); flex-shrink: 0; padding: 0 10px 0 15px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; }
+.panel-heading h1 { color: var(--muted); font-size: .79rem; font-weight: 720; letter-spacing: .1em; text-transform: uppercase; }
+.icon-button { width: 32px; height: 32px; border: 0; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: transparent; border-radius: 5px; color: var(--muted); flex: 0 0 auto; }
+.icon-button:hover:enabled { background: var(--hover); color: var(--ink); }
+.icon-button[aria-pressed="true"], .icon-button[aria-expanded="true"] { background: var(--active); color: var(--accent-light); }
+.layers { overflow: auto; flex: 1; padding: 8px 6px; scrollbar-width: thin; }
+.layer-row { --depth: 0; position: relative; display: flex; align-items: center; min-width: 0; height: 34px; padding: 0 3px 0 calc(3px + 11px * var(--depth)); border-radius: 5px; }
+.layer-row:hover { background: var(--hover); }
+.layer-row.selected { background: var(--active); }
+.layer-row.selected::before { content: ""; position: absolute; inset: 5px auto 5px 0; width: 2px; border-radius: 2px; background: var(--accent); }
+.layer-row[data-drop]::after { content: ""; position: absolute; z-index: 1; inset-inline: 5px; height: 2px; border-radius: 2px; background: var(--accent); pointer-events: none; }
+.layer-row[data-drop="above"]::after { top: 0; }
+.layer-row[data-drop="below"]::after { bottom: 0; }
+.layer-row.invisible .layer-caption, .layer-row.invisible .layer-thumbnail { opacity: .55; }
+.layer-main { border: 0; background: transparent; padding: 0 3px; min-height: 30px; text-align: left; display: flex; align-items: center; flex: 1; gap: 7px; min-width: 0; border-radius: 4px; font-size: .9rem; }
+.layer-caption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.layer-thumbnail { display: grid; place-items: center; flex: 0 0 22px; height: 22px; border-radius: 4px; background: var(--surface); color: var(--faint); overflow: hidden; }
+.layer-thumbnail svg { width: 14px; height: 14px; }
+.layer-thumbnail img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.layer-row.selected .layer-thumbnail { background: #31506f; color: var(--accent-light); }
+.layer-swatch { width: 11px; height: 11px; border-radius: 2px; border: 1px solid #ffffff30; background: var(--layer-paint); }
+.layer-swatch.round { border-radius: 50%; }
+.layer-expander, .layer-spacer { width: 17px; height: 25px; flex: 0 0 17px; }
+.layer-expander .svg-icon { width: 12px; height: 12px; }
+.layer-expander[aria-expanded="false"] .svg-icon { transform: rotate(-90deg); }
+.layer-expander[aria-expanded="true"] { background: transparent; color: var(--muted); }
+.layer-action { display: inline-flex; width: 22px; height: 26px; opacity: 0; }
+.layer-action .svg-icon { width: 14px; height: 14px; }
+.layer-row:hover .layer-action, .layer-row:focus-within .layer-action, .layer-row.selected .layer-action, .layer-action[aria-pressed="true"] { opacity: 1; }
+.layer-action[aria-pressed="true"] { background: transparent; }
+.layers-footer { display: flex; align-items: center; justify-content: space-between; min-height: 39px; padding: 1px 9px 1px 15px; border-top: 1px solid var(--line); color: var(--muted); font-size: .82rem; }
+.empty-state { padding: 17px 14px; color: var(--muted); font-size: .91rem; line-height: 1.55; }
+
+.toolbar { display: flex; flex-direction: column; align-items: center; gap: 4px; min-height: 0; padding: 8px 0; border-right: 1px solid var(--line); background: var(--chrome); z-index: 3; }
+.toolbar .icon-button { width: 36px; height: 36px; }
+.toolbar .icon-button[aria-pressed="true"] { color: var(--accent-light); box-shadow: inset 0 0 0 1px #3c6490; }
+.toolbar .icon-button .svg-icon { width: 19px; height: 19px; }
+.toolbar-divider { width: 23px; height: 1px; flex-shrink: 0; margin: 4px 0; background: var(--line); }
+
+.stage { display: grid; grid-template-rows: var(--panel-header) minmax(0, 1fr) var(--stage-footer); min-width: 0; min-height: 0; }
+.stage-surface { position: relative; overflow: hidden; background: var(--stage); --grid-step: 21px; --grid-x: 0px; --grid-y: 0px; }
+.stage-surface.grid { background-image: radial-gradient(#434348 .75px, transparent 1px); background-size: var(--grid-step) var(--grid-step); background-position: var(--grid-x) var(--grid-y); }
+#board { display: block; width: 100%; height: 100%; outline-offset: -3px; touch-action: none; user-select: none; cursor: default; }
+#board[data-tool="frame"], #board[data-tool="rectangle"], #board[data-tool="ellipse"], #board[data-tool="line"], #board[data-tool="pen"], #board[data-tool="comment"] { cursor: crosshair; }
+#board[data-tool="text"] { cursor: text; }
+#board[data-tool="hand"], #board.space { cursor: grab; }
+#board.panning { cursor: grabbing; }
+#board [data-resize] { cursor: nwse-resize; }
+#board [data-resize="ne"], #board [data-resize="sw"] { cursor: nesw-resize; }
+#board [data-resize="n"], #board [data-resize="s"] { cursor: ns-resize; }
+#board [data-resize="e"], #board [data-resize="w"] { cursor: ew-resize; }
+.frame-tag { fill: var(--muted); user-select: none; }
+.frame-surface { filter: drop-shadow(0 9px 16px #0006); }
+.view-controls { position: relative; z-index: 2; display: flex; align-items: center; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--line); background: var(--paper); }
+.view-controls .icon-button { width: 30px; height: 30px; }
+.view-divider { width: 1px; height: 18px; margin: 0 5px; background: var(--line); }
+.panel-toggle, .inspector-toggle { display: none; }
+.tool-hint { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 24px); pointer-events: none; border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; background: var(--paper); color: var(--ink); font-size: .85rem; }
+.zoom-controls { margin-left: auto; display: flex; align-items: center; gap: 1px; padding: 1px; border: 1px solid var(--line); border-radius: 6px; background: var(--chrome); }
+.zoom-controls .icon-button { width: 26px; height: 26px; }
+.zoom-controls .svg-icon { width: 15px; height: 15px; }
+.zoom-level { min-width: 47px; border: 0; padding: 5px 2px; background: transparent; border-radius: 4px; font-variant-numeric: tabular-nums; font-size: .82rem; }
+.zoom-level:hover { background: var(--active); }
+.stage-footer { padding: 0 11px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); background: var(--chrome); color: var(--muted); font-size: .82rem; }
+.canvas-position { font: .8rem ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.motion-editor { position: absolute; z-index: 2; min-width: 100px; padding: 0; border: 1px solid var(--select); outline: 0; resize: none; background: var(--paper); border-radius: 2px; }
+.comment-pin { cursor: pointer; }
+.comment-pin text { pointer-events: none; }
+.pointer-label { paint-order: stroke; stroke-width: 4; stroke-linejoin: round; fill: white; }
+
+.tabs { display: flex; border-bottom: 1px solid var(--line); height: var(--panel-header); flex: 0 0 auto; padding: 0 13px; gap: 15px; }
+.tabs button { border: 0; background: transparent; margin: 0 0 -1px; border-bottom: 2px solid transparent; padding: 0 3px; font-size: .88rem; font-weight: 630; color: var(--muted); }
+.tabs button:hover { color: var(--ink); }
+.tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--ink); }
+#comments-count { color: var(--accent-light); background: var(--active); border-radius: 4px; padding: 1px 5px; margin-left: 5px; font-size: .8rem; }
+.inspector-scroll { overflow: auto; flex: 1; scrollbar-width: thin; }
+.selection-heading { display: flex; gap: 9px; align-items: center; padding: 13px; border-bottom: 1px solid var(--line); }
+.selection-heading > .svg-icon { width: 32px; height: 32px; padding: 7px; border-radius: 6px; background: var(--active); color: var(--accent-light); }
+.selection-heading > div { flex: 1; }
+.selection-heading input { width: 100%; min-width: 0; min-height: 26px; padding: 3px 6px; border-color: transparent; background: transparent; font-weight: 650; text-overflow: ellipsis; }
+.selection-heading input:hover, .selection-heading input:focus { background: var(--surface); border-color: var(--line); }
+.selection-heading .type-label { display: block; color: var(--muted); margin-left: 7px; font-size: .8rem; }
+.property-group { padding: 13px; border-bottom: 1px solid var(--line); }
+.property-group h3 { font-size: .88rem; font-weight: 670; margin-bottom: 10px; }
+.field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.image-adjustments { grid-template-columns: minmax(0, 1fr); }
+.image-adjustments input { text-align: right; }
+.field, .full-field { display: flex; min-width: 0; align-items: center; gap: 7px; min-height: 33px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); padding: 0 8px; }
+.field:focus-within, .full-field:focus-within { border-color: var(--accent); }
+.field .field-label { color: var(--muted); min-width: 13px; font-size: .82rem; }
+.field input { border: 0; background: transparent; padding: 5px 0; width: 100%; min-width: 0; appearance: textfield; font-size: .9rem; font-variant-numeric: tabular-nums; outline: 0; }
+.field input:disabled { color: var(--muted); }
+.field input::-webkit-inner-spin-button, .field input::-webkit-outer-spin-button { appearance: none; }
+.form-input { display: block; border-radius: 5px; border: 1px solid var(--line); background: var(--surface); padding: 7px 8px; min-height: 34px; }
+.text-property { width: 100%; resize: vertical; min-height: 58px; max-height: 176px; margin: 0 0 7px; }
+.select-field { width: 100%; min-width: 0; appearance: none; min-height: 33px; border: 1px solid var(--line); border-radius: 5px; padding: 5px 22px 5px 8px; background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5' fill='none' stroke='%23afb0ba' stroke-width='1.3'/%3E%3C/svg%3E") no-repeat right 6px center; }
+.color-controls { display: grid; grid-template-columns: minmax(0, 1fr) 65px; gap: 6px; margin-bottom: 8px; }
+.color-controls > :only-child { grid-column: 1 / -1; }
+.color-controls .full-field { padding: 3px 6px; }
+.color-controls input[type=color] { border: 0; background: transparent; padding: 0; width: 21px; height: 21px; flex: 0 0 21px; cursor: pointer; }
+.color-controls input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
+.color-controls input[type=color]::-webkit-color-swatch { border: 1px solid #ffffff30; border-radius: 3px; }
+.color-controls input[type=text] { padding: 3px 0; width: 100%; min-width: 0; outline: 0; border: 0; background: transparent; font: .87rem ui-monospace, Consolas, monospace; }
+.color-title { margin: 0 0 5px; font-size: .82rem; color: var(--muted); }
+.item-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.item-tools .button { font-size: .84rem; padding: 5px 7px; min-height: 31px; }
+.property-note { font-size: .89rem; color: var(--muted); line-height: 1.5; }
+.switch-field { display: flex; gap: 7px; align-items: center; margin-top: 8px; color: var(--muted); font-size: .84rem; }
+.switch-field input { accent-color: var(--action); }
+.comment-tools { padding: 13px 14px; border-bottom: 1px solid var(--line); }
+.comment-tools .button { width: 100%; }
+.comment-card { border-bottom: 1px solid var(--line); padding: 13px 14px; display: grid; gap: 7px; }
+.comment-card.active { background: var(--active); }
+.comment-card-head { display: flex; align-items: center; gap: 7px; }
+.comment-index { display: grid; place-items: center; width: 23px; height: 23px; border-radius: 50% 50% 50% 8px; background: var(--action); color: white; font-size: .8rem; flex: 0 0 auto; }
+.comment-author { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; }
+.comment-date { color: var(--muted); font-size: .78rem; }
+.comment-message { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; font-size: .93rem; }
+.comment-card .button { justify-self: start; min-height: 29px; font-size: .84rem; padding: 4px 7px; }
+.inline-form { padding: 12px 14px; display: grid; gap: 8px; }
+.inline-form textarea { width: 100%; min-height: 78px; resize: vertical; }
+.inline-form-buttons { display: flex; gap: 6px; justify-content: end; }
+
+.popover { position: fixed; z-index: 7; border: 1px solid #45454a; border-radius: 8px; background: var(--paper); box-shadow: var(--shadow); padding: 5px; min-width: 182px; max-width: calc(100vw - 16px); }
+.menu-item { display: flex; align-items: center; padding: 7px 8px; gap: 8px; min-height: 33px; width: 100%; border: 0; background: transparent; border-radius: 5px; text-align: left; white-space: nowrap; }
+.menu-item:hover:enabled, .menu-item:focus-visible { background: var(--active); }
+.menu-item .menu-label { flex: 1; }
+kbd { background: var(--surface); border: 1px solid var(--line); border-radius: 4px; color: var(--muted); padding: 1px 4px; line-height: 1.2; font: .8rem ui-monospace, Consolas, monospace; white-space: nowrap; }
+.menu-divider { height: 1px; background: var(--line); margin: 4px 3px; }
+dialog { border: 1px solid #45454a; border-radius: 10px; padding: 18px; width: min(440px, calc(100vw - 28px)); background: var(--paper); color: var(--ink); box-shadow: var(--shadow); }
+dialog::backdrop { background: #0009; }
+.dialog-header { display: flex; gap: 16px; align-items: center; justify-content: space-between; margin-bottom: 13px; }
+.dialog-header h2 { font-size: 1.2rem; font-weight: 690; letter-spacing: -.025em; }
+.dialog-form { display: grid; gap: 11px; }
+.dialog-form label { display: grid; gap: 5px; }
+.dialog-form input { width: 100%; }
+.dialog-form .dialog-row { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.dialog-row .form-input { flex: 1; min-width: 0; }
+.dialog-note, .form-error { font-size: .9rem; line-height: 1.5; color: var(--muted); }
+.form-error { color: #ffae9e; }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 7px; }
+.shortcut-list { display: grid; grid-template-columns: 1fr auto; gap: 9px 16px; margin: 0; }
+.shortcut-list dt, .shortcut-list dd { margin: 0; }
+.room-members { display: flex; flex-wrap: wrap; gap: 5px; }
+.room-member { border: 1px solid var(--line); border-radius: 20px; padding: 3px 8px; color: var(--muted); font-size: .86rem; }
+.toast { position: fixed; left: 50%; bottom: 46px; transform: translateX(-50%); max-width: calc(100vw - 24px); z-index: 8; padding: 10px 14px; border: 1px solid #45454a; border-radius: 7px; box-shadow: var(--shadow); background: var(--surface); color: var(--ink); font-size: .9rem; }
+[data-tip] { position: relative; }
+[data-tip]:hover::after, [data-tip]:focus-visible::after { content: attr(data-tip); pointer-events: none; position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%); padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; box-shadow: 0 2px 8px #0006; color: var(--ink); background: var(--chrome); font-size: .79rem; font-weight: 500; white-space: nowrap; z-index: 9; }
+.topbar [data-tip]::after, .panel-heading [data-tip]::after, .view-controls [data-tip]::after { top: calc(100% + 7px); bottom: auto; }
+.toolbar [data-tip]::after { left: calc(100% + 8px); top: 50%; bottom: auto; transform: translateY(-50%); }
+
+@media (hover: none) {
+  .layer-action { opacity: 1; }
+}
+@media (max-width: 1120px) {
+  .workspace { --layers-width: 208px; --inspector-width: 242px; }
+}
+@media (max-width: 900px) {
+  .topbar { padding: 0 10px; }
+  .identity { gap: 6px; }
+  .action-divider, .save-status .status-label { display: none; }
+  .workspace { grid-template-columns: var(--rail-width) minmax(0, 1fr) var(--inspector-width); }
+  .layers-panel { display: none; }
+  .panel-toggle { display: inline-flex; }
+  .workspace.panels-open .layers-panel { position: absolute; inset: var(--panel-header) auto var(--stage-footer) var(--rail-width); width: min(236px, 72vw); display: flex; z-index: 4; box-shadow: var(--shadow); }
+}
+@media (max-width: 680px) {
+  .topbar { gap: 3px; padding: 0 8px; }
+  .top-actions { gap: 4px; }
+  .workspace { --rail-width: 0px; grid-template-columns: minmax(0, 1fr); }
+  .inspector-toggle { display: inline-flex; }
+  .workspace > .inspector { display: none; }
+  .workspace.show-inspector > .inspector { position: absolute; inset: var(--panel-header) 0 var(--stage-footer) auto; display: flex; width: min(255px, 75vw); z-index: 4; box-shadow: var(--shadow); }
+  .brand > span:nth-child(2), .brand-chevron, .identity > .top-divider { display: none; }
+  .document-title { max-width: 38vw; width: 160px; padding-inline: 4px; }
+  .top-actions .button > span:not([data-icon]) { display: none; }
+  .top-actions .button { min-width: 33px; padding: 6px; }
+  .view-controls { padding: 0 6px; }
+  .view-divider { margin: 0 2px; }
+  .toolbar { position: absolute; left: 50%; bottom: calc(var(--stage-footer) + 9px); transform: translateX(-50%); flex-direction: row; gap: 1px; padding: 4px; border: 1px solid var(--line); border-radius: 7px; box-shadow: var(--shadow); }
+  .toolbar .icon-button { width: clamp(27px, 7vw, 36px); height: 35px; }
+  .toolbar .icon-button .svg-icon { width: 17px; height: 17px; }
+  .toolbar-divider { width: 1px; height: 20px; margin: 0 2px; }
+  .toolbar [data-tip]::after { display: none; }
+  .tool-hint { bottom: 62px; }
+  .toast { bottom: 93px; }
+}
+@media (max-height: 530px) and (min-width: 681px) {
+  .toolbar { gap: 2px; padding: 5px 0; overflow: auto; scrollbar-width: thin; }
+  .toolbar .icon-button { width: 34px; height: 30px; }
+  .toolbar-divider { margin: 2px 0; }
+  .toolbar [data-tip]::after { display: none; }
+}
+@media (max-height: 410px) {
+  .tool-hint { display: none; }
+}
+.language-select { flex: none; padding: 4px 5px; font-size: .8rem; }
+</style>
+</head>
+<body data-transport="youtrack">
+  <header class="topbar">
+    <div class="identity">
+      <button type="button" class="brand" id="file-menu" aria-label="Atölye document menu" data-tr-aria-label="Atölye belge menüsü" aria-haspopup="true" aria-expanded="false">
+        <img class="brand-mark" src="byte_logo_white.png" alt="BYTE" width="78" height="23">
+        <span>Atölye</span><span data-icon="chevron" class="brand-chevron" aria-hidden="true"></span>
+      </button>
+      <span class="top-divider" aria-hidden="true"></span>
+      <input id="document-title" class="document-title" aria-label="Document name" data-tr-aria-label="Belge adı" maxlength="80" autocomplete="off" spellcheck="false">
+      <span class="save-status" id="save-status" role="status"></span>
+    </div>
+    <div class="top-actions">
+      <select class="language-select" id="language" aria-label="Language" data-tr-aria-label="Dil"><option value="en" lang="en" selected>English</option><option value="tr" lang="tr">Türkçe</option></select>
+      <a class="button button-quiet" id="fairy-launcher" href="fairy.html" aria-label="FairyGUI projects" data-tr-aria-label="FairyGUI projeleri" hidden><span data-icon="panels" aria-hidden="true"></span><span>FairyGUI</span></a>
+      <button type="button" class="button button-quiet issue-button" id="issue-button" aria-label="YouTrack issue" data-tr-aria-label="YouTrack görevi" data-tip="YouTrack issue" data-tr-data-tip="YouTrack görevi"><span data-icon="link" aria-hidden="true"></span><span id="issue-label">YouTrack</span></button>
+      <button type="button" class="button button-secondary" id="export-button" aria-label="Export" data-tr-aria-label="Dışa aktar" aria-haspopup="true" aria-expanded="false" data-tip="Export" data-tr-data-tip="Dışa aktar"><span data-icon="download" aria-hidden="true"></span><span data-tr="Dışa aktar">Export</span></button>
+      <span class="top-divider action-divider" aria-hidden="true"></span>
+      <button type="button" class="button button-primary" id="share-button" aria-label="Share" data-tr-aria-label="Paylaş"><span data-icon="users" aria-hidden="true"></span><span data-tr="Paylaş">Share</span></button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <div id="toolbar" class="toolbar" role="toolbar" aria-label="Design tools" data-tr-aria-label="Tasarım araçları" aria-orientation="vertical"></div>
+    <aside class="layers-panel" id="layers-panel" aria-label="Layers" data-tr-aria-label="Katmanlar">
+      <div class="panel-heading">
+        <h1 data-tr="Katmanlar">Layers</h1>
+        <button type="button" class="icon-button" id="add-layer" aria-label="Add layer" data-tr-aria-label="Katman ekle" aria-haspopup="true" aria-expanded="false" data-icon="plus" data-tip="Add layer" data-tr-data-tip="Katman ekle"></button>
+      </div>
+      <div id="layers" class="layers"></div>
+      <div class="layers-footer"><span id="layer-count"></span><button type="button" class="icon-button" id="shortcuts-button" aria-label="Keyboard shortcuts" data-tr-aria-label="Klavye kısayolları" data-icon="help" data-tip="Keyboard shortcuts" data-tr-data-tip="Klavye kısayolları"></button></div>
+    </aside>
+
+    <section class="stage" aria-label="Design canvas" data-tr-aria-label="Tasarım tuvali">
+      <div class="view-controls">
+        <button type="button" class="icon-button panel-toggle" id="panels-button" aria-label="Layers panel" data-tr-aria-label="Katman paneli" aria-controls="layers-panel" aria-pressed="false" data-icon="panels" data-tip="Layers" data-tr-data-tip="Katmanlar"></button>
+        <button type="button" class="icon-button" id="undo-button" aria-label="Undo" data-tr-aria-label="Geri al" data-icon="undo" data-tip="Undo · Ctrl Z" data-tr-data-tip="Geri al · Ctrl Z" disabled></button>
+        <button type="button" class="icon-button" id="redo-button" aria-label="Redo" data-tr-aria-label="Yinele" data-icon="redo" data-tip="Redo · Ctrl Shift Z" data-tr-data-tip="Yinele · Ctrl Shift Z" disabled></button>
+        <span class="view-divider" aria-hidden="true"></span>
+        <button type="button" class="icon-button" id="grid-button" aria-label="Grid" data-tr-aria-label="Izgara" aria-pressed="true" data-icon="grid" data-tip="Grid" data-tr-data-tip="Izgara"></button>
+        <button type="button" class="icon-button" id="fit-button" aria-label="Fit to canvas" data-tr-aria-label="Tuvale sığdır" data-icon="fit" data-tip="Fit to canvas · 0" data-tr-data-tip="Tuvale sığdır · 0"></button>
+        <div class="zoom-controls" role="group" aria-label="Zoom" data-tr-aria-label="Yakınlaştırma">
+          <button type="button" class="icon-button" id="zoom-out" aria-label="Zoom out" data-tr-aria-label="Uzaklaştır" data-icon="minus"></button>
+          <button type="button" id="zoom-level" class="zoom-level" aria-label="Zoom level" data-tr-aria-label="Yakınlaştırma oranı" aria-haspopup="true" aria-expanded="false">100%</button>
+          <button type="button" class="icon-button" id="zoom-in" aria-label="Zoom in" data-tr-aria-label="Yakınlaştır" data-icon="plus"></button>
+        </div>
+      </div>
+      <div class="stage-surface" id="stage">
+        <svg id="board" aria-label="Editable canvas" data-tr-aria-label="Düzenlenebilir tuval" tabindex="0" xmlns="http://www.w3.org/2000/svg">
+          <defs id="canvas-defs"></defs>
+          <g id="world">
+            <g id="art"></g>
+            <g id="pins"></g>
+            <g id="selection"></g>
+            <g id="pointers" pointer-events="none"></g>
+          </g>
+        </svg>
+        <div id="tool-hint" class="tool-hint" hidden></div>
+      </div>
+      <footer class="stage-footer">
+        <span id="active-tool"></span>
+        <span class="canvas-position" id="canvas-position" aria-hidden="true"></span>
+      </footer>
+    </section>
+
+    <aside class="inspector" id="inspector" aria-label="Editing panel" data-tr-aria-label="Düzenleme paneli">
+      <div class="tabs" role="tablist" aria-label="Editing panel" data-tr-aria-label="Düzenleme paneli">
+        <button type="button" id="design-tab" role="tab" aria-controls="properties" aria-selected="true" data-tr="Özellikler">Properties</button>
+        <button type="button" id="comments-tab" role="tab" aria-controls="comments" aria-selected="false"><span data-tr="Yorumlar">Comments</span><span id="comments-count" hidden></span></button>
+      </div>
+      <div class="inspector-scroll" id="properties" role="tabpanel" aria-labelledby="design-tab"></div>
+      <div class="inspector-scroll" id="comments" role="tabpanel" aria-labelledby="comments-tab" hidden></div>
+    </aside>
+  </main>
+
+  <div class="popover" id="menu" role="menu" hidden></div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-header"><h2 id="dialog-title"></h2><button type="button" class="icon-button" id="close-dialog" aria-label="Close" data-tr-aria-label="Kapat" data-icon="close"></button></div>
+    <div id="dialog-content"></div>
+  </dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp" hidden>
+  <input type="file" id="document-input" accept=".json,application/json" hidden>
+  <script type="module">
+import { initLanguage, locale, t } from "./fairy-i18n.mjs";
+initLanguage();
+
+// public/editor/model.mjs
+var LAYER_TYPES = {
+  frame: t("\xC7er\xE7eve", "Frame"),
+  group: t("Grup", "Group"),
+  rectangle: t("Dikd\xF6rtgen", "Rectangle"),
+  ellipse: t("Elips", "Ellipse"),
+  text: t("Metin", "Text"),
+  path: t("Vekt\xF6r", "Vector"),
+  image: t("G\xF6rsel", "Image")
+};
+var FONT_FAMILIES = {
+  sans: 'Inter, "Open Sans", Arial, sans-serif',
+  serif: 'Georgia, "Noto Serif", "Times New Roman", serif',
+  mono: '"IBM Plex Mono", Consolas, "Liberation Mono", monospace'
+};
+var IMAGE_ADJUSTMENTS = { brightness: t("Parlaklık", "Brightness"), contrast: t("Kontrast", "Contrast"), saturation: t("Doygunluk", "Saturation") };
+function makeId() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
+}
+var validId = /^[a-zA-Z0-9_-]{1,80}$/;
+var pathPattern = /^[\d\s.,+\-eEMmLlHhVvCcSsQqTtAaZz]*$/;
+function asNumber(value, fallback, min, max) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
+}
+function cleanString(value, fallback, max) {
+  return typeof value === "string" ? value.slice(0, max) : fallback;
+}
+function cleanPaint(value, fallback) {
+  if (value === "none" || /^#[0-9a-fA-F]{6}$/.test(value)) return value;
+  return fallback;
+}
+function createLayer(type, attrs = {}) {
+  const fallback = {
+    id: makeId(),
+    parent: null,
+    order: 0,
+    type,
+    name: LAYER_TYPES[type],
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 100,
+    rotation: 0,
+    opacity: 100,
+    hidden: false,
+    locked: false,
+    fill: type === "text" ? "#233b32" : type === "frame" ? "#ffffff" : "#adcfc0",
+    stroke: "none",
+    strokeWidth: 1,
+    radius: 0
+  };
+  if (type === "frame") fallback.clip = true;
+  if (type === "group") fallback.fill = "none";
+  if (type === "text") {
+    Object.assign(fallback, { width: 210, height: 35, text: t("Metin", "Text"), font: "sans", size: 26, weight: 500, leading: 1.2, tracking: 0, align: "start" });
+  }
+  if (type === "path") Object.assign(fallback, { d: "", basisW: 100, basisH: 100 });
+  if (type === "image") Object.assign(fallback, { src: "", fill: "none", brightness: 0, contrast: 0, saturation: 0 });
+  return { ...fallback, ...attrs };
+}
+function normalizeLayer(raw) {
+  if (!raw || !Object.hasOwn(LAYER_TYPES, raw.type) || !validId.test(raw.id ?? "")) return null;
+  const type = raw.type;
+  const layer = createLayer(type, {
+    id: raw.id,
+    name: cleanString(raw.name, LAYER_TYPES[type], 100),
+    parent: typeof raw.parent === "string" && validId.test(raw.parent) ? raw.parent : null,
+    order: asNumber(raw.order, 0, -1e8, 1e8),
+    x: asNumber(raw.x, 0, -1e5, 1e5),
+    y: asNumber(raw.y, 0, -1e5, 1e5),
+    width: asNumber(raw.width, 100, 1, 2e4),
+    height: asNumber(raw.height, 100, 1, 2e4),
+    rotation: asNumber(raw.rotation, 0, -360, 360),
+    opacity: asNumber(raw.opacity, 100, 0, 100),
+    hidden: raw.hidden === true,
+    locked: raw.locked === true,
+    fill: cleanPaint(raw.fill, type === "text" ? "#233b32" : "none"),
+    stroke: cleanPaint(raw.stroke, "none"),
+    strokeWidth: asNumber(raw.strokeWidth, 1, 0, 128),
+    radius: asNumber(raw.radius, 0, 0, 1e4)
+  });
+  if (type === "frame") layer.clip = raw.clip !== false;
+  if (type === "text") {
+    Object.assign(layer, {
+      text: cleanString(raw.text, t("Metin", "Text"), 2500),
+      font: Object.hasOwn(FONT_FAMILIES, raw.font) ? raw.font : "sans",
+      size: asNumber(raw.size, 26, 4, 1500),
+      weight: asNumber(raw.weight, 500, 100, 900),
+      leading: asNumber(raw.leading, 1.2, 0.65, 4),
+      tracking: asNumber(raw.tracking, 0, -20, 150),
+      align: ["start", "middle", "end"].includes(raw.align) ? raw.align : "start"
+    });
+  }
+  if (type === "path") {
+    Object.assign(layer, {
+      d: typeof raw.d === "string" && raw.d.length <= 18e3 && pathPattern.test(raw.d) ? raw.d : "",
+      basisW: asNumber(raw.basisW, 100, 1, 2e4),
+      basisH: asNumber(raw.basisH, 100, 1, 2e4)
+    });
+  }
+  if (type === "image") {
+    layer.src = typeof raw.src === "string" && raw.src.length <= 71e4 && /^data:image\/(?:png|jpeg|webp);base64,[a-zA-Z0-9+/=]+$/.test(raw.src) ? raw.src : "";
+    for (const key of Object.keys(IMAGE_ADJUSTMENTS)) {
+      layer[key] = asNumber(typeof raw[key] === "number" ? raw[key] : 0, 0, -100, 100);
+    }
+  }
+  return layer;
+}
+function normalizeIssue(value) {
+  if (!value || typeof value.url !== "string" || value.url.length > 1600) return null;
+  try {
+    const url2 = new URL(value.url);
+    if (!["https:", "http:"].includes(url2.protocol) || url2.username || url2.password) return null;
+    const linkId = url2.pathname.match(/\/issue\/([a-zA-Z0-9_-]+)(?:\/|$)/)?.[1];
+    if (!linkId) return null;
+    return { id: linkId, url: url2.href };
+  } catch {
+    return null;
+  }
+}
+function normalizeComment(raw) {
+  if (!raw || !validId.test(raw.id ?? "") || typeof raw.text !== "string" || !raw.text.trim()) return null;
+  return {
+    id: raw.id,
+    x: asNumber(raw.x, 0, -1e5, 1e5),
+    y: asNumber(raw.y, 0, -1e5, 1e5),
+    name: cleanString(raw.name, t("Tasar\u0131mc\u0131", "Designer"), 35),
+    text: raw.text.trim().slice(0, 1e3),
+    created: asNumber(raw.created, 0, 0, 864e13),
+    resolved: raw.resolved === true
+  };
+}
+function normalizeDocument(raw) {
+  if (!raw || !Array.isArray(raw.layers) || raw.layers.length > 500) return null;
+  const map = /* @__PURE__ */ new Map();
+  for (const item of raw.layers) {
+    const layer = normalizeLayer(item);
+    if (layer && !map.has(layer.id)) map.set(layer.id, layer);
+  }
+  for (const layer of map.values()) {
+    const parent = map.get(layer.parent);
+    if (!parent || !["frame", "group"].includes(parent.type)) layer.parent = null;
+    let cursor = layer.parent;
+    const seen = /* @__PURE__ */ new Set([layer.id]);
+    while (cursor) {
+      if (seen.has(cursor) || seen.size >= 25) {
+        layer.parent = null;
+        break;
+      }
+      seen.add(cursor);
+      cursor = map.get(cursor)?.parent;
+    }
+  }
+  const comments = /* @__PURE__ */ new Map();
+  for (const item of Array.isArray(raw.comments) ? raw.comments.slice(0, 250) : []) {
+    const comment = normalizeComment(item);
+    if (comment && !comments.has(comment.id)) comments.set(comment.id, comment);
+  }
+  return {
+    name: cleanString(raw.name, t("\u0130simsiz tasar\u0131m", "Untitled design"), 80).trim() || t("\u0130simsiz tasar\u0131m", "Untitled design"),
+    issue: normalizeIssue(raw.issue),
+    layers: Array.from(map.values()),
+    comments: Array.from(comments.values())
+  };
+}
+function objectChanges(before, after) {
+  const updates = {};
+  for (const [key, value] of Object.entries(after)) {
+    if (JSON.stringify(value) !== JSON.stringify(before[key])) updates[key] = value;
+  }
+  return updates;
+}
+function listChanges(before, after) {
+  const oldItems = new Map(before.map((item) => [item.id, item]));
+  const changes = [];
+  for (const item of after) {
+    const previous = oldItems.get(item.id);
+    const fields = previous ? objectChanges(previous, item) : item;
+    if (Object.keys(fields).length) changes.push({ id: item.id, fields, create: !previous });
+    oldItems.delete(item.id);
+  }
+  for (const id of oldItems.keys()) changes.push({ id, remove: true });
+  return changes;
+}
+function createPatch(before, after) {
+  const { name, issue } = after;
+  return {
+    document: objectChanges(before, { name, issue }),
+    layers: listChanges(before.layers, after.layers),
+    comments: listChanges(before.comments, after.comments)
+  };
+}
+function hasChanges(patch) {
+  return Boolean(Object.keys(patch.document).length || patch.layers.length || patch.comments.length);
+}
+function applyListPatch(items, changes) {
+  if (!changes.length) return items;
+  const map = new Map(items.map((item) => [item.id, item]));
+  for (const change of changes) {
+    if (change.remove) map.delete(change.id);
+    else if (map.has(change.id) || change.create) map.set(change.id, { ...map.get(change.id), ...change.fields });
+  }
+  return Array.from(map.values());
+}
+function applyPatch(document2, patch) {
+  return {
+    ...document2,
+    ...patch.document,
+    layers: applyListPatch(document2.layers, patch.layers),
+    comments: applyListPatch(document2.comments, patch.comments)
+  };
+}
+function siblings(document2, parent) {
+  return document2.layers.filter((layer) => layer.parent === parent).sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+}
+function seedDocument(sample = true) {
+  if (!sample) return { name: t("\u0130simsiz tasar\u0131m", "Untitled design"), issue: null, layers: [], comments: [] };
+  const layers = [];
+  const add = (layerType, id, name, parent, x, y, width, height, attrs) => {
+    layers.push(createLayer(layerType, { id, name, parent, x, y, width, height, order: layers.length, ...attrs }));
+  };
+  const rect = (id, name, parent, x, y, width, height, fill) => add("rectangle", id, name, parent, x, y, width, height, { fill });
+  const text = (id, name, parent, x, y, width, height, value, style) => add("text", id, name, parent, x, y, width, height, { text: value, ...style });
+  const artPath = (id, name, d, fill, stroke = "none", strokeWidth = 1) => add(
+    "path",
+    id,
+    name,
+    "graphic",
+    0,
+    0,
+    344,
+    438,
+    { d, basisW: 344, basisH: 438, fill, stroke, strokeWidth }
+  );
+  add("frame", "poster", t("Sergi afi\u015Fi", "Exhibition poster"), null, 0, 0, 720, 502, { fill: "#f8f5eb" });
+  rect("index-mark", t("Ba\u015Fl\u0131k i\u015Fareti", "Heading mark"), "poster", 39, 46, 8, 8, "#367e6a");
+  text("eyebrow", t("Sergi kategorisi", "Exhibition category"), "poster", 56, 43, 230, 17, t("M\u0130MARLIK SERG\u0130S\u0130", "ARCHITECTURE EXHIBITION"), { font: "mono", size: 12, weight: 700, tracking: 2, fill: "#2b5b4e" });
+  text("headline", t("Kesit", "Section"), "poster", 33, 105, 300, 110, t("Kesit", "Section"), { font: "serif", size: 104, weight: 500, tracking: -7, fill: "#19362e" });
+  text("subtitle", t("Sergi metni", "Exhibition copy"), "poster", 40, 232, 285, 69, t("Mek\xE2n\u0131n i\xE7inden\nge\xE7en \xE7izgiler.", "Lines that run\nthrough space."), { font: "sans", size: 25, weight: 500, leading: 1.2, tracking: -0.65, fill: "#2a5248" });
+  rect("divider", t("Yatay \xE7izgi", "Horizontal line"), "poster", 40, 345, 251, 1, "#8ba79b");
+  text("dates", t("Sergi tarihi", "Exhibition dates"), "poster", 40, 361, 245, 25, t("12\u201328 EYL\xDCL", "12–28 SEPTEMBER"), { font: "mono", size: 17, weight: 700, tracking: 1.3, fill: "#1d4338" });
+  text("location", t("Sergi yeri", "Exhibition location"), "poster", 40, 390, 270, 20, t("Karak\xF6y, \u0130stanbul", "Karaköy, Istanbul"), { size: 15, weight: 500, fill: "#42675b" });
+  add("group", "graphic", t("Mimari \xE7izim", "Architectural drawing"), "poster", 342, 32, 344, 438, { fill: "none" });
+  rect("graphic-field", t("\xC7izim zemini", "Drawing background"), "graphic", 0, 0, 344, 438, "#183a32");
+  const grid2 = Array.from({ length: 11 }, (_, i) => {
+    const n = 19 + i * 30.6;
+    return "M" + n + " 20V418 M20 " + (27 + i * 36) + "H324";
+  }).join(" ");
+  artPath("construction-grid", t("Konstr\xFCksiyon \u0131zgaras\u0131", "Construction grid"), grid2, "none", "#315249", 0.8);
+  add("ellipse", "sun", t("Turuncu daire", "Orange circle"), "graphic", 224, 48, 67, 67, { fill: "#f4a487" });
+  artPath("floor", t("Zemin d\xFCzlemi", "Ground plane"), "M27 326L130 266L317 328L219 391Z", "#24574b", "#6ba696");
+  artPath("far-wall", t("Arka cephe", "Rear facade"), "M138 95L291 153L291 284L138 227Z", "#77b39f", "#bee5d4");
+  artPath("far-cut", t("Cephe a\xE7\u0131kl\u0131\u011F\u0131", "Facade opening"), "M159 122L268 163L268 244L159 203Z", "#2a6759", "#b9dace");
+  artPath("wall-lines", t("Cephe \xE7izgileri", "Facade lines"), "M177 129V210 M194 136V216 M211 141V223 M228 148V229 M245 155V236 M159 142L268 183 M159 163L268 204 M159 183L268 225", "none", "#7fb9a9", 0.85);
+  artPath("middle-wall", t("Yan duvar", "Side wall"), "M54 165L138 95L138 227L54 292Z", "#4e8b79", "#c0e6d3");
+  artPath("middle-cut", t("Duvar a\xE7\u0131kl\u0131\u011F\u0131", "Wall opening"), "M69 178L123 132L123 205L69 249Z", "#234f43", "#91bdac");
+  artPath("inner-plane", t("\u0130\xE7 d\xFCzlem", "Interior plane"), "M54 292L138 227L291 284L209 349Z", "#3b7565", "#98c7b7");
+  artPath("stair-plane", t("Merdiven g\xF6vdesi", "Stair body"), "M58 331L93 304L102 307L102 294L122 278L132 282L132 269L152 254L162 258L162 246L182 229L193 233L193 221L212 205L265 225L265 238L246 254L246 266L225 282L225 294L205 310L205 322L185 337L185 350L151 376Z", "#c5e7d6", "#e6f4e9", 1);
+  artPath("stair-side", t("Merdiven yan y\xFCz\xFC", "Stair side"), "M151 376L185 350V337L205 322V310L225 294V282L246 266V254L265 238V225L246 241V253L225 268V280L205 296V308L185 324V336L151 361Z", "#78ad98", "#d6f2df", 0.9);
+  artPath("treads", t("Basamak hatlar\u0131", "Step lines"), "M58 331L151 361 M93 304L185 336 M102 294L185 324 M122 278L205 308 M132 269L205 296 M152 254L225 280 M162 246L225 268 M182 229L246 253 M193 221L246 241 M212 205L265 225", "none", "#497d6b", 0.85);
+  artPath("draft-marks", t("\xD6l\xE7\xFC \xE7izgileri", "Dimension lines"), "M31 166V94H110 M29 165H38 M29 94H38 M137 70V91 M53 145V160 M27 339L212 410L318 344 M24 339L30 346 M209 408L215 415 M315 341L321 348", "none", "#88b8a8", 0.85);
+  text("drawing-label", t("\xC7izim etiketi", "Drawing label"), "graphic", 20, 24, 190, 16, t("KES\u0130T A\u2014A", "SECTION A—A"), { font: "mono", size: 11, weight: 500, tracking: 1.25, fill: "#d2ecdf" });
+  return { name: t("Kesit \xB7 Sergi afi\u015Fi", "Section · Exhibition poster"), layers, comments: [], issue: null };
+}
+
+// public/editor/canvas.mjs
+var namespace = "http://www.w3.org/2000/svg";
+var round = (number, places = 1) => Number(number.toFixed(places));
+var clamp = (number, min, max) => Math.max(min, Math.min(max, number));
+function svg(tag, attrs = {}, content) {
+  const node = document.createElementNS(namespace, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value !== void 0 && value !== null) node.setAttribute(key, String(value));
+  }
+  if (content !== void 0) node.textContent = content;
+  return node;
+}
+function localMatrix(layer) {
+  return new DOMMatrix().translate(layer.x, layer.y).translate(layer.width / 2, layer.height / 2).rotate(layer.rotation).translate(-layer.width / 2, -layer.height / 2);
+}
+function globalMatrix(layer, byId2) {
+  const chain = [layer];
+  let parent = byId2.get(layer.parent);
+  while (parent && chain.length < 26) {
+    chain.push(parent);
+    parent = byId2.get(parent.parent);
+  }
+  return chain.reverse().reduce((total, item) => total.multiply(localMatrix(item)), new DOMMatrix());
+}
+var transformPoint = (point, matrix) => new DOMPoint(point.x, point.y).matrixTransform(matrix);
+function rectOf(layers, byId2) {
+  const points = layers.flatMap((layer) => {
+    const m = globalMatrix(layer, byId2);
+    return [[0, 0], [layer.width, 0], [0, layer.height], [layer.width, layer.height]].map(([x, y]) => transformPoint({ x, y }, m));
+  });
+  if (!points.length) return null;
+  const left = Math.min(...points.map((point) => point.x));
+  const top = Math.min(...points.map((point) => point.y));
+  return {
+    x: left,
+    y: top,
+    width: Math.max(1, Math.max(...points.map((point) => point.x)) - left),
+    height: Math.max(1, Math.max(...points.map((point) => point.y)) - top)
+  };
+}
+function shapeNode(layer, defs) {
+  const paint2 = {
+    fill: layer.fill,
+    stroke: layer.stroke,
+    "stroke-width": layer.strokeWidth,
+    "stroke-linejoin": "round",
+    "stroke-linecap": "round"
+  };
+  const { width: w, height: h } = layer;
+  if (layer.type === "rectangle" || layer.type === "frame") {
+    return svg("rect", { width: w, height: h, rx: Math.min(layer.radius, w / 2, h / 2), ...paint2 });
+  }
+  if (layer.type === "ellipse") return svg("ellipse", { cx: w / 2, cy: h / 2, rx: w / 2, ry: h / 2, ...paint2 });
+  if (layer.type === "path") {
+    return svg("path", { d: layer.d, transform: "scale(" + w / layer.basisW + " " + h / layer.basisH + ")", ...paint2 });
+  }
+  if (layer.type === "image") {
+    const image = svg("image", { href: layer.src, width: w, height: h, preserveAspectRatio: "none" });
+    const { brightness, contrast, saturation } = layer;
+    if (brightness || contrast || saturation) {
+      const id = "image-adjustments-" + layer.id;
+      const filter = svg("filter", { id, x: 0, y: 0, width: "100%", height: "100%", "color-interpolation-filters": "sRGB" });
+      if (saturation) filter.append(svg("feColorMatrix", { type: "saturate", values: 1 + saturation / 100 }));
+      if (brightness || contrast) {
+        const transfer = svg("feComponentTransfer");
+        const slope = 1 + contrast / 100;
+        const intercept = (1 - slope) / 2 + brightness / 100;
+        for (const tag of ["feFuncR", "feFuncG", "feFuncB"]) {
+          transfer.append(svg(tag, { type: "linear", slope, intercept }));
+        }
+        filter.append(transfer);
+      }
+      defs.append(filter);
+      image.setAttribute("filter", "url(#" + id + ")");
+    }
+    return image;
+  }
+  if (layer.type === "text") {
+    const x = layer.align === "middle" ? w / 2 : layer.align === "end" ? w : 0;
+    const text = svg("text", {
+      "font-family": FONT_FAMILIES[layer.font],
+      "font-size": layer.size,
+      "font-weight": layer.weight,
+      "letter-spacing": layer.tracking,
+      "text-anchor": layer.align,
+      "xml:space": "preserve",
+      ...paint2
+    });
+    const lines = layer.text.split("\n");
+    for (let index = 0; index < lines.length; index++) {
+      text.append(svg("tspan", { x, y: layer.size * (0.85 + index * layer.leading) }, lines[index]));
+    }
+    return text;
+  }
+  return null;
+}
+function paintArt(doc, defs, root, { stage = false, scale = 1, single = null } = {}) {
+  const map = new Map(doc.layers.map((layer) => [layer.id, layer]));
+  const groups = /* @__PURE__ */ new Map();
+  for (const layer of doc.layers) {
+    if (!groups.has(layer.parent)) groups.set(layer.parent, []);
+    groups.get(layer.parent).push(layer);
+  }
+  for (const layers of groups.values()) layers.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const draw = (layer, blocked = false, mounted = false) => {
+    if (layer.hidden) return null;
+    const isLocked = blocked || layer.locked;
+    const pose = mounted ? globalMatrix(layer, map) : localMatrix(layer);
+    const transform = "matrix(" + [pose.a, pose.b, pose.c, pose.d, pose.e, pose.f].join(" ") + ")";
+    const element = svg("g", {
+      transform,
+      opacity: layer.opacity / 100,
+      "data-layer": stage && !isLocked ? layer.id : null,
+      "pointer-events": stage && isLocked ? "none" : null
+    });
+    if (stage && !blocked && layer.type === "frame" && layer.parent === null) {
+      const tag = svg("text", { x: 1, y: -11 / scale, "font-size": 13 / scale, "font-weight": 650, class: "frame-tag" }, layer.name);
+      element.append(tag);
+    }
+    if (stage && layer.type === "text") {
+      element.append(svg("rect", { width: layer.width, height: layer.height, fill: "transparent", "pointer-events": "all" }));
+    }
+    const content = shapeNode(layer, defs);
+    if (content) {
+      if (stage && layer.type === "frame" && layer.parent === null) content.classList.add("frame-surface");
+      element.append(content);
+    }
+    const children = groups.get(layer.id);
+    if (children?.length) {
+      const appended = svg("g");
+      if (layer.clip) {
+        const clipId = "clip-" + layer.id;
+        const clip = svg("clipPath", { id: clipId });
+        clip.append(svg("rect", { width: layer.width, height: layer.height, rx: Math.min(layer.radius, layer.width / 2, layer.height / 2) }));
+        defs.append(clip);
+        appended.setAttribute("clip-path", "url(#" + clipId + ")");
+      }
+      for (const child of children) {
+        const painted = draw(child, isLocked);
+        if (painted) appended.append(painted);
+      }
+      element.append(appended);
+    }
+    return element;
+  };
+  const roots = single ? [map.get(single)].filter(Boolean) : groups.get(null) ?? [];
+  const nodes = roots.map((layer) => draw(layer, false, Boolean(single))).filter(Boolean);
+  root.replaceChildren(...nodes);
+}
+var handles = { nw: [0, 0], n: [0.5, 0], ne: [1, 0], e: [1, 0.5], se: [1, 1], s: [0.5, 1], sw: [0, 1], w: [0, 0.5] };
+function paintSelection(doc, root, selected, scale, hover = null, draft = null) {
+  const byId2 = new Map(doc.layers.map((layer) => [layer.id, layer]));
+  const objects = [];
+  const thickness = 1.45 / scale;
+  const addShape = (id, handle, pale) => {
+    const layer = byId2.get(id);
+    if (!layer || layer.hidden) return;
+    const transform = globalMatrix(layer, byId2);
+    const outline = svg("g", { transform: "matrix(" + [transform.a, transform.b, transform.c, transform.d, transform.e, transform.f].join(" ") + ")" });
+    outline.append(svg("rect", {
+      width: layer.width,
+      height: layer.height,
+      fill: "none",
+      stroke: "var(--select)",
+      "stroke-width": pale ? thickness * 0.7 : thickness,
+      "pointer-events": "none",
+      opacity: pale ? 0.55 : 1
+    }));
+    if (handle && !layer.locked) {
+      const size = 7 / scale;
+      for (const [key, [x, y]] of Object.entries(handles)) {
+        outline.append(svg("rect", {
+          x: layer.width * x - size / 2,
+          y: layer.height * y - size / 2,
+          width: size,
+          height: size,
+          fill: "#fcfffd",
+          stroke: "var(--select)",
+          "stroke-width": thickness * 0.82,
+          "data-resize": key
+        }));
+      }
+    }
+    objects.push(outline);
+  };
+  if (hover && !selected.has(hover)) addShape(hover, false, true);
+  for (const id of selected) addShape(id, selected.size === 1, false);
+  if (draft?.type === "pen") {
+    const { points, pointer } = draft;
+    const pointsString = [...points, pointer].filter(Boolean).map((point) => point.x + "," + point.y).join(" ");
+    objects.push(svg("polyline", { points: pointsString, fill: "none", stroke: "var(--select)", "stroke-width": thickness, "pointer-events": "none" }));
+    for (const point of points) {
+      objects.push(svg("circle", { cx: point.x, cy: point.y, r: 3.5 / scale, fill: "#fcfffd", stroke: "var(--select)", "stroke-width": thickness, "pointer-events": "none" }));
+    }
+  }
+  root.replaceChildren(...objects);
+}
+function exportArtwork(doc, single) {
+  const roots = doc.layers.filter((layer) => !layer.hidden && (single ? layer.id === single : layer.parent === null));
+  const byId2 = new Map(doc.layers.map((layer) => [layer.id, layer]));
+  const bounds = rectOf(roots, byId2);
+  if (!bounds) return null;
+  const pad = roots.length === 1 && roots[0].type === "frame" ? 0 : 4;
+  const width = Math.ceil(bounds.width + 2 * pad);
+  const height = Math.ceil(bounds.height + 2 * pad);
+  const image = svg("svg", { xmlns: namespace, width, height, viewBox: [bounds.x - pad, bounds.y - pad, width, height].join(" ") });
+  const defs = svg("defs");
+  const artwork = svg("g");
+  image.append(defs, artwork);
+  paintArt(doc, defs, artwork, { single });
+  return { xml: new XMLSerializer().serializeToString(image), width, height };
+}
+
+// public/editor/sync.mjs
+function storageGet(store, key) {
+  try {
+    return JSON.parse(window[store].getItem(key));
+  } catch {
+    return null;
+  }
+}
+function storageSet(store, key, value) {
+  try {
+    window[store].setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+var stateByMode = { site: "shared", youtrack: "youtrack", local: "local" };
+var DesignSync = class {
+  constructor({ room: room2, sample, host: host2, onDocument, onStatus, onParticipants }) {
+    this.id = makeId();
+    this.host = host2;
+    this.room = room2;
+    this.seed = sample;
+    this.mode = host2 ? "youtrack" : location.pathname.startsWith("/editor/") && location.protocol !== "file:" ? "site" : "local";
+    this.key = "atolye-v1:" + room2;
+    this.cached = normalizeDocument(storageGet("localStorage", this.key + ":document")?.document);
+    this.name = storageGet("localStorage", "atolye-display-name") || t("Tasar\u0131mc\u0131", "Designer");
+    this.base = this.cached ?? this.seed;
+    this.revision = 0;
+    this.pending = storageGet("sessionStorage", this.key + ":pending") ?? [];
+    this.document = this.pending.reduce((document2, item) => applyPatch(document2, item.patch), this.base);
+    this.onDocument = onDocument;
+    this.onStatus = onStatus;
+    this.onParticipants = onParticipants;
+    this.peers = /* @__PURE__ */ new Map();
+    this.cursor = null;
+    this.failures = 0;
+    this.connected = false;
+    this.savedLocally = true;
+    this.sizeLimited = false;
+    this.batch = null;
+    this.busy = false;
+    this.queued = false;
+    this.schedule = 0;
+    if (this.mode === "local" && location.protocol !== "file:" && "BroadcastChannel" in window) {
+      try {
+        this.channel = new BroadcastChannel(this.key);
+        this.channel.onmessage = (event) => this.receiveLocal(event.data);
+      } catch {
+      }
+    }
+  }
+  get participants() {
+    return Array.from(this.peers.values()).filter((peer) => Date.now() - peer.last < 16e3 && peer.id !== this.id);
+  }
+  get state() {
+    if (this.sizeLimited) return "limit";
+    if (this.failures) return "offline";
+    if (this.pending.length) return "saving";
+    if (!this.savedLocally) return "memory";
+    return this.connected ? stateByMode[this.mode] : "connecting";
+  }
+  start() {
+    this.onStatus(this.state);
+    void this.tick();
+    window.addEventListener("online", () => void this.tick());
+    window.addEventListener("visibilitychange", () => {
+      if (!document.hidden) void this.tick();
+    });
+    window.addEventListener("storage", (event) => {
+      if (this.mode === "local" && event.key === this.key + ":document") this.syncLocal();
+    });
+  }
+  changeName(name) {
+    this.name = name.trim().slice(0, 35) || t("Tasar\u0131mc\u0131", "Designer");
+    storageSet("localStorage", "atolye-display-name", this.name);
+    void this.tick();
+  }
+  updateCursor(position) {
+    this.cursor = position;
+  }
+  enqueue(patch) {
+    this.pending.push({ patch, id: makeId() });
+    this.sizeLimited = false;
+    storageSet("sessionStorage", this.key + ":pending", this.pending);
+    this.document = applyPatch(this.document, patch);
+    this.onStatus("saving");
+    void this.tick();
+  }
+  receiveLocal(packet) {
+    if (!packet || packet.id === this.id) return;
+    if (packet.type === "presence") {
+      this.peers.set(packet.id, { id: packet.id, name: packet.name, cursor: packet.cursor, last: Date.now() });
+      this.onParticipants(this.participants);
+    } else {
+      this.syncLocal();
+    }
+  }
+  syncLocal() {
+    const latest = normalizeDocument(storageGet("localStorage", this.key + ":document")?.document);
+    if (!latest || JSON.stringify(latest) === JSON.stringify(this.base)) return;
+    this.reconcile(latest);
+  }
+  reconcile(base) {
+    this.base = base;
+    const next = this.pending.reduce((document2, item) => applyPatch(document2, item.patch), base);
+    if (JSON.stringify(this.document) !== JSON.stringify(next)) {
+      this.document = next;
+      this.onDocument(next);
+    }
+  }
+  async exchange(data) {
+    if (this.host) {
+      const options = data.mutation ? { scope: true, method: "POST", body: data } : { scope: true, method: "GET" };
+      return this.host.fetchApp("backend/document", options);
+    }
+    const response = await fetch("/api/room", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+      signal: AbortSignal.timeout(6e3),
+      cache: "no-store"
+    });
+    if (!response.ok) throw new Error(t("Senkronizasyon ba\u015Far\u0131s\u0131z (", "Sync failed (") + response.status + ")");
+    return response.json();
+  }
+  persistBase() {
+    if (this.mode === "youtrack") return;
+    storageSet("localStorage", this.key + ":document", { document: this.base });
+  }
+  async tick() {
+    if (this.busy) {
+      this.queued = true;
+      return;
+    }
+    window.clearTimeout(this.schedule);
+    this.busy = true;
+    try {
+      if (this.mode === "local") {
+        this.syncLocal();
+        if (this.pending.length) {
+          this.base = this.pending.reduce((document2, item) => applyPatch(document2, item.patch), this.base);
+          this.pending.length = 0;
+          this.savedLocally = storageSet("localStorage", this.key + ":document", { document: this.base });
+          storageSet("sessionStorage", this.key + ":pending", []);
+          this.channel?.postMessage({ type: "document", id: this.id });
+        }
+        this.connected = true;
+        this.channel?.postMessage({ type: "presence", id: this.id, name: this.name, cursor: this.cursor });
+        this.onParticipants(this.participants);
+        this.onStatus(this.state);
+        return;
+      }
+      if (document.hidden && this.connected && !this.pending.length) return;
+      if (!this.sizeLimited && !this.batch && this.pending.length) this.batch = this.pending.slice();
+      const sending = this.batch;
+      const mutation = sending?.at(-1)?.id;
+      const documentToSend = sending?.reduce((document2, item) => applyPatch(document2, item.patch), this.base);
+      const data = {
+        room: this.room,
+        actor: this.id,
+        name: this.name,
+        cursor: this.cursor,
+        revision: this.revision,
+        ...mutation ? { mutation, document: documentToSend } : {}
+      };
+      const response = await this.exchange(data);
+      if (!response || response.error || !Number.isSafeInteger(response.revision)) {
+        if (response?.error === "document_limit") {
+          this.sizeLimited = this.pending.length === sending?.length;
+          this.batch = null;
+          this.onStatus("limit");
+          return;
+        }
+        throw new Error(t("Yan\u0131t al\u0131namad\u0131", "No response received"));
+      }
+      const raw = response.document;
+      const remote = normalizeDocument(raw);
+      if (raw && !remote) throw new Error(t("Belge okunamad\u0131", "Unable to read the document"));
+      if (sending && response.accepted) {
+        this.pending.splice(0, sending.length);
+        storageSet("sessionStorage", this.key + ":pending", this.pending);
+      }
+      this.batch = null;
+      if (remote || this.revision !== response.revision || !this.connected) {
+        this.revision = response.revision;
+        this.reconcile(remote ?? this.seed);
+        this.persistBase();
+      }
+      const peers = response.participants ?? [];
+      this.peers = new Map(peers.map((peer) => [peer.id, { ...peer, last: Date.now() }]));
+      this.onParticipants(this.participants);
+      this.connected = true;
+      this.failures = 0;
+      this.onStatus(this.state);
+    } catch {
+      this.failures++;
+      this.onStatus("offline");
+    } finally {
+      this.busy = false;
+      const short = this.queued || !this.sizeLimited && !this.failures && this.pending.length && this.connected;
+      const interval = this.mode === "youtrack" ? 3200 : 1e3;
+      const delay = short ? 230 : this.failures ? Math.min(5e3, interval * this.failures) : interval;
+      this.queued = false;
+      this.schedule = window.setTimeout(() => void this.tick(), delay);
+    }
+  }
+};
+
+// public/editor/icons.mjs
+var icons = {
+  select: '<path d="m5 3 14 10-7 .9-3 6.5L5 3Z"/>',
+  hand: '<path d="M9 12V6a1.4 1.4 0 0 1 2.8 0v5-7a1.4 1.4 0 0 1 2.8 0v7-5a1.4 1.4 0 0 1 2.8 0v6-3a1.4 1.4 0 0 1 2.8 0v5.5c0 3.5-2.8 6-6.2 6h-1.3c-2.2 0-3.6-1.1-4.6-2.5l-4-5.7a1.5 1.5 0 0 1 2.2-1.8L9 13"/>',
+  frame: '<path d="M8 3 6 21M18 3l-2 18M3 8h18M3 16h18"/>',
+  group: '<path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M8 8h8v8H8z"/>',
+  rectangle: '<rect x="4" y="4" width="16" height="16" rx="1.5"/>',
+  ellipse: '<circle cx="12" cy="12" r="8"/>',
+  line: '<path d="M5 19 19 5"/>',
+  text: '<path d="M4 7V4h16v3M12 4v16m-4 0h8"/>',
+  pen: '<path d="m13 5 6 6-5 8-10 1 1-10 8-5Zm-.5.5 2-2a2.1 2.1 0 0 1 3 0l3 3a2.1 2.1 0 0 1 0 3l-2 2M4 20l6-6"/><circle cx="11.5" cy="12.5" r="1.6"/>',
+  image: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="9.5" r="1.5"/><path d="m4 17 4-4 3 3 4-5 5 6"/>',
+  comment: '<path d="M20.5 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.5-3A7.5 7.5 0 1 1 20.5 11.5Z"/><path d="M9 11h7m-7 3h4"/>',
+  link: '<path d="m10.4 13.6 3.2-3.2M8.2 15.8l-1.4 1.4a3 3 0 0 1-4.2-4.2l3.2-3.2a3 3 0 0 1 4.2 0m4 4.4a3 3 0 0 0 4.2 0l3.2-3.2a3 3 0 0 0-4.2-4.2l-1.4 1.4"/>',
+  download: '<path d="M12 3.5v11m-4-4 4 4 4-4M5 15v4.5h14V15"/>',
+  upload: '<path d="M12 15V4m-4 4 4-4 4 4M5 15v4.5h14V15"/>',
+  cloud: '<path d="M7 17H6a3.5 3.5 0 1 1 .5-7A5.5 5.5 0 0 1 17 9a4 4 0 1 1 1 8h-2m-7-1 2 2 4-4"/>',
+  offline: '<path d="M7 18H6a3.5 3.5 0 0 1-2-6.4M18 18a4 4 0 0 0-1-8 5.5 5.5 0 0 0-9-2.6M4 4l16 16"/>',
+  users: '<circle cx="9" cy="8" r="3"/><path d="M3.5 19v-1.5A4.5 4.5 0 0 1 8 13h2a4.5 4.5 0 0 1 4.5 4.5V19M16 5a3 3 0 1 1 0 6m1 2.2a4.3 4.3 0 0 1 3.5 4.3V19"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  grid: '<path d="M5 5h.1M12 5h.1M19 5h.1M5 12h.1M12 12h.1M19 12h.1M5 19h.1M12 19h.1M19 19h.1" stroke-width="3"/>',
+  fit: '<path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M8 8h8v8H8z"/>',
+  help: '<circle cx="12" cy="12" r="8.5"/><path d="M9.5 9.3a2.5 2.5 0 1 1 3.6 2.3c-.7.4-1.1.9-1.1 1.9m0 2.8h.1"/>',
+  lock: '<rect x="5.5" y="10.5" width="13" height="10" rx="1.8"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5M12 14.5v2"/>',
+  unlock: '<rect x="5.5" y="10.5" width="13" height="10" rx="1.8"/><path d="M8 10.5V7a4 4 0 0 1 7.6-1.7M12 14.5v2"/>',
+  eye: '<path d="M3 12c2.3-3.6 5.3-5.5 9-5.5s6.7 1.9 9 5.5c-2.3 3.6-5.3 5.5-9 5.5S5.3 15.6 3 12Z"/><circle cx="12" cy="12" r="2.3"/>',
+  eyeOff: '<path d="M5 5l14 14M10 6.7a10 10 0 0 1 2-.2c3.7 0 6.7 1.9 9 5.5a13 13 0 0 1-2.2 2.6m-3 2.2a10 10 0 0 1-3.8.7c-3.7 0-6.7-1.9-9-5.5a13.6 13.6 0 0 1 3.2-3.5"/>',
+  up: '<path d="m6 14 6-6 6 6"/>',
+  down: '<path d="m6 10 6 6 6-6"/>',
+  rotation: '<path d="M6 10a6.5 6.5 0 1 1 1.8 7.5M6 5v5h5"/>',
+  duplicate: '<rect x="8" y="8" width="11" height="11" rx="1.5"/><path d="M15 5H5v10"/>',
+  delete: '<path d="M5 7h14m-2 0-.7 12H7.7L7 7m3 3v6m4-6v6M9 7V4h6v3"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  panels: '<rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M9 4.5v15"/>',
+  inspect: '<rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M15 4.5v15"/>',
+  alignLeft: '<path d="M5 4v16m3-13h10v4H8zM8 14h7v4H8z"/>',
+  alignCenter: '<path d="M12 4v16M6 7h12v4H6zM8 14h8v4H8z"/>',
+  alignRight: '<path d="M19 4v16M6 7h10v4H6zM9 14h7v4H9z"/>',
+  undo: '<path d="M8 5 4 9l4 4M4 9h9a5.5 5.5 0 0 1 0 11"/>',
+  redo: '<path d="m16 5 4 4-4 4m4-4h-9a5.5 5.5 0 0 0 0 11"/>',
+  file: '<path d="M6 3.5h8l4 4v13H6zM14 3.5v5h4"/>'
+};
+function iconMarkup(name) {
+  return '<svg class="svg-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (icons[name] ?? icons.file) + "</svg>";
+}
+function mountIcons(root = document) {
+  for (const node of root.querySelectorAll("[data-icon]")) node.innerHTML = iconMarkup(node.dataset.icon);
+}
+
+// public/editor/panels.mjs
+var el = (tag, className, content) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (content !== void 0) node.textContent = content;
+  return node;
+};
+function button(label, icon, click, className = "icon-button", visible = false) {
+  const node = el("button", className);
+  node.type = "button";
+  node.setAttribute("aria-label", label);
+  if (icon) node.innerHTML = iconMarkup(icon);
+  if (visible) node.append(el("span", "", label));
+  node.addEventListener("click", click);
+  return node;
+}
+var typeIcon = (type) => type === "path" ? "pen" : type;
+function renderLayers(root, count, doc, selection2, folded2, actions) {
+  const all = new Set(doc.layers.map((item) => item.parent));
+  const rows = [];
+  let dragged = null;
+  let dropRow = null;
+  const renderBranch = (parent, depth) => {
+    for (const layer of siblings(doc, parent).reverse()) {
+      const row = el("div", "layer-row");
+      row.style.setProperty("--depth", Math.min(depth, 5));
+      row.classList.toggle("selected", selection2.has(layer.id));
+      row.classList.toggle("invisible", layer.hidden);
+      row.dataset.id = layer.id;
+      const toggle = all.has(layer.id) ? button(t("Alt katmanlar", "Child layers"), "chevron", () => actions.fold(layer.id), "icon-button layer-expander") : el("div", "layer-spacer");
+      if (all.has(layer.id)) toggle.setAttribute("aria-expanded", !folded2.has(layer.id));
+      const main = button(layer.name, null, (event) => actions.select(layer.id, event.shiftKey), "layer-main");
+      const thumbnail = el("span", "layer-thumbnail");
+      thumbnail.setAttribute("aria-hidden", "true");
+      if (layer.type === "image" && layer.src) {
+        const image = el("img");
+        image.alt = "";
+        image.draggable = false;
+        image.src = layer.src;
+        thumbnail.append(image);
+      } else if (["rectangle", "ellipse"].includes(layer.type) && layer.fill !== "none") {
+        const swatch = el("span", "layer-swatch");
+        swatch.classList.toggle("round", layer.type === "ellipse");
+        swatch.style.setProperty("--layer-paint", layer.fill);
+        thumbnail.append(swatch);
+      } else {
+        thumbnail.innerHTML = iconMarkup(typeIcon(layer.type));
+      }
+      main.setAttribute("aria-pressed", selection2.has(layer.id));
+      main.append(thumbnail, el("span", "layer-caption", layer.name));
+      main.title = layer.name;
+      main.addEventListener("dblclick", () => actions.rename(layer.id));
+      main.draggable = actions.canMove(layer);
+      main.addEventListener("dragstart", (event) => {
+        if (!main.draggable) {
+          event.preventDefault();
+          return;
+        }
+        dragged = layer;
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("application/x-atolye-layer", layer.id);
+      });
+      main.addEventListener("dragend", () => {
+        if (dropRow) delete dropRow.dataset.drop;
+        dropRow = null;
+        dragged = null;
+      });
+      row.addEventListener("dragover", (event) => {
+        if (!dragged || dragged.id === layer.id || dragged.parent !== layer.parent) return;
+        event.preventDefault();
+        if (dropRow && dropRow !== row) delete dropRow.dataset.drop;
+        const bounds = row.getBoundingClientRect();
+        row.dataset.drop = event.clientY < bounds.top + bounds.height / 2 ? "above" : "below";
+        event.dataTransfer.dropEffect = "move";
+        dropRow = row;
+      });
+      row.addEventListener("dragleave", (event) => {
+        if (!row.contains(event.relatedTarget)) delete row.dataset.drop;
+      });
+      row.addEventListener("drop", (event) => {
+        if (!dragged || !row.dataset.drop) return;
+        event.preventDefault();
+        const above = row.dataset.drop === "above";
+        delete row.dataset.drop;
+        actions.move(dragged.id, layer.id, above);
+      });
+      const visibility = button(layer.hidden ? t("Katman\u0131 g\xF6ster", "Show layer") : t("Katman\u0131 gizle", "Hide layer"), layer.hidden ? "eyeOff" : "eye", () => actions.update(layer.id, { hidden: !layer.hidden }), "icon-button layer-action");
+      visibility.setAttribute("aria-pressed", layer.hidden);
+      const lock = button(layer.locked ? t("Katman kilidini a\xE7", "Unlock layer") : t("Katman\u0131 kilitle", "Lock layer"), layer.locked ? "lock" : "unlock", () => actions.update(layer.id, { locked: !layer.locked }), "icon-button layer-action");
+      lock.setAttribute("aria-pressed", layer.locked);
+      row.append(toggle, main, visibility, lock);
+      rows.push(row);
+      if (!folded2.has(layer.id) && all.has(layer.id)) renderBranch(layer.id, depth + 1);
+    }
+  };
+  renderBranch(null, 0);
+  if (!rows.length) rows.push(el("p", "empty-state", t("Ara\xE7 \xE7ubu\u011Fundan bir \xE7er\xE7eve veya \u015Fekil ekleyin.", "Add a frame or shape from the toolbar.")));
+  root.replaceChildren(...rows);
+  count.textContent = doc.layers.length + t(" katman", " layers");
+}
+function numberField(label, value, onChange, options = {}) {
+  const wrap = el("label", "field");
+  const caption = el("span", "field-label", label);
+  const field = el("input");
+  field.type = "number";
+  field.step = options.step ?? "any";
+  field.value = String(value);
+  field.setAttribute("aria-label", options.name ?? label);
+  if (options.min !== void 0) field.min = options.min;
+  if (options.max !== void 0) field.max = options.max;
+  if (options.attr) field.dataset.property = options.attr;
+  field.addEventListener("change", () => {
+    if (Number.isFinite(field.valueAsNumber)) {
+      let next = field.valueAsNumber;
+      if (options.min !== void 0) next = Math.max(options.min, next);
+      if (options.max !== void 0) next = Math.min(options.max, next);
+      field.value = String(next);
+      onChange(next);
+    } else {
+      field.value = String(value);
+    }
+  });
+  field.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") field.blur();
+  });
+  wrap.append(caption, field);
+  return wrap;
+}
+function section(title, ...children) {
+  const node = el("section", "property-group");
+  node.append(el("h3", "", title), ...children);
+  return node;
+}
+function selectField(label, options, current, onChange) {
+  const select = el("select", "select-field");
+  select.setAttribute("aria-label", label);
+  for (const [value, caption] of options) {
+    const option = el("option", "", caption);
+    option.value = value;
+    select.append(option);
+  }
+  select.value = current;
+  select.addEventListener("change", () => onChange(select.value));
+  return select;
+}
+function paintField(label, value, onChange) {
+  const wrap = el("div", "full-field");
+  const picker = el("input");
+  picker.type = "color";
+  picker.value = value === "none" ? "#66766e" : value;
+  picker.setAttribute("aria-label", label + t(" rengi", " color"));
+  const hex = el("input");
+  hex.type = "text";
+  hex.value = value === "none" ? t("Yok", "None") : value.toUpperCase();
+  hex.maxLength = 7;
+  hex.setAttribute("aria-label", label + " HEX");
+  hex.addEventListener("change", () => {
+    let entered = hex.value.trim();
+    if (/^[a-f0-9]{6}$/i.test(entered)) entered = "#" + entered;
+    if (/^#[a-f0-9]{6}$/i.test(entered)) onChange(entered.toLowerCase());
+    else if (["yok", "none", ""].includes(entered.toLowerCase())) onChange("none");
+    else hex.value = value === "none" ? t("Yok", "None") : value.toUpperCase();
+  });
+  picker.addEventListener("input", () => {
+    hex.value = picker.value.toUpperCase();
+  });
+  picker.addEventListener("change", () => onChange(picker.value));
+  hex.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") hex.blur();
+  });
+  wrap.append(picker, hex);
+  return wrap;
+}
+function renderProperties(root, layers, actions) {
+  if (!layers.length) {
+    root.replaceChildren(el("p", "empty-state", t("\xD6zelliklerini g\xF6rmek i\xE7in tuvalden veya katman listesinden bir \xF6\u011Fe se\xE7in.", "Select an item on the canvas or in the layer list to see its properties.")));
+    return;
+  }
+  if (layers.length > 1) {
+    const controls = el("div", "item-tools");
+    controls.append(
+      button(t("Sola hizala", "Align left"), "alignLeft", () => actions.align("left")),
+      button(t("Ortaya hizala", "Align center"), "alignCenter", () => actions.align("center")),
+      button(t("Sa\u011Fa hizala", "Align right"), "alignRight", () => actions.align("right")),
+      button(t("Grupla", "Group"), "group", actions.group, "button button-secondary", true)
+    );
+    root.replaceChildren(section(layers.length + t(" katman se\xE7ili", " layers selected"), controls));
+    return;
+  }
+  const layer = layers[0];
+  const update = (name2, value) => actions.update(layer.id, { [name2]: value });
+  const heading = el("div", "selection-heading");
+  heading.innerHTML = iconMarkup(typeIcon(layer.type));
+  const headingText = el("div");
+  headingText.style.minWidth = "0";
+  const name = el("input", "form-input");
+  name.value = layer.name;
+  name.maxLength = 100;
+  name.id = "layer-name";
+  name.setAttribute("aria-label", t("Katman ad\u0131", "Layer name"));
+  name.addEventListener("change", () => {
+    if (name.value.trim()) update("name", name.value.trim());
+  });
+  name.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") name.blur();
+  });
+  headingText.append(name, el("span", "type-label", LAYER_TYPES[layer.type]));
+  heading.append(headingText);
+  const fields = el("div", "field-grid");
+  const numeric = (attr, label, title, min, max) => numberField(
+    label,
+    layer[attr],
+    (value) => update(attr, value),
+    { name: title, attr, min, max }
+  );
+  fields.append(
+    numeric("x", "X", t("X konumu", "X position"), -1e5, 1e5),
+    numeric("y", "Y", t("Y konumu", "Y position"), -1e5, 1e5),
+    numeric("width", "W", t("Geni\u015Flik", "Width"), 1, 2e4),
+    numeric("height", "H", t("Y\xFCkseklik", "Height"), 1, 2e4),
+    numeric("rotation", "\xB0", t("D\xF6nd\xFCrme", "Rotation"), -360, 360),
+    numeric("opacity", "%", t("Opakl\u0131k", "Opacity"), 0, 100)
+  );
+  const sections = [heading, section(t("Konum ve boyut", "Position and size"), fields)];
+  if (layer.type === "image") {
+    const adjustments = el("div", "field-grid image-adjustments");
+    const disabled = actions.isLocked(layer);
+    for (const [key, label] of Object.entries(IMAGE_ADJUSTMENTS)) {
+      const control = numeric(key, label, label, -100, 100);
+      control.querySelector("input").disabled = disabled;
+      adjustments.append(control);
+    }
+    sections.push(section(t("Görsel ayarları", "Image settings"), adjustments));
+  }
+  if (layer.type === "text") {
+    const text = el("textarea", "form-input text-property");
+    text.setAttribute("aria-label", t("Metin i\xE7eri\u011Fi", "Text content"));
+    text.value = layer.text;
+    text.maxLength = 2500;
+    text.addEventListener("change", () => update("text", text.value));
+    const style = el("div", "field-grid");
+    const family = selectField(t("Yaz\u0131 tipi", "Font family"), [["sans", "Sans serif"], ["serif", "Serif"], ["mono", "Monospace"]], layer.font, (value) => update("font", value));
+    const weight = selectField(t("Harf kal\u0131nl\u0131\u011F\u0131", "Font weight"), [["400", "Normal"], ["500", t("Orta", "Medium")], ["600", t("Yar\u0131 kal\u0131n", "Semibold")], ["700", t("Kal\u0131n", "Bold")], ["900", t("\xC7ok kal\u0131n", "Extra bold")]], layer.weight, (value) => update("weight", Number(value)));
+    const align = selectField(t("Metin hizas\u0131", "Text alignment"), [["start", t("Sol", "Left")], ["middle", t("Orta", "Medium")], ["end", t("Sa\u011F", "Right")]], layer.align, (value) => update("align", value));
+    style.append(
+      family,
+      weight,
+      numeric("size", "Aa", t("Yaz\u0131 boyutu", "Font size"), 4, 1500),
+      align,
+      numeric("leading", "\u2195", t("Sat\u0131r y\xFCksekli\u011Fi", "Line height"), 0.65, 4),
+      numeric("tracking", "\u2194", t("Harf aral\u0131\u011F\u0131", "Letter spacing"), -20, 150)
+    );
+    sections.push(section(t("Tipografi", "Typography"), text, style));
+  }
+  if (layer.type !== "group" && layer.type !== "image") {
+    const fill = el("div", "color-controls");
+    const stroke = el("div", "color-controls");
+    fill.append(paintField(t("Dolgu", "Fill"), layer.fill, (value) => update("fill", value)));
+    if (["rectangle", "frame"].includes(layer.type)) fill.append(numeric("radius", "\u231C", t("K\xF6\u015Fe yar\u0131\xE7ap\u0131", "Corner radius"), 0, 1e4));
+    stroke.append(paintField(t("Kontur", "Stroke"), layer.stroke, (value) => update("stroke", value)), numeric("strokeWidth", "W", t("Kontur kal\u0131nl\u0131\u011F\u0131", "Stroke width"), 0, 128));
+    const appearance = section(t("G\xF6r\xFCn\xFCm", "Appearance"), el("p", "color-title", t("Dolgu", "Fill")), fill, el("p", "color-title", t("Kontur", "Stroke")), stroke);
+    if (layer.type === "frame") {
+      const toggle = el("label", "switch-field");
+      const checkbox = el("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = layer.clip;
+      checkbox.addEventListener("change", () => update("clip", checkbox.checked));
+      toggle.append(checkbox, el("span", "", t("\xC7er\xE7eve d\u0131\u015F\u0131n\u0131 k\u0131rp", "Clip to frame")));
+      appearance.append(toggle);
+    }
+    sections.push(appearance);
+  }
+  const order = el("div", "item-tools");
+  const raise = button(t("\xD6ne getir", "Bring forward"), "up", () => actions.order(layer.id, 1));
+  const lower = button(t("Arkaya g\xF6nder", "Send backward"), "down", () => actions.order(layer.id, -1));
+  raise.disabled = !actions.canOrder(layer.id, 1);
+  lower.disabled = !actions.canOrder(layer.id, -1);
+  order.append(raise, lower, button(t("\xC7o\u011Falt", "Duplicate"), "duplicate", actions.duplicate, "button button-secondary", true), button(t("Sil", "Delete"), "delete", actions.remove));
+  if (layer.type === "group") order.append(button(t("Grubu \xE7\xF6z", "Ungroup"), "group", actions.ungroup));
+  sections.push(section(t("Katman s\u0131ras\u0131", "Layer order"), order));
+  root.replaceChildren(...sections);
+}
+function renderComments(root, comments, active, draft, actions) {
+  const tools2 = el("div", "comment-tools");
+  tools2.append(button(t("Tuvale yorum b\u0131rak", "Comment on canvas"), "comment", actions.add, "button button-secondary", true));
+  const nodes = [tools2];
+  if (draft) {
+    const form = el("form", "inline-form");
+    const text = el("textarea", "form-input");
+    text.value = draft.text || "";
+    text.placeholder = t("Yorum yaz\u0131n", "Write a comment");
+    text.setAttribute("aria-label", t("Yeni yorum", "New comment"));
+    text.maxLength = 1e3;
+    text.required = true;
+    text.addEventListener("input", () => {
+      draft.text = text.value;
+    });
+    const controls = el("div", "inline-form-buttons");
+    const cancel = button(t("Vazge\xE7", "Cancel"), null, actions.cancel, "button button-quiet", true);
+    const submit = el("button", "button button-primary", t("G\xF6nder", "Post"));
+    submit.type = "submit";
+    controls.append(cancel, submit);
+    form.append(text, controls);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (text.value.trim()) actions.submit(text.value.trim());
+    });
+    nodes.push(form);
+  }
+  if (!comments.length && !draft) nodes.push(el("p", "empty-state", t("Yorumu bir noktaya ili\u015Ftirmek i\xE7in yorum arac\u0131n\u0131 se\xE7ip tuvale t\u0131klay\u0131n.", "Select the comment tool and click the canvas to pin a comment.")));
+  comments.forEach((comment, index) => {
+    const card = el("article", "comment-card");
+    card.classList.toggle("active", comment.id === active);
+    const head = el("div", "comment-card-head");
+    const jump = el("button", "comment-index");
+    jump.type = "button";
+    jump.textContent = String(index + 1);
+    jump.setAttribute("aria-label", t("Tuvalde yorumu g\xF6ster", "Show comment on canvas"));
+    jump.style.border = "0";
+    jump.addEventListener("click", () => actions.jump(comment));
+    head.append(
+      jump,
+      el("strong", "comment-author", comment.name),
+      el("time", "comment-date", new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" }).format(new Date(comment.created)))
+    );
+    const message = el("p", "comment-message", comment.text);
+    const resolve = button(
+      comment.resolved ? t("Yeniden a\xE7", "Reopen") : t("\xC7\xF6z\xFCld\xFC olarak i\u015Faretle", "Mark as resolved"),
+      comment.resolved ? "undo" : "check",
+      () => actions.resolve(comment),
+      "button button-secondary",
+      true
+    );
+    card.append(head, message, resolve);
+    nodes.push(card);
+  });
+  root.replaceChildren(...nodes);
+}
+
+// public/editor/editor.mjs
+var $ = (id) => document.getElementById(id);
+var ui = {
+  stage: $("stage"),
+  board: $("board"),
+  world: $("world"),
+  art: $("art"),
+  selection: $("selection"),
+  defs: $("canvas-defs"),
+  pins: $("pins"),
+  pointers: $("pointers"),
+  layers: $("layers"),
+  properties: $("properties"),
+  comments: $("comments"),
+  bar: $("toolbar"),
+  menu: $("menu"),
+  dialog: $("dialog"),
+  dialogBody: $("dialog-content"),
+  title: $("document-title"),
+  status: $("save-status")
+};
+mountIcons();
+var widget = document.body.dataset.transport === "youtrack";
+var standalone = widget && window.parent === window && !window.YTApp;
+var host = null;
+var project = "";
+if (widget && !standalone) {
+  try {
+    host = await window.YTApp.register();
+    project = window.YTApp.entity?.id || "project";
+  } catch {
+    $("toast").textContent = t("YouTrack proje ba\u011Flant\u0131s\u0131 a\xE7\u0131lamad\u0131.", "Unable to connect to the YouTrack project.");
+    $("toast").hidden = false;
+  }
+}
+var url = new URL(location.href);
+var localStudio = url.protocol === "file:" || ["127.0.0.1", "localhost"].includes(url.hostname);
+if (standalone && localStudio) {
+  const launcher = $("fairy-launcher");
+  const target = new URL(url.protocol === "file:" ? "http://127.0.0.1:4173/widgets/studio/fairy.html" : launcher.href);
+  if (url.searchParams.has("lang")) target.searchParams.set("lang", locale);
+  launcher.href = target.href;
+  launcher.hidden = false;
+}
+var room = widget ? "yt-" + project : /^[a-zA-Z0-9_-]{1,80}$/.test(url.searchParams.get("room") || "") ? url.searchParams.get("room") : "kesit";
+var tools = [
+  { id: "select", label: t("Se\xE7", "Select"), key: "V", icon: "select" },
+  { id: "hand", label: t("Tuvali ta\u015F\u0131", "Pan canvas"), key: "H", icon: "hand" },
+  { id: "frame", label: t("\xC7er\xE7eve", "Frame"), key: "F", icon: "frame" },
+  { id: "rectangle", label: t("Dikd\xF6rtgen", "Rectangle"), key: "R", icon: "rectangle" },
+  { id: "ellipse", label: t("Elips", "Ellipse"), key: "O", icon: "ellipse" },
+  { id: "line", label: t("\xC7izgi", "Line"), key: "L", icon: "line" },
+  { id: "pen", label: t("Kalem", "Pen"), key: "P", icon: "pen" },
+  { id: "text", label: t("Metin", "Text"), key: "T", icon: "text" },
+  { id: "image", label: t("G\xF6rsel ekle", "Add image"), key: "I", icon: "image" },
+  { id: "comment", label: t("Yorum", "Comment"), key: "C", icon: "comment" }
+];
+var statusNames = {
+  connecting: t("Ba\u011Flan\u0131yor", "Connecting"),
+  saving: t("Kaydediliyor", "Saving"),
+  shared: t("Kaydedildi", "Saved"),
+  youtrack: t("YouTrack\u2019e kaydedildi", "Saved to YouTrack"),
+  local: t("Yerel kay\u0131t", "Saved locally"),
+  offline: t("Ba\u011Flant\u0131 kesildi", "Disconnected"),
+  memory: t("Yaln\u0131zca bu oturumda", "This session only"),
+  limit: t("Belge boyutu s\u0131n\u0131rda", "Document is nearing the size limit")
+};
+var palette = ["#176a57", "#765f99", "#a15024", "#366e9a", "#8b4160"];
+var compactWorkspace = matchMedia("(max-width: 680px)");
+var view = { x: 0, y: 0, scale: 1 };
+var folded = /* @__PURE__ */ new Set(["graphic"]);
+var undoStack = [];
+var redoStack = [];
+var selection = /* @__PURE__ */ new Set();
+var model;
+var tool = "select";
+var gesture = null;
+var preview = null;
+var hoverLayer = null;
+var pen = null;
+var drafting = null;
+var commentFocus = null;
+var space = false;
+var clipboard = null;
+var textEdit = null;
+var menuOwner = null;
+var toastTimer = 0;
+var grid = true;
+var selectedTab = "design";
+var inspectorSelection = "";
+var sync = new DesignSync({
+  room,
+  sample: seedDocument(room === "kesit" || widget),
+  host,
+  onDocument(next) {
+    model = next;
+    const layerIds = new Set(model.layers.map((layer) => layer.id));
+    selection = new Set([...selection].filter((id) => layerIds.has(id)));
+    renderDocument(Boolean(host && !sync.connected && !gesture && !textEdit));
+  },
+  onStatus(state) {
+    const connectionMissing = widget && !host && !standalone;
+    const display = connectionMissing ? t("YouTrack ba\u011Flant\u0131s\u0131 yok", "YouTrack is disconnected") : statusNames[state];
+    if (ui.status.title === display) return;
+    ui.status.dataset.state = connectionMissing || ["offline", "limit", "memory"].includes(state) ? "error" : "ok";
+    const label = el("span", "status-label", display);
+    ui.status.title = display;
+    ui.status.innerHTML = iconMarkup(["offline", "limit"].includes(state) || connectionMissing ? "offline" : "cloud");
+    ui.status.append(label);
+  },
+  onParticipants: renderPointers
+});
+model = sync.document;
+function announce(message) {
+  const target = $("toast");
+  target.textContent = message;
+  target.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    target.hidden = true;
+  }, 3600);
+}
+function locate(id) {
+  return model.layers.find((layer) => layer.id === id);
+}
+function byId() {
+  return new Map(model.layers.map((layer) => [layer.id, layer]));
+}
+function locked(layer, maps = byId()) {
+  let item = layer;
+  while (item) {
+    if (item.locked) return true;
+    item = maps.get(item.parent);
+  }
+  return false;
+}
+function commit(next, record = true) {
+  const cleaned = normalizeDocument(next);
+  if (!cleaned) {
+    announce(t("Bu belge en fazla 500 katman i\xE7erebilir.", "This document can contain up to 500 layers."));
+    return false;
+  }
+  const patch = createPatch(model, cleaned);
+  if (!hasChanges(patch)) return false;
+  if (record) {
+    undoStack.push({ undo: createPatch(cleaned, model), redo: patch });
+    if (undoStack.length > 80) undoStack.shift();
+    redoStack.length = 0;
+  }
+  model = cleaned;
+  sync.enqueue(patch);
+  renderDocument();
+  return true;
+}
+function history(redo = false) {
+  const from = redo ? redoStack : undoStack;
+  const target = redo ? undoStack : redoStack;
+  const entry = from.pop();
+  if (!entry) return;
+  target.push(entry);
+  const next = applyPatch(model, redo ? entry.redo : entry.undo);
+  const existing = new Set(next.layers.map((layer) => layer.id));
+  selection = new Set([...selection].filter((id) => existing.has(id)));
+  commit(next, false);
+  renderDocument();
+}
+function updateLayer(id, fields) {
+  const layer = locate(id);
+  if (!layer) return;
+  if (locked(layer) && Object.keys(fields).some((field) => !["name", "hidden", "locked"].includes(field))) {
+    announce(t("Katman\u0131 d\xFCzenlemek i\xE7in kilidini a\xE7\u0131n.", "Unlock the layer to edit it."));
+    return;
+  }
+  const updates = ["width", "height"].some((key) => key in fields) ? scaledFields(layer, fields) : /* @__PURE__ */ new Map([[id, fields]]);
+  commit(mergeLayers(updates));
+}
+function mergeLayers(updates) {
+  return { ...model, layers: model.layers.map((layer) => updates.has(layer.id) ? { ...layer, ...updates.get(layer.id) } : layer) };
+}
+function scaledFields(layer, fields) {
+  const updates = /* @__PURE__ */ new Map([[layer.id, fields]]);
+  if (layer.type !== "group") return updates;
+  const sx = (fields.width ?? layer.width) / layer.width;
+  const sy = (fields.height ?? layer.height) / layer.height;
+  const grow = (parent) => {
+    for (const child of siblings(model, parent)) {
+      updates.set(child.id, {
+        x: round(child.x * sx),
+        y: round(child.y * sy),
+        width: round(child.width * sx),
+        height: round(child.height * sy),
+        ...child.type === "text" ? { size: round(child.size * Math.min(sx, sy)) } : {}
+      });
+      grow(child.id);
+    }
+  };
+  grow(layer.id);
+  return updates;
+}
+function nextOrder(parent) {
+  return (siblings(model, parent).at(-1)?.order ?? 0) + 10;
+}
+function choose(id, add = false) {
+  if (!add) selection = id ? /* @__PURE__ */ new Set([id]) : /* @__PURE__ */ new Set();
+  else if (id && selection.has(id)) selection.delete(id);
+  else if (id) selection.add(id);
+  if (id) {
+    const lookup = byId();
+    let parent = lookup.get(id)?.parent;
+    while (parent) {
+      folded.delete(parent);
+      parent = lookup.get(parent)?.parent;
+    }
+  }
+  renderLayersAndProperties(true);
+  paintHighlights();
+}
+function atTop(items = [...selection]) {
+  const lookup = byId();
+  const selected = new Set(items);
+  return items.map((id) => lookup.get(id)).filter((layer) => {
+    if (!layer) return false;
+    let parent = lookup.get(layer.parent);
+    while (parent) {
+      if (selected.has(parent.id)) return false;
+      parent = lookup.get(parent.parent);
+    }
+    return true;
+  });
+}
+function descendants(roots) {
+  const ids = new Set(roots.map((layer) => layer.id));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const layer of model.layers) {
+      if (ids.has(layer.parent) && !ids.has(layer.id)) {
+        ids.add(layer.id);
+        changed = true;
+      }
+    }
+  }
+  return model.layers.filter((layer) => ids.has(layer.id));
+}
+function removeSelection() {
+  const editable = atTop().filter((layer) => !locked(layer));
+  if (!editable.length) return;
+  const removed = new Set(descendants(editable).map((layer) => layer.id));
+  selection = new Set([...selection].filter((id) => !removed.has(id)));
+  commit({ ...model, layers: model.layers.filter((layer) => !removed.has(layer.id)) });
+}
+function copySelection() {
+  const roots = atTop();
+  if (!roots.length) return null;
+  return { roots: roots.map((layer) => layer.id), layers: descendants(roots) };
+}
+function pasteItems(source) {
+  if (!source?.layers.length) return;
+  if (model.layers.length + source.layers.length > 500) return announce(t("Bu belge en fazla 500 katman i\xE7erebilir.", "This document can contain up to 500 layers."));
+  const remap = new Map(source.layers.map((layer) => [layer.id, makeId()]));
+  const rootIds = new Set(source.roots);
+  const copies = source.layers.map((layer) => {
+    const root = rootIds.has(layer.id);
+    return {
+      ...layer,
+      id: remap.get(layer.id),
+      parent: remap.get(layer.parent) ?? locate(layer.parent)?.id ?? null,
+      x: layer.x + (root ? 18 : 0),
+      y: layer.y + (root ? 18 : 0),
+      locked: false,
+      name: root ? layer.name + t(" kopyas\u0131", " copy") : layer.name,
+      order: root ? nextOrder(layer.parent) + layer.order / 1e6 : layer.order
+    };
+  });
+  selection = new Set(source.roots.map((id) => remap.get(id)));
+  commit({ ...model, layers: [...model.layers, ...copies] });
+}
+function layerOrder(id, step) {
+  const layer = locate(id);
+  if (!layer || locked(layer)) return null;
+  const order = siblings(model, layer.parent);
+  return order[order.findIndex((item) => item.id === id) + step];
+}
+function reorder(id, step) {
+  const neighbor = layerOrder(id, step);
+  if (neighbor) moveLayer(id, neighbor.id, step > 0);
+}
+function moveLayer(id, targetId, above) {
+  const layer = locate(id);
+  const target = locate(targetId);
+  if (!layer || !target || id === targetId || layer.parent !== target.parent || locked(layer)) return;
+  const list = siblings(model, layer.parent);
+  const previousIndex = list.findIndex((item) => item.id === id);
+  list.splice(previousIndex, 1);
+  const nextIndex = list.findIndex((item) => item.id === targetId) + Number(above);
+  if (nextIndex === previousIndex) return;
+  list.splice(nextIndex, 0, layer);
+  const updates = new Map(list.map((item, index) => [item.id, { order: (index + 1) * 10 }]));
+  commit(mergeLayers(updates));
+}
+function commonSelection() {
+  const chosen = atTop().filter((layer) => !locked(layer));
+  if (chosen.length < 2 || !chosen.every((layer) => layer.parent === chosen[0].parent)) {
+    announce(t("Ayn\u0131 \xFCst katman\u0131n alt\u0131ndaki en az iki kilitsiz katman\u0131 se\xE7in.", "Select at least two unlocked layers with the same parent."));
+    return null;
+  }
+  return chosen;
+}
+function groupItems() {
+  const chosen = commonSelection();
+  if (!chosen) return;
+  const x = Math.min(...chosen.map((layer) => layer.x));
+  const y = Math.min(...chosen.map((layer) => layer.y));
+  const right = Math.max(...chosen.map((layer) => layer.x + layer.width));
+  const bottom = Math.max(...chosen.map((layer) => layer.y + layer.height));
+  const group = createLayer("group", {
+    parent: chosen[0].parent,
+    x,
+    y,
+    width: right - x,
+    height: bottom - y,
+    order: Math.max(...chosen.map((layer) => layer.order))
+  });
+  const updates = new Map(chosen.map((layer) => [layer.id, { x: layer.x - x, y: layer.y - y, parent: group.id }]));
+  selection = /* @__PURE__ */ new Set([group.id]);
+  const grouped = mergeLayers(updates);
+  commit({ ...grouped, layers: [...grouped.layers, group] });
+}
+function ungroupItems() {
+  const group = locate([...selection][0]);
+  if (group?.type !== "group" || locked(group)) return;
+  const children = siblings(model, group.id);
+  const newOrder = siblings(model, group.parent).flatMap((layer) => layer.id === group.id ? children : [layer]);
+  const updates = new Map(newOrder.map((layer, index) => [layer.id, { order: (index + 1) * 10 }]));
+  for (const item of children) {
+    const pose = localMatrix(group).multiply(localMatrix(item));
+    const rotation = (group.rotation + item.rotation + 540) % 360 - 180;
+    const spin = localMatrix({ ...item, x: 0, y: 0, rotation });
+    updates.set(item.id, { ...updates.get(item.id), x: round(pose.e - spin.e), y: round(pose.f - spin.f), rotation, parent: group.parent });
+  }
+  selection = new Set(children.map((item) => item.id));
+  const changed = mergeLayers(updates);
+  commit({ ...changed, layers: changed.layers.filter((item) => item.id !== group.id) });
+}
+function alignItems(direction) {
+  const chosen = commonSelection();
+  if (!chosen) return;
+  const left = Math.min(...chosen.map((layer) => layer.x));
+  const right = Math.max(...chosen.map((layer) => layer.x + layer.width));
+  const updates = new Map(chosen.map((layer) => [
+    layer.id,
+    { x: round(direction === "left" ? left : direction === "right" ? right - layer.width : (left + right - layer.width) / 2) }
+  ]));
+  commit(mergeLayers(updates));
+}
+function renderDocument(fitView = false) {
+  if (document.activeElement !== ui.title) ui.title.value = model.name;
+  $("issue-label").textContent = model.issue?.id || "YouTrack";
+  $("undo-button").disabled = !undoStack.length;
+  $("redo-button").disabled = !redoStack.length;
+  renderLayersAndProperties();
+  renderCurrentComments();
+  if (fitView) fit();
+  else paint();
+}
+function renderLayersAndProperties(force = false) {
+  const layerMap = byId();
+  renderLayers(ui.layers, $("layer-count"), model, selection, folded, {
+    select: choose,
+    update: updateLayer,
+    canMove: (layer) => !locked(layer, layerMap),
+    move: moveLayer,
+    fold(id) {
+      if (folded.has(id)) folded.delete(id);
+      else folded.add(id);
+      renderLayersAndProperties();
+    },
+    rename(id) {
+      choose(id);
+      mobileInspector(true);
+      $("layer-name")?.select();
+    }
+  });
+  const signature = Array.from(selection).join(",");
+  const focusedControl = ui.properties.contains(document.activeElement) && document.activeElement.matches("input,textarea,select");
+  if (!force && focusedControl && signature === inspectorSelection) return;
+  inspectorSelection = signature;
+  const selected = [...selection].map(locate).filter(Boolean);
+  renderProperties(ui.properties, selected, {
+    update: updateLayer,
+    isLocked: locked,
+    canOrder: layerOrder,
+    order: reorder,
+    group: groupItems,
+    ungroup: ungroupItems,
+    align: alignItems,
+    duplicate: () => pasteItems(copySelection()),
+    remove: removeSelection
+  });
+}
+function commentsSorted() {
+  return [...model.comments].sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
+}
+function renderCurrentComments(focus = false) {
+  const sorted = commentsSorted();
+  const badge = $("comments-count");
+  const open = sorted.filter((comment) => !comment.resolved).length;
+  badge.hidden = !open;
+  badge.textContent = String(open);
+  if (!focus && drafting && ui.comments.contains(document.activeElement)) return;
+  renderComments(ui.comments, sorted, commentFocus, drafting, {
+    add() {
+      setTool("comment");
+    },
+    cancel() {
+      drafting = null;
+      setTool("select");
+      renderCurrentComments();
+      paintPins();
+    },
+    submit(text) {
+      const item = { ...drafting, id: makeId(), name: sync.name, text, created: Date.now(), resolved: false };
+      drafting = null;
+      commentFocus = item.id;
+      setTool("select");
+      commit({ ...model, comments: [...model.comments, item] });
+    },
+    jump(comment) {
+      focusComment(comment, true);
+    },
+    resolve(comment) {
+      commit({ ...model, comments: model.comments.map((item) => item.id === comment.id ? { ...item, resolved: !item.resolved } : item) });
+    }
+  });
+  if (focus) ui.comments.querySelector("textarea")?.focus();
+}
+function focusComment(comment, center = false) {
+  commentFocus = comment.id;
+  showTab("comments");
+  if (center) {
+    view.x = ui.stage.clientWidth / 2 - comment.x * view.scale;
+    view.y = ui.stage.clientHeight / 2 - comment.y * view.scale;
+    paint();
+  }
+  renderCurrentComments();
+  paintPins();
+}
+function paintPins() {
+  const nodes = [];
+  const items = commentsSorted();
+  for (const [index, item] of items.entries()) {
+    if (item.resolved && selectedTab !== "comments") continue;
+    const active = item.id === commentFocus;
+    const marker = svg("g", {
+      class: "comment-pin",
+      "data-comment": item.id,
+      transform: "translate(" + item.x + " " + item.y + ") scale(" + 1 / view.scale + ")",
+      opacity: item.resolved ? 0.56 : 1
+    });
+    marker.append(
+      svg("path", { d: "M0 0V-11a11 11 0 1 1 11 11H0Z", fill: active ? "#084b8c" : "var(--action)", stroke: "#fff", "stroke-width": 1.3 }),
+      svg("text", { x: 11, y: -7.3, fill: "#fff", "text-anchor": "middle", "font-size": 10, "font-family": "sans-serif" }, index + 1)
+    );
+    nodes.push(marker);
+  }
+  if (drafting) nodes.push(svg("circle", { cx: drafting.x, cy: drafting.y, r: 5 / view.scale, fill: "var(--action)", stroke: "#fff", "stroke-width": 1.5 / view.scale }));
+  ui.pins.replaceChildren(...nodes);
+}
+function renderPointers() {
+  const scale = view.scale;
+  const peers = sync.participants.filter((peer) => peer.cursor);
+  const children = peers.map((peer) => {
+    const color = palette[peer.id.charCodeAt(0) % palette.length];
+    const node = svg("g", { transform: "translate(" + peer.cursor.x + " " + peer.cursor.y + ") scale(" + 1 / scale + ")" });
+    node.append(
+      svg("path", { d: "M0 0 4 15 7 9 13 7Z", fill: color, stroke: "#fff", "stroke-width": 1.1 }),
+      svg("text", { x: 8, y: 19, class: "pointer-label", stroke: color, "font-size": 11, "font-family": "sans-serif" }, peer.name)
+    );
+    return node;
+  });
+  ui.pointers.replaceChildren(...children);
+  $("share-button").title = sync.participants.length ? sync.participants.length + 1 + t(" ki\u015Fi bu oturumda", " people in this session") : t("Oturumu payla\u015F", "Share session");
+}
+function paintHighlights(paintDocument = preview || model) {
+  paintSelection(paintDocument, ui.selection, selection, view.scale, hoverLayer, pen);
+}
+function paint() {
+  const paintDocument = preview || model;
+  ui.defs.replaceChildren();
+  ui.world.setAttribute("transform", "translate(" + view.x + " " + view.y + ") scale(" + view.scale + ")");
+  ui.stage.style.setProperty("--grid-step", Math.max(12, view.scale * 25) + "px");
+  ui.stage.style.setProperty("--grid-x", view.x % Math.max(12, view.scale * 25) + "px");
+  ui.stage.style.setProperty("--grid-y", view.y % Math.max(12, view.scale * 25) + "px");
+  paintArt(paintDocument, ui.defs, ui.art, { stage: true, scale: view.scale });
+  paintHighlights(paintDocument);
+  paintPins();
+  renderPointers();
+  $("zoom-level").textContent = Math.round(view.scale * 100) + "%";
+}
+function stagePoint(event) {
+  const bounds = ui.stage.getBoundingClientRect();
+  return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+}
+function toWorld(point) {
+  return { x: (point.x - view.x) / view.scale, y: (point.y - view.y) / view.scale };
+}
+function centerPoint() {
+  return { x: ui.stage.clientWidth / 2, y: ui.stage.clientHeight / 2 };
+}
+function zoomTo(newScale, anchor = centerPoint()) {
+  const point = toWorld(anchor);
+  view.scale = clamp(newScale, 0.065, 12);
+  view.x = anchor.x - point.x * view.scale;
+  view.y = anchor.y - point.y * view.scale;
+  paint();
+}
+function fit(items = model.layers.filter((layer) => layer.parent === null && !layer.hidden)) {
+  const area = rectOf(items, byId());
+  const mid = centerPoint();
+  if (!area) {
+    Object.assign(view, { x: mid.x, y: mid.y, scale: 1 });
+  } else {
+    const reservedHeight = compactWorkspace.matches ? 58 : 0;
+    view.scale = clamp(Math.min((ui.stage.clientWidth - 56) / area.width, (ui.stage.clientHeight - 62 - reservedHeight) / area.height, 1.08), 0.065, 1.08);
+    view.x = mid.x - (area.x + area.width / 2) * view.scale;
+    view.y = mid.y - (area.y + area.height / 2) * view.scale - reservedHeight / 2;
+  }
+  paint();
+}
+function setTool(next) {
+  if (next === "image") {
+    $("image-input").click();
+    return;
+  }
+  if (tool === "pen" && next !== "pen") pen = null;
+  hoverLayer = null;
+  tool = next;
+  ui.board.dataset.tool = next;
+  $("active-tool").textContent = tools.find((item) => item.id === next).label;
+  for (const item of ui.bar.querySelectorAll("[data-tool]")) item.setAttribute("aria-pressed", item.dataset.tool === next);
+  const hints = { pen: t("Nokta eklemek i\xE7in t\u0131klay\u0131n \xB7 Enter ile bitirin", "Click to add points · Enter to finish"), comment: t("Yorumun yerini tuvalde se\xE7in", "Choose a position for the comment") };
+  $("tool-hint").hidden = !hints[next];
+  $("tool-hint").textContent = hints[next] || "";
+  paintHighlights();
+}
+function showTab(tab) {
+  selectedTab = tab;
+  const comments = tab === "comments";
+  $("design-tab").setAttribute("aria-selected", !comments);
+  $("comments-tab").setAttribute("aria-selected", comments);
+  ui.properties.hidden = comments;
+  ui.comments.hidden = !comments;
+  if (comments) mobileInspector(true);
+  paintPins();
+}
+function mobileInspector(on) {
+  const workspace = document.querySelector(".workspace");
+  if (on && compactWorkspace.matches) {
+    workspace.classList.remove("panels-open");
+    $("panels-button").setAttribute("aria-pressed", "false");
+  }
+  workspace.classList.toggle("show-inspector", on);
+  $("inspector-button")?.setAttribute("aria-pressed", on);
+}
+function nearestFrame(id) {
+  const lookup = byId();
+  let layer = lookup.get(id);
+  while (layer) {
+    if (layer.type === "frame" && !locked(layer, lookup)) return layer;
+    layer = lookup.get(layer.parent);
+  }
+  return null;
+}
+function parentInverse(parent) {
+  return parent ? globalMatrix(parent, byId()).inverse() : new DOMMatrix();
+}
+function addNewLayer(layer, edit = false) {
+  const old = selection;
+  selection = /* @__PURE__ */ new Set([layer.id]);
+  if (!commit({ ...model, layers: [...model.layers, layer] })) selection = old;
+  setTool("select");
+  if (edit && locate(layer.id)) editText(layer.id);
+}
+function startText(world, parent) {
+  const point = transformPoint(world, parentInverse(parent));
+  addNewLayer(createLayer("text", { parent: parent?.id ?? null, x: round(point.x), y: round(point.y), order: nextOrder(parent?.id ?? null) }), true);
+}
+function editText(id) {
+  const layer = locate(id);
+  if (!layer || layer.type !== "text" || locked(layer) || textEdit) return;
+  const look = byId();
+  const box = rectOf([layer], look);
+  const input = el("textarea", "motion-editor");
+  input.setAttribute("aria-label", t("Tuval metni", "Canvas text"));
+  input.spellcheck = false;
+  input.maxLength = 2500;
+  input.value = layer.text;
+  const left = box.x * view.scale + view.x;
+  const top = box.y * view.scale + view.y;
+  input.style.left = clamp(left, 1, Math.max(1, ui.stage.clientWidth - 103)) + "px";
+  input.style.top = clamp(top, 1, Math.max(1, ui.stage.clientHeight - 55)) + "px";
+  input.style.width = Math.max(100, Math.min(box.width * view.scale + 15, ui.stage.clientWidth - 10)) + "px";
+  input.style.height = Math.max(38, Math.min(175, box.height * view.scale + 8)) + "px";
+  input.style.fontFamily = FONT_FAMILIES[layer.font];
+  input.style.fontWeight = layer.weight;
+  input.style.fontSize = clamp(layer.size * view.scale, 12, 80) + "px";
+  input.style.lineHeight = layer.leading;
+  let cancel = false;
+  textEdit = input;
+  ui.stage.append(input);
+  input.focus();
+  input.select();
+  input.addEventListener("blur", () => {
+    textEdit = null;
+    const text = input.value;
+    input.remove();
+    if (!cancel && locate(id)) updateLayer(id, { text });
+  }, { once: true });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      cancel = true;
+      input.blur();
+      ui.board.focus();
+    }
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      input.blur();
+      ui.board.focus();
+    }
+  });
+}
+function currentDrawBox(session, world, event) {
+  const p = transformPoint(world, session.inverse);
+  const start = session.start;
+  let dx = p.x - start.x;
+  let dy = p.y - start.y;
+  if (event.shiftKey && session.drawType !== "line") {
+    const size = Math.max(Math.abs(dx), Math.abs(dy));
+    dx = Math.sign(dx || 1) * size;
+    dy = Math.sign(dy || 1) * size;
+  }
+  if (session.drawType === "line") {
+    const point = { x: start.x + dx, y: start.y + dy };
+    return pathLayer([start, point], false, session.parent, session.id, t("\xC7izgi", "Line"));
+  }
+  const tiny = Math.abs(dx) * view.scale < 4 && Math.abs(dy) * view.scale < 4;
+  const defaultSize = { frame: [480, 340], rectangle: [130, 86], ellipse: [106, 106] };
+  const [w, h] = defaultSize[session.drawType];
+  const width = tiny ? w : Math.max(1, Math.abs(dx));
+  const height = tiny ? h : Math.max(1, Math.abs(dy));
+  return createLayer(session.drawType, {
+    id: session.id,
+    parent: session.parent,
+    order: nextOrder(session.parent),
+    x: round(tiny ? start.x : Math.min(start.x, start.x + dx)),
+    y: round(tiny ? start.y : Math.min(start.y, start.y + dy)),
+    width: round(width),
+    height: round(height)
+  });
+}
+function pathLayer(points, close, parent, id, name) {
+  const left = Math.min(...points.map((point) => point.x));
+  const top = Math.min(...points.map((point) => point.y));
+  const width = Math.max(1, Math.max(...points.map((point) => point.x)) - left);
+  const height = Math.max(1, Math.max(...points.map((point) => point.y)) - top);
+  const d = points.map((point, index) => (index ? "L" : "M") + round(point.x - left, 2) + " " + round(point.y - top, 2)).join(" ");
+  return createLayer("path", {
+    id,
+    name,
+    parent,
+    order: nextOrder(parent),
+    x: round(left, 2),
+    y: round(top, 2),
+    width: round(width, 2),
+    height: round(height, 2),
+    basisW: width,
+    basisH: height,
+    d: d + (close ? " Z" : ""),
+    fill: close ? "#adcfc0" : "none",
+    stroke: "#306655",
+    strokeWidth: 2
+  });
+}
+function penPoint(world, parent) {
+  if (!pen) pen = { type: "pen", parent, points: [], pointer: world };
+  const first = pen.points[0];
+  const last = pen.points.at(-1);
+  if (first && pen.points.length > 2 && Math.hypot(first.x - world.x, first.y - world.y) * view.scale < 10) {
+    finishPen(true);
+    return;
+  }
+  if (!last || Math.hypot(last.x - world.x, last.y - world.y) * view.scale > 2) pen.points.push(world);
+  paintHighlights();
+}
+function finishPen(close = false) {
+  if (!pen || pen.points.length < 2) {
+    pen = null;
+    setTool("select");
+    return;
+  }
+  const parent = pen.parent ? locate(pen.parent.id) : null;
+  const inverse = parentInverse(parent);
+  const points = pen.points.map((point) => transformPoint(point, inverse));
+  pen = null;
+  addNewLayer(pathLayer(points, close, parent?.id ?? null, makeId(), LAYER_TYPES.path));
+}
+function startGesture(event, data) {
+  gesture = { ...data, pointerId: event.pointerId };
+  ui.board.setPointerCapture(event.pointerId);
+  event.preventDefault();
+}
+function pointerDown(event) {
+  if (gesture || ![0, 1].includes(event.button)) return;
+  hideMenu();
+  const point = stagePoint(event);
+  const world = toWorld(point);
+  if (tool === "hand" || space || event.button === 1) {
+    ui.board.classList.add("panning");
+    startGesture(event, { kind: "pan", screen: point, x: view.x, y: view.y });
+    return;
+  }
+  const pin = event.target.closest("[data-comment]");
+  if (pin && (tool === "select" || tool === "comment")) {
+    const comment = model.comments.find((item) => item.id === pin.dataset.comment);
+    if (comment) focusComment(comment);
+    return;
+  }
+  const target = event.target.closest("[data-layer]")?.dataset.layer || null;
+  const parent = nearestFrame(target);
+  if (tool === "comment") {
+    drafting = { x: round(world.x), y: round(world.y), text: "" };
+    commentFocus = null;
+    showTab("comments");
+    renderCurrentComments(true);
+    paintPins();
+    return;
+  }
+  ui.board.focus({ preventScroll: true });
+  if (tool === "text") {
+    startText(world, parent);
+    return;
+  }
+  if (tool === "pen") {
+    penPoint(world, parent);
+    return;
+  }
+  if (["frame", "rectangle", "ellipse", "line"].includes(tool)) {
+    const container = tool === "frame" ? null : parent;
+    const inverse = parentInverse(container);
+    startGesture(event, {
+      kind: "draw",
+      id: makeId(),
+      drawType: tool,
+      parent: container?.id ?? null,
+      inverse,
+      start: transformPoint(world, inverse)
+    });
+    return;
+  }
+  const resize = event.target.closest("[data-resize]")?.dataset.resize;
+  if (resize && selection.size === 1) {
+    const layer = locate([...selection][0]);
+    if (!layer || locked(layer)) return;
+    const inverse = globalMatrix(layer, byId()).inverse();
+    startGesture(event, { kind: "resize", layer, inverse, start: transformPoint(world, inverse), handle: resize });
+    return;
+  }
+  if (event.shiftKey || !selection.has(target)) choose(target, event.shiftKey);
+  if (!target || !selection.has(target)) return;
+  const lookup = byId();
+  const objects = atTop().filter((layer) => !locked(layer, lookup)).map((layer) => ({
+    layer,
+    inverse: parentInverse(lookup.get(layer.parent))
+  }));
+  if (!objects.length) return;
+  startGesture(event, { kind: "move", objects, screen: point, world });
+}
+function resizingFields(session, world, proportional) {
+  const { layer, handle } = session;
+  const p = transformPoint(world, session.inverse);
+  const dx = p.x - session.start.x;
+  const dy = p.y - session.start.y;
+  let left = handle.includes("w") ? clamp(dx, layer.width - 2e4, layer.width - 1) : 0;
+  let right = handle.includes("e") ? clamp(layer.width + dx, 1, 2e4) : layer.width;
+  let top = handle.includes("n") ? clamp(dy, layer.height - 2e4, layer.height - 1) : 0;
+  let bottom = handle.includes("s") ? clamp(layer.height + dy, 1, 2e4) : layer.height;
+  if (proportional && handle.length === 2) {
+    const scale = Math.max((right - left) / layer.width, (bottom - top) / layer.height);
+    const height = Math.max(1, Math.min(2e4, layer.height * scale));
+    const width = Math.max(1, Math.min(2e4, layer.width * scale));
+    if (handle.includes("w")) left = right - width;
+    else right = left + width;
+    if (handle.includes("n")) top = bottom - height;
+    else bottom = top + height;
+  }
+  const bounds = { width: round(right - left), height: round(bottom - top) };
+  const anchor = transformPoint({ x: left, y: top }, localMatrix(layer));
+  const offset = localMatrix({ ...layer, ...bounds, x: 0, y: 0 });
+  return { x: round(anchor.x - offset.e), y: round(anchor.y - offset.f), ...bounds };
+}
+function pointerMove(event) {
+  const point = stagePoint(event);
+  const world = toWorld(point);
+  const position = { x: Math.round(world.x), y: Math.round(world.y) };
+  $("canvas-position").textContent = "X " + position.x + " · Y " + position.y;
+  sync.updateCursor(position);
+  if (!gesture) {
+    if (pen) {
+      pen.pointer = world;
+      paintHighlights();
+    }
+    if (tool === "select") {
+      const hit = event.target.closest("[data-layer]")?.dataset.layer || null;
+      if (hit !== hoverLayer) {
+        hoverLayer = hit;
+        paintHighlights();
+      }
+    }
+    return;
+  }
+  if (gesture.pointerId !== event.pointerId) return;
+  if (gesture.kind === "pan") {
+    view.x = gesture.x + point.x - gesture.screen.x;
+    view.y = gesture.y + point.y - gesture.screen.y;
+    paint();
+    return;
+  }
+  if (gesture.kind === "draw") {
+    gesture.result = currentDrawBox(gesture, world, event);
+    preview = { ...model, layers: [...model.layers, gesture.result] };
+  }
+  if (gesture.kind === "move") {
+    if (!gesture.updates && Math.hypot(point.x - gesture.screen.x, point.y - gesture.screen.y) < 3) return;
+    gesture.updates = /* @__PURE__ */ new Map();
+    for (const { layer, inverse } of gesture.objects) {
+      const start = transformPoint(gesture.world, inverse);
+      const end = transformPoint(world, inverse);
+      gesture.updates.set(layer.id, { x: round(layer.x + end.x - start.x), y: round(layer.y + end.y - start.y) });
+    }
+    preview = mergeLayers(gesture.updates);
+  }
+  if (gesture.kind === "resize") {
+    gesture.updates = scaledFields(gesture.layer, resizingFields(gesture, world, event.shiftKey));
+    preview = mergeLayers(gesture.updates);
+  }
+  paint();
+}
+function pointerEnd(event, cancel = false) {
+  const action = gesture;
+  if (!action || event.pointerId !== action.pointerId) return;
+  gesture = null;
+  preview = null;
+  ui.board.classList.remove("panning");
+  if (ui.board.hasPointerCapture(event.pointerId)) ui.board.releasePointerCapture(event.pointerId);
+  if (!cancel) {
+    if (action.kind === "draw") {
+      addNewLayer(action.result ?? currentDrawBox(action, toWorld(stagePoint(event)), event));
+      return;
+    }
+    if (action.updates) {
+      commit(mergeLayers(action.updates));
+      return;
+    }
+  }
+  if (cancel || action.kind === "pan") paint();
+}
+ui.board.addEventListener("pointerdown", pointerDown);
+ui.board.addEventListener("pointermove", pointerMove);
+ui.board.addEventListener("pointerup", pointerEnd);
+ui.board.addEventListener("pointercancel", (event) => pointerEnd(event, true));
+ui.board.addEventListener("pointerleave", () => {
+  $("canvas-position").textContent = "";
+  sync.updateCursor(null);
+  if (!gesture) {
+    hoverLayer = null;
+    paintHighlights();
+  }
+});
+ui.board.addEventListener("dblclick", (event) => {
+  if (tool === "pen") {
+    finishPen();
+    return;
+  }
+  if (tool === "select") {
+    const hit = event.target.closest("[data-layer]")?.dataset.layer;
+    if (hit) editText(hit);
+  }
+});
+ui.board.addEventListener("wheel", (event) => {
+  if (textEdit) return;
+  event.preventDefault();
+  if (event.ctrlKey || event.metaKey || event.altKey) {
+    zoomTo(view.scale * Math.exp(-event.deltaY * 8e-3), stagePoint(event));
+  } else {
+    const factor = event.deltaMode === 1 ? 16 : 1;
+    view.x -= (event.shiftKey ? event.deltaY : event.deltaX) * factor;
+    view.y -= (event.shiftKey ? 0 : event.deltaY) * factor;
+    paint();
+  }
+}, { passive: false });
+function hideMenu(restore = false) {
+  if (!menuOwner) return;
+  menuOwner.setAttribute("aria-expanded", "false");
+  if (restore) menuOwner.focus();
+  menuOwner = null;
+  ui.menu.hidden = true;
+}
+function menu(owner, entries, above = false) {
+  if (menuOwner === owner) {
+    hideMenu();
+    return;
+  }
+  hideMenu();
+  menuOwner = owner;
+  owner.setAttribute("aria-expanded", "true");
+  const items = entries.map((item) => {
+    if (!item) return el("div", "menu-divider");
+    const [label, icon, run, key, disabled] = item;
+    const result = button(label, icon, () => {
+      hideMenu();
+      run();
+    }, "menu-item");
+    result.append(el("span", "menu-label", label));
+    if (key) result.append(el("kbd", "", key));
+    result.disabled = Boolean(disabled);
+    result.setAttribute("role", "menuitem");
+    return result;
+  });
+  ui.menu.replaceChildren(...items);
+  ui.menu.hidden = false;
+  const rect = owner.getBoundingClientRect();
+  const width = ui.menu.offsetWidth;
+  const height = ui.menu.offsetHeight;
+  const left = Math.min(rect.left, innerWidth - width - 8);
+  ui.menu.style.left = Math.max(8, left) + "px";
+  ui.menu.style.top = clamp(above ? rect.top - height - 7 : rect.bottom + 7, 8, innerHeight - height - 8) + "px";
+  ui.menu.querySelector("button:not(:disabled)")?.focus();
+}
+function showDialog(title, content) {
+  hideMenu();
+  $("dialog-title").textContent = title;
+  ui.dialogBody.replaceChildren(content);
+  ui.dialog.showModal();
+}
+function saveAs(blob, filename) {
+  const href = URL.createObjectURL(blob);
+  const link = el("a");
+  link.href = href;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 3e3);
+}
+function fileStem() {
+  return model.name.toLocaleLowerCase("tr-TR").replace(/ı/g, "i").normalize("NFKD").replace(/\p{Diacritic}/gu, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "atolye";
+}
+async function exportFile(extension) {
+  if (extension === "json") {
+    saveAs(new Blob([JSON.stringify({ format: "atolye-document", version: 1, ...model }, null, 2)], { type: "application/json" }), fileStem() + ".atolye.json");
+    return;
+  }
+  const single = selection.size === 1 ? [...selection][0] : null;
+  const result = exportArtwork(model, single);
+  if (!result) {
+    announce(t("D\u0131\u015Fa aktar\u0131lacak g\xF6r\xFCn\xFCr bir katman se\xE7in.", "Select a visible layer to export."));
+    return;
+  }
+  const data = new Blob([result.xml], { type: "image/svg+xml;charset=utf-8" });
+  if (extension === "svg") {
+    saveAs(data, fileStem() + ".svg");
+    return;
+  }
+  if (result.width > 8192 || result.height > 8192) {
+    announce(t("PNG i\xE7in daha k\xFC\xE7\xFCk bir \xE7er\xE7eve se\xE7in.", "Choose a smaller frame for PNG export."));
+    return;
+  }
+  const href = URL.createObjectURL(data);
+  try {
+    const image = new Image();
+    image.src = href;
+    await image.decode();
+    const canvas = el("canvas");
+    const scale = Math.min(2, 8192 / Math.max(result.width, result.height));
+    canvas.width = Math.max(1, Math.round(result.width * scale));
+    canvas.height = Math.max(1, Math.round(result.height * scale));
+    canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+    const png = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!png) throw new Error(t("PNG olu\u015Fturulamad\u0131", "Unable to create the PNG"));
+    saveAs(png, fileStem() + ".png");
+  } catch {
+    announce(t("PNG olu\u015Fturulamad\u0131. SVG se\xE7ene\u011Fini kullanabilirsiniz.", "Unable to create the PNG. Try exporting as SVG."));
+  } finally {
+    URL.revokeObjectURL(href);
+  }
+}
+function shareDialog() {
+  const form = el("form", "dialog-form");
+  const nameLabel = el("label");
+  nameLabel.append(el("span", "", t("G\xF6r\xFCnen ad", "Display name")));
+  const name = el("input", "form-input");
+  name.value = sync.name;
+  name.maxLength = 35;
+  name.autocomplete = "off";
+  nameLabel.append(name);
+  form.append(nameLabel);
+  if (host) {
+    form.append(el("p", "dialog-note", t("Ekip bu belgeyi projenin At\xF6lye sekmesinden a\xE7abilir.", "Your team can open this document from the project’s Atölye tab.")));
+  } else if (sync.mode === "site") {
+    const shareUrl = new URL(location.href);
+    shareUrl.search = "";
+    shareUrl.searchParams.set("room", room);
+    const linkLabel = el("label");
+    linkLabel.append(el("span", "", t("Oturum ba\u011Flant\u0131s\u0131", "Session link")));
+    const link = el("input", "form-input");
+    link.value = shareUrl.href;
+    link.readOnly = true;
+    const row = el("div", "dialog-row");
+    const copy = button(t("Kopyala", "Copy"), null, async () => {
+      try {
+        await navigator.clipboard.writeText(link.value);
+        copy.textContent = t("Kopyaland\u0131", "Copied");
+      } catch {
+        link.select();
+        if (document.execCommand("copy")) copy.textContent = t("Kopyaland\u0131", "Copied");
+      }
+    }, "button button-secondary", true);
+    row.append(link, copy);
+    linkLabel.append(row);
+    form.append(linkLabel, el("p", "dialog-note", t("Siteye eri\u015Fimi olan ki\u015Filer ba\u011Flant\u0131yla ayn\u0131 tuvali a\xE7abilir.", "Anyone with access to the site can use the link to open the same canvas.")));
+  } else {
+    form.append(el("p", "dialog-note", t("Belge bu taray\u0131c\u0131da saklan\u0131r.", "This document is stored in this browser.")));
+  }
+  const members = el("div", "room-members");
+  members.append(el("span", "room-member", sync.name + t(" \xB7 Siz", " · You")));
+  for (const peer of sync.participants) members.append(el("span", "room-member", peer.name));
+  form.append(members);
+  const actions = el("div", "dialog-actions");
+  const submit = el("button", "button button-primary", t("Kaydet", "Save"));
+  submit.type = "submit";
+  actions.append(submit);
+  form.append(actions);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    sync.changeName(name.value);
+    ui.dialog.close();
+  });
+  showDialog(t("Oturumu payla\u015F", "Share session"), form);
+}
+function issueDialog() {
+  const form = el("form", "dialog-form");
+  const label = el("label");
+  label.append(el("span", "", host ? t("Bu projedeki g\xF6rev numaras\u0131", "Issue ID in this project") : t("YouTrack g\xF6rev ba\u011Flant\u0131s\u0131", "YouTrack issue link")));
+  const input = el("input", "form-input");
+  input.type = host ? "text" : "url";
+  input.placeholder = host ? "PROJE-42" : "https://ekip.youtrack.cloud/issue/PROJE-42";
+  input.value = host ? model.issue?.id ?? "" : model.issue?.url ?? "";
+  input.required = true;
+  input.maxLength = 1600;
+  label.append(input);
+  const error = el("p", "form-error");
+  error.setAttribute("role", "alert");
+  const actions = el("div", "dialog-actions");
+  if (model.issue) {
+    const open = el("a", "button button-secondary", t("G\xF6revi a\xE7", "Open issue"));
+    open.href = model.issue.url;
+    open.target = host ? "_top" : "_blank";
+    open.rel = "noopener noreferrer";
+    const unlink = button(t("Ba\u011Flant\u0131y\u0131 kald\u0131r", "Remove link"), null, () => {
+      commit({ ...model, issue: null });
+      ui.dialog.close();
+    }, "button button-quiet", true);
+    actions.append(unlink, open);
+  }
+  const submit = el("button", "button button-primary", t("Ba\u011Fla", "Link"));
+  submit.type = "submit";
+  actions.append(submit);
+  form.append(label, error, actions);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    let issue;
+    submit.disabled = true;
+    try {
+      if (host) {
+        const result = await host.fetchApp("backend/issue", { scope: true, method: "POST", body: { id: input.value.trim() } });
+        issue = normalizeIssue(result?.issue);
+      } else {
+        issue = normalizeIssue({ url: input.value.trim() });
+      }
+      if (!issue) throw new Error(t("G\xF6rev bulunamad\u0131", "Issue not found"));
+      commit({ ...model, issue });
+      ui.dialog.close();
+    } catch {
+      error.textContent = host ? t("Bu projede eri\u015Febildi\u011Finiz bir g\xF6rev numaras\u0131 girin.", "Enter the ID of an issue you can access in this project.") : t("YouTrack\u2019te /issue/ i\xE7eren bir g\xF6rev ba\u011Flant\u0131s\u0131 girin.", "Enter a YouTrack issue link containing /issue/.");
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  showDialog(t("YouTrack g\xF6revi", "YouTrack issue"), form);
+}
+function shortcutDialog() {
+  const list = el("dl", "shortcut-list");
+  const entries = [
+    ...tools.map((item) => [item.label, item.key]),
+    [t("Tuvale s\u0131\u011Fd\u0131r", "Fit to canvas"), "0"],
+    [t("Ger\xE7ek boyut", "Actual size"), "1"],
+    [t("Tuvali ge\xE7ici ta\u015F\u0131", "Temporarily pan the canvas"), t("Bo\u015Fluk", "Space")],
+    [t("Geri al", "Undo"), "Ctrl / \u2318 Z"],
+    [t("Yinele", "Redo"), "Ctrl / \u2318 Shift Z"],
+    [t("\xC7o\u011Falt", "Duplicate"), "Ctrl / \u2318 D"],
+    [t("\xC7oklu se\xE7im", "Multiple selection"), t("Shift + t\u0131kla", "Shift + click")],
+    [t("Grupla", "Group"), "Ctrl / \u2318 G"],
+    [t("Y\xFCksek hassasiyetle ta\u015F\u0131", "Nudge precisely"), t("Ok tu\u015Flar\u0131", "Arrow keys")]
+  ];
+  for (const [label, shortcut] of entries) {
+    const dt = el("dt", "", label);
+    const dd = el("dd");
+    dd.append(el("kbd", "", shortcut));
+    list.append(dt, dd);
+  }
+  showDialog(t("Klavye k\u0131sayollar\u0131", "Keyboard shortcuts"), list);
+}
+function bindMenu(id, entries, above = false) {
+  const owner = $(id);
+  owner.addEventListener("click", () => menu(owner, entries(), above));
+}
+function openRoom(id) {
+  const navigate = new URL(location.href);
+  if (id === "kesit") navigate.searchParams.delete("room");
+  else navigate.searchParams.set("room", id);
+  location.href = navigate.href;
+}
+function downloadYouTrack() {
+  const link = el("a");
+  link.href = "../downloads/atolye-youtrack.zip";
+  link.download = "atolye-youtrack.zip";
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+function importDialog() {
+  if (!model.layers.length && !model.comments.length) {
+    $("document-input").click();
+    return;
+  }
+  const form = el("div", "dialog-form");
+  form.append(el("p", "dialog-note", t("\u0130\xE7e aktar\u0131lan belge bu tuvalin i\xE7eri\u011Finin yerini al\u0131r. \xD6nce mevcut belgeyi JSON olarak d\u0131\u015Fa aktarabilirsiniz.", "The imported document replaces the contents of this canvas. Export the current document as JSON if you want to keep a copy.")));
+  const actions = el("div", "dialog-actions");
+  actions.append(
+    button(t("JSON\u2019u kaydet", "Save JSON"), "download", () => void exportFile("json"), "button button-secondary", true),
+    button(t("Dosya se\xE7", "Choose file"), "upload", () => {
+      ui.dialog.close();
+      $("document-input").click();
+    }, "button button-primary", true)
+  );
+  form.append(actions);
+  showDialog(t("Belgeyi i\xE7e aktar", "Import document"), form);
+}
+$("document-input").addEventListener("change", async (event) => {
+  const file = event.target.files?.[0];
+  event.target.value = "";
+  if (!file) return;
+  try {
+    if (file.size > 17e5) throw new Error(t("Dosya fazla b\xFCy\xFCk", "File is too large"));
+    const next = normalizeDocument(JSON.parse(await file.text()));
+    if (!next) throw new Error(t("Belge okunamad\u0131", "Unable to read the document"));
+    selection = /* @__PURE__ */ new Set();
+    commit(next);
+    fit();
+    announce(t("Belge i\xE7e aktar\u0131ld\u0131.", "Document imported."));
+  } catch {
+    announce(t("Bir At\xF6lye JSON belgesi se\xE7in.", "Choose an Atölye JSON document."));
+  }
+});
+$("image-input").addEventListener("change", async (event) => {
+  const file = event.target.files?.[0];
+  event.target.value = "";
+  if (!file) return;
+  try {
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 18e6) throw new Error(t("Dosya t\xFCr\xFC veya boyutu", "Unsupported file type or size"));
+    const bitmap = await createImageBitmap(file);
+    const ratio = Math.min(1, (widget ? 440 : 1100) / Math.max(bitmap.width, bitmap.height));
+    const canvas = el("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * ratio));
+    canvas.height = Math.max(1, Math.round(bitmap.height * ratio));
+    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    let src = canvas.toDataURL("image/webp", 0.86);
+    if (src.length > (widget ? 75e3 : 55e4)) src = canvas.toDataURL("image/webp", 0.57);
+    if (src.length > 7e5) throw new Error(t("S\u0131k\u0131\u015Ft\u0131r\u0131lamad\u0131", "Image compression failed"));
+    const layer = selection.size === 1 ? nearestFrame([...selection][0]) : null;
+    const parent = layer?.id ?? null;
+    const width = Math.min(360, canvas.width, layer ? layer.width * 0.76 : Infinity);
+    const height = width * canvas.height / canvas.width;
+    const midpoint = layer ? { x: layer.width / 2, y: layer.height / 2 } : toWorld(centerPoint());
+    addNewLayer(createLayer("image", {
+      name: file.name.replace(/\.[^.]+$/, ""),
+      parent,
+      src,
+      width: round(width),
+      height: round(height),
+      x: round(midpoint.x - width / 2),
+      y: round(midpoint.y - height / 2),
+      order: nextOrder(parent)
+    }));
+  } catch {
+    announce(t("18 MB\u2019tan k\xFC\xE7\xFCk bir PNG, JPEG veya WebP se\xE7in.", "Choose a PNG, JPEG, or WebP file under 18 MB."));
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && menuOwner) {
+    event.preventDefault();
+    hideMenu(true);
+    return;
+  }
+  if (ui.dialog.open || event.target.matches?.("input,textarea,select,[contenteditable]")) return;
+  const key = event.key.toLowerCase();
+  if (event.ctrlKey || event.metaKey) {
+    const command = {
+      z: () => history(event.shiftKey),
+      y: () => history(true),
+      d: () => pasteItems(copySelection()),
+      g: () => event.shiftKey ? ungroupItems() : groupItems()
+    }[key];
+    if (command) {
+      event.preventDefault();
+      command();
+    }
+    if (key === "c" && selection.size) {
+      clipboard = copySelection();
+      event.preventDefault();
+    }
+    if (key === "v" && clipboard) {
+      pasteItems(clipboard);
+      event.preventDefault();
+    }
+    return;
+  }
+  if (event.altKey) return;
+  if (key === " " && !event.target.closest?.("button,a")) {
+    event.preventDefault();
+    space = true;
+    ui.board.classList.add("space");
+    return;
+  }
+  if (key === "escape") {
+    if (gesture) pointerEnd({ pointerId: gesture.pointerId }, true);
+    else if (tool === "select") choose(null);
+    else {
+      setTool("select");
+      drafting = null;
+      renderCurrentComments();
+      paintPins();
+    }
+    return;
+  }
+  if (key === "enter" && tool === "pen") {
+    event.preventDefault();
+    finishPen();
+    return;
+  }
+  const shortcut = tools.find((item) => item.key.toLowerCase() === key);
+  if (shortcut) {
+    event.preventDefault();
+    setTool(shortcut.id);
+  }
+  if (key === "0") {
+    event.preventDefault();
+    fit();
+  }
+  if (key === "1") {
+    event.preventDefault();
+    zoomTo(1);
+  }
+  if (key === "+" || key === "=") {
+    event.preventDefault();
+    zoomTo(view.scale * 1.2);
+  }
+  if (key === "-") {
+    event.preventDefault();
+    zoomTo(view.scale / 1.2);
+  }
+  if (key === "delete" || key === "backspace") {
+    event.preventDefault();
+    removeSelection();
+  }
+  const vector = { arrowleft: [-1, 0], arrowright: [1, 0], arrowup: [0, -1], arrowdown: [0, 1] }[key];
+  if (vector && selection.size && !menuOwner) {
+    event.preventDefault();
+    const step = event.shiftKey ? 10 : 1;
+    const lookup = byId();
+    const chosen = atTop().filter((layer) => !locked(layer, lookup));
+    commit(mergeLayers(new Map(chosen.map((layer) => [layer.id, { x: layer.x + vector[0] * step, y: layer.y + vector[1] * step }]))));
+  }
+});
+document.addEventListener("keyup", (event) => {
+  if (event.key === " ") {
+    space = false;
+    ui.board.classList.remove("space");
+  }
+});
+window.addEventListener("blur", () => {
+  space = false;
+  ui.board.classList.remove("space");
+  sync.updateCursor(null);
+});
+document.addEventListener("pointerdown", (event) => {
+  if (menuOwner && !ui.menu.contains(event.target) && !menuOwner.contains(event.target)) hideMenu();
+});
+ui.menu.addEventListener("keydown", (event) => {
+  if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+  const items = [...ui.menu.querySelectorAll("button:not(:disabled)")];
+  if (!items.length) return;
+  event.preventDefault();
+  const current = items.indexOf(document.activeElement);
+  const index = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+  items[index].focus();
+});
+for (const [index, item] of tools.entries()) {
+  if ([2, 7, 9].includes(index)) ui.bar.append(el("span", "toolbar-divider"));
+  const toolButton = button(item.label, item.icon, () => setTool(item.id));
+  toolButton.dataset.tool = item.id;
+  toolButton.dataset.tip = item.label + " \xB7 " + item.key;
+  ui.bar.append(toolButton);
+}
+function updateToolbarOrientation() {
+  ui.bar.setAttribute("aria-orientation", compactWorkspace.matches ? "horizontal" : "vertical");
+}
+compactWorkspace.addEventListener("change", updateToolbarOrientation);
+updateToolbarOrientation();
+var inspectorButton = button(t("\xD6zellik paneli", "Properties panel"), "inspect", (event) => mobileInspector(event.currentTarget.getAttribute("aria-pressed") !== "true"));
+inspectorButton.id = "inspector-button";
+inspectorButton.classList.add("inspector-toggle");
+inspectorButton.setAttribute("aria-controls", "inspector");
+inspectorButton.setAttribute("aria-pressed", "false");
+inspectorButton.dataset.tip = t("\xD6zellik paneli", "Properties panel");
+$("panels-button").after(inspectorButton);
+$("panels-button").addEventListener("click", () => {
+  const open = document.querySelector(".workspace").classList.toggle("panels-open");
+  $("panels-button").setAttribute("aria-pressed", open);
+  if (open) mobileInspector(false);
+});
+$("grid-button").addEventListener("click", () => {
+  grid = !grid;
+  ui.stage.classList.toggle("grid", grid);
+  $("grid-button").setAttribute("aria-pressed", grid);
+});
+$("undo-button").addEventListener("click", () => history());
+$("redo-button").addEventListener("click", () => history(true));
+$("fit-button").addEventListener("click", () => fit());
+$("zoom-in").addEventListener("click", () => zoomTo(view.scale * 1.2));
+$("zoom-out").addEventListener("click", () => zoomTo(view.scale / 1.2));
+$("design-tab").addEventListener("click", () => showTab("design"));
+$("comments-tab").addEventListener("click", () => showTab("comments"));
+$("close-dialog").addEventListener("click", () => ui.dialog.close());
+$("share-button").addEventListener("click", shareDialog);
+$("issue-button").addEventListener("click", issueDialog);
+$("shortcuts-button").addEventListener("click", shortcutDialog);
+ui.title.addEventListener("change", () => {
+  const name = ui.title.value.trim();
+  if (name) commit({ ...model, name });
+  ui.title.value = model.name;
+});
+ui.title.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") ui.title.blur();
+});
+bindMenu("add-layer", () => tools.slice(2, -1).map((item) => [item.label, item.icon, () => setTool(item.id), item.key]));
+bindMenu("file-menu", () => [
+  ...standalone && localStudio ? [[t("FairyGUI projeleri", "FairyGUI projects"), "panels", () => location.assign($("fairy-launcher").href)], null] : [],
+  ...!widget ? [
+    [t("Yeni belge", "New document"), "file", () => openRoom(makeId())],
+    [t("\xD6rnek belge", "Sample document"), "frame", () => openRoom("kesit"), null, room === "kesit"],
+    null
+  ] : [],
+  ...sync.mode === "site" ? [[t("YouTrack eklentisini indir", "Download YouTrack app"), "download", downloadYouTrack], null] : [],
+  [t("Geri al", "Undo"), "undo", () => history(), "Ctrl Z", !undoStack.length],
+  [t("Yinele", "Redo"), "redo", () => history(true), "Ctrl Shift Z", !redoStack.length],
+  null,
+  [t("JSON i\xE7e aktar", "Import JSON"), "upload", importDialog],
+  [t("Klavye k\u0131sayollar\u0131", "Keyboard shortcuts"), "help", shortcutDialog]
+]);
+bindMenu("export-button", () => [
+  ["SVG", "download", () => void exportFile("svg")],
+  ["PNG", "download", () => void exportFile("png")],
+  [t("At\xF6lye belgesi (JSON)", "Atölye document (JSON)"), "file", () => void exportFile("json")]
+]);
+bindMenu("zoom-level", () => [
+  [t("Tuvale s\u0131\u011Fd\u0131r", "Fit to canvas"), "fit", () => fit(), "0"],
+  [t("Se\xE7ime yak\u0131nla\u015Ft\u0131r", "Zoom to selection"), "select", () => fit(atTop()), null, !selection.size],
+  ["%50", null, () => zoomTo(0.5)],
+  ["%100", null, () => zoomTo(1), "1"],
+  ["%200", null, () => zoomTo(2)]
+]);
+selection = model.layers.find((layer) => layer.id === "poster") ? /* @__PURE__ */ new Set(["poster"]) : /* @__PURE__ */ new Set();
+ui.stage.classList.toggle("grid", grid);
+setTool("select");
+renderDocument();
+requestAnimationFrame(() => fit());
+var lastWidth = ui.stage.clientWidth;
+var lastHeight = ui.stage.clientHeight;
+new ResizeObserver(() => {
+  const w = ui.stage.clientWidth;
+  const h = ui.stage.clientHeight;
+  view.x += (w - lastWidth) / 2;
+  view.y += (h - lastHeight) / 2;
+  lastWidth = w;
+  lastHeight = h;
+  paint();
+}).observe(ui.stage);
+sync.start();
+
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "entityTypeExtensions": [
+    {
+      "entityType": "Project",
+      "properties": {
+        "atolyeDocument": { "type": "string" }
+      }
+    }
+  ]
+}
