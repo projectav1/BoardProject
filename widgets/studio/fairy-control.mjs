@@ -1,5 +1,7 @@
 import { t } from "./fairy-i18n.mjs";
 import { fieldChoices, numericLiteral, sourceColor } from "./fairy-fields.mjs";
+import { isSkeletonLoader, skeletonOptions } from "./fairy-skeleton.mjs";
+import { defaultEaseCurve } from "./fairy-curve.mjs";
 
 const gearTypes = [
   ["gearDisplay", "Display"], ["gearDisplay2", "Display-2"], ["gearXY", "Position"],
@@ -21,6 +23,7 @@ const schemas = {
   gearAni: [[t("Kare", "Frame"), "size"], [t("Oynat", "Play"), "playing"]],
   gearFontSize: [[t("Yazı boyutu", "Font size"), "size"]],
 };
+const skeletonAnimationFields = [...schemas.gearAni, [t("Animasyon", "Animation"), "animation"], [t("Skin", "Skin"), "skin"]];
 const scalar = new Set(["gearText", "gearIcon", "gearFontSize"]);
 const tweenable = new Set(["gearXY", "gearSize", "gearColor", "gearLook"]);
 const booleanChoices = [["1", t("Evet", "Yes")], ["0", t("Hayır", "No")]];
@@ -76,7 +79,14 @@ export function gearOwnerValue(type, node, owner, definition, intrinsicSize, def
     ];
     case "gearText": return [attrs.text ?? settings?.attrs.title ?? templateSettings?.attrs.title ?? titleSettings?.attrs.title ?? title?.attrs.text ?? ""];
     case "gearIcon": return [attrs.url ?? settings?.attrs.icon ?? templateSettings?.attrs.icon ?? icon?.attrs.url ?? ""];
-    case "gearAni": return [attrs.frame ?? "0", nativeBoolean(attrs.playing, "1") === "1" ? "p" : "s"];
+    case "gearAni": {
+      const fields = [attrs.frame ?? "0", nativeBoolean(attrs.playing, "1") === "1" ? "p" : "s"];
+      if (isSkeletonLoader(node.tag)) {
+        const { animationName, skinName } = skeletonOptions(attrs);
+        fields.push(animationName ?? "", skinName ?? "");
+      }
+      return fields;
+    }
     case "gearFontSize": return [attrs.fontSize ?? settings?.attrs.titleFontSize ?? templateSettings?.attrs.titleFontSize ?? titleSettings?.attrs.titleFontSize ??
       title?.attrs.fontSize ?? (text || title ? String(defaults.fontSize ?? 12) : "0")];
     default: return [];
@@ -111,7 +121,7 @@ export function setControlPageValue(attrs, page, value) {
 }
 
 export function createControlPanel({ node, owner, controllers, identity, preferredGear, canEdit, stage, bindNumber, resolveOwner, defaults,
-  pickIcon, element, options, field, section, button }) {
+  pickIcon, skeletonChoices, element, options, field, section, button }) {
   const ownGears = new Map();
   for (const gear of node.children) {
     if (isControlGear(gear.tag) && !ownGears.has(nativeTag(gear.tag))) ownGears.set(nativeTag(gear.tag), gear);
@@ -121,6 +131,7 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
   let type = preferredGear ? nativeTag(preferredGear.tag) : remembered?.type ?? ownGears.keys().next().value ?? "gearDisplay";
   let pageKey = remembered?.type === type ? remembered.pageKey : basePage;
   let details = {};
+  let curveDialog;
   const body = element("div", "property-stack");
   const panel = section("Control", [body]);
 
@@ -164,12 +175,12 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
       });
       return row;
     };
-    const choose = (label, choices, value, onChange, enabled = canEdit) => {
+    const choose = (label, choices, value, onChange, enabled = canEdit, reset) => {
       const entries = value !== undefined && !choices.some(([key]) => key === value) ? [...choices, [value, t(`Kaynak · ${value}`, `Source · ${value}`)]] : choices;
       const select = options(entries, value);
       select.disabled = !enabled;
       select.addEventListener("change", () => { if (!select.disabled) onChange(select.value, select); });
-      return field(label, select);
+      return field(label, select, reset);
     };
     const nameCounts = new Map();
     for (const { attrs: data } of controllers) {
@@ -226,7 +237,9 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
 
     if (!display && controller) {
       const percent = type === "gearXY" && ["true", "1"].includes(attrs.positionsInPercent);
-      const schema = percent ? [...positionFields, [t("Oran X", "X ratio")], [t("Oran Y", "Y ratio")]] : schemas[type];
+      const skeletalAnimation = type === "gearAni" && isSkeletonLoader(node.tag);
+      const schema = skeletalAnimation ? skeletonAnimationFields :
+        percent ? [...positionFields, [t("Oran X", "X ratio")], [t("Oran Y", "Y ratio")]] : schemas[type];
       let detailSource;
       let inherited;
       const ownerFields = () => {
@@ -245,11 +258,16 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
         const index = ids.indexOf(page);
         const raw = page === null ? attrs.default : index < 0 ? undefined : values[index] ?? "";
         const base = hasValue(attrs.default) ? valueParts(type, attrs.default) : ownerFields();
-        return { raw, parts: hasValue(raw) ? valueParts(type, raw) : base };
+        const stored = hasValue(raw);
+        return { raw, stored, parts: stored ? valueParts(type, raw) : base };
       };
       // Unspecified fields in an older tuple inherit from its owner, not from another page.
       const valueAt = (index) => {
-        const { parts } = read();
+        const { parts, stored } = read();
+        // The publisher writes both skeleton names only for a complete four-field tuple.
+        if (skeletalAnimation && index >= 2 && index < 4 && parts.length !== 4) {
+          return page !== null && stored ? "" : ownerFields()[index];
+        }
         return parts[index] ?? (percent && index >= 2 ? ratio(parts[index - 2], index - 2) : ownerFields()[index]);
       };
       const enabled = canEdit && (page === null || records.editable);
@@ -259,11 +277,14 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
       }, null, "quiet");
       reset.disabled = !enabled || read().raw === undefined;
       const partPatch = (index, value) => {
-        const { parts } = read();
+        const { parts, stored } = read();
         const hasExtraPosition = percent && parts.length >= 4;
-        const required = type === "gearColor" ? index + 1 : type === "gearXY" && !hasExtraPosition && index < 2 ? 2 : schema.length;
-        const count = Math.max(required, parts.length);
-        const next = Array.from({ length: count }, (_, item) => item === index ? value : pending.get(item) ?? valueAt(item));
+        const preserveLegacyAnimation = skeletalAnimation && stored && index < 2 && parts.length !== 4;
+        const required = type === "gearColor" ? index + 1 :
+          preserveLegacyAnimation || type === "gearXY" && !hasExtraPosition && index < 2 ? 2 : schema.length;
+        const count = skeletalAnimation && !stored ? required : Math.max(required, parts.length);
+        const next = Array.from({ length: count }, (_, item) => item === index ? value :
+          pending.get(item) ?? (preserveLegacyAnimation && item >= 2 ? parts[item] : valueAt(item)));
         const axis = index % 2;
         if (percent && parentSize[axis] > 0) {
           if (index < 2 && hasExtraPosition) next[index + 2] = ratio(value, index);
@@ -275,6 +296,10 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
       };
       const editPart = (index, value) => {
         if (!enabled || value === valueAt(index)) return false;
+        if (skeletalAnimation && index >= 2 && value.includes(",")) {
+          showIssue(t("Virgül, FairyGUI animasyon alanlarını ayırır.", "FairyGUI uses a comma to separate animation fields."));
+          return false;
+        }
         if (page !== null && value.includes("|")) {
           showIssue(t("Dikey çizgi (|), FairyGUI sayfa değerlerini ayırır.", "FairyGUI uses the vertical bar (|) to separate page values."));
           return false;
@@ -300,6 +325,24 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
         if (kind === "bool" || kind === "playing") {
           const choices = kind === "playing" ? [["p", t("Oynat", "Play")], ["s", t("Durdur", "Stop")]] : booleanChoices;
           dimensions.append(choose(label, choices, value, update, enabled));
+        } else if (kind === "animation" || kind === "skin") {
+          const { parts, stored } = read();
+          const editableNames = enabled && !(stored && parts.length > 4);
+          const input = gearInput("name", value, editableNames, element, update, showIssue);
+          const row = field(label, input);
+          dimensions.append(row);
+          if (skeletonChoices) void skeletonChoices.then((names) => {
+            if (!names || !row.isConnected || row.ownerDocument?.activeElement === input) return;
+            const entries = names[kind].map((name) => [name, name]);
+            if (kind === "animation") entries.unshift(["", t("Yok", "None")]);
+            const current = valueAt(index);
+            const clear = kind === "skin" && editableNames && current ? () => { if (update("")) render(); } : undefined;
+            row.replaceWith(choose(label, entries, kind === "skin" && !current ? undefined : current,
+              (next, select) => {
+                if (!update(next)) select.value = valueAt(index);
+                else if (kind === "skin") render();
+              }, editableNames && entries.length > 0, clear));
+          });
         } else if (kind === "color") {
           const color = element("div", "color-field");
           const swatch = element("input", "color-picker");
@@ -337,6 +380,10 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
       });
       fields.push(dimensions, reset);
       if (!records.editable) showIssue(t("Kaynak sayfa ve değer listeleri eşleşmiyor. Sayfa değerleri korunuyor.", "The source page and value lists do not match. Existing page values are preserved."));
+      else if (skeletalAnimation && read().stored && read().parts.length > 4) showIssue(t(
+        "FairyGUI, dört alanlı animasyon kayıtlarında animasyon ve skin adlarını yayınlar.",
+        "FairyGUI publishes animation and skin names for animation records with exactly four fields."
+      ));
     }
 
     if (controller && (tweenable.has(type) || attrs.tween !== undefined)) {
@@ -353,14 +400,29 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
           fields.push(numberField(label, "seconds", attrs[attribute] ?? fallback, canEdit,
             (value) => changed(patch(value)), `${tag}-${attribute}`, patch));
         }
-        if (attrs.ease === "Custom") fields.push(field(t("Özel eğri noktaları", "Custom easing points"), gearInput("text", attrs.customEase ?? "", canEdit, element, (value) => {
-          if (value && !value.split(",").every(numericLiteral)) {
-            showIssue(t("Eğri noktalarını virgülle ayır ve ondalık ayırıcı olarak nokta kullan.",
-              "Separate curve points with commas and use a period as the decimal separator."));
-            return;
-          }
-          changed({ customEase: value || null });
-        }, showIssue)));
+        if (attrs.ease === "Custom") {
+          const gearType = type;
+          const title = t("Özel geçiş eğrisi", "Custom easing");
+          const trigger = button(canEdit ? t("Eğriyi düzenle", "Edit curve") : t("Eğriyi görüntüle", "View curve"), async () => {
+            const value = attrs.customEase ?? "";
+            const current = () => body.isConnected && type === gearType && ownGears.get(gearType) === gear &&
+              attrs.tween && attrs.ease === "Custom" && (attrs.customEase ?? "") === value;
+            if (!current() || curveDialog?.open) return;
+            try {
+              const { openCurveEditor } = await import("./fairy-curve-editor.mjs");
+              if (!current() || curveDialog?.open) return;
+              const maySave = () => canEdit && current();
+              curveDialog = openCurveEditor({
+                value, kind: "ease", title, canEdit: maySave, seed: defaultEaseCurve, element, button,
+                onSave: (next) => maySave() && (next === value || changed({ customEase: next || null })),
+              });
+            } catch {
+              if (current()) showIssue(t("Eğri düzenleyicisi açılamadı.", "Could not open the curve editor."));
+            }
+          }, null, "quiet");
+          trigger.setAttribute("aria-haspopup", "dialog");
+          fields.push(field(title, trigger));
+        }
       }
     }
 
@@ -399,7 +461,7 @@ export function createControlPanel({ node, owner, controllers, identity, preferr
 }
 
 function gearInput(kind, value, enabled, element, update, showIssue, live = false) {
-  const plain = kind === "text" || kind === "icon";
+  const plain = kind === "text" || kind === "icon" || kind === "name";
   const input = element(kind === "text" ? "textarea" : "input", "field-input");
   const number = !plain && (value === undefined || numericLiteral(value));
   const whole = kind === "size" || kind === "int";

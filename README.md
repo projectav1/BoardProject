@@ -14,13 +14,32 @@ Paketler panelinden bileşeni aç. Hiyerarşi araması örneğin **buttonCannonS
 
 Servis ortak revizyonları **.fairyboard** dizininde tutar. Aynı dosya iki oturumda değiştirilirse çakışmayı gösterir. Yerel imleçleri denemek için aynı proje adresini aynı portta iki ayrı tarayıcı penceresinde aç. **?user=Ayse** ve **?user=Deniz** ile yerel imleçlere isim verebilirsin. **?role=viewer** salt okunur oturumu açar. Yerel servis bu makinenin loopback adresinden çalışır.
 
-Aynı projedeki kullanıcıların renkli imleçleri editör panellerinde görünür. Tuvalde imleçler aynı bileşen ve revizyon eşleştiğinde görünür. Ekipte biri kaydettiğinde taslaksız oturum yeni revizyonu alır, açık taslağı olan oturumda revizyon bildirimi görünür. YouTrack bağlantısı için `createServer` içindeki `authorize` sağlayıcısı, doğrulanmış kullanıcı kimliğini `id`, görünen ismini `name` ve çalışma alanı rolünü `role` olarak döndürebilir.
+Aynı projedeki kullanıcıların renkli imleçleri editör panellerinde görünür. Tuvalde imleçler aynı bileşen ve revizyon eşleştiğinde görünür. Ekipte biri kaydettiğinde taslaksız oturum yeni revizyonu alır, açık taslağı olan oturumda revizyon bildirimi görünür.
 
 **Ekip görünümü** menüsünden bir ekip üyesi seçerek tuvalini, bileşen sekmelerini, panel ölçülerini ve açtığı seçenek listelerini canlı izle. Sağ üstte açık bileşen ve revizyondaki etkin kişiler görünür. Katılımcılar paylaşılan görünümde klasörleri, sekmeleri ve hiyerarşiyi gezebilir, görünürlük denemeleri yapabilir ve **Play** kontrollerine tıklayabilir. Özellik değeri seçmek düzenleyici yetkisi gerektirir. Paylaşılan tıklamalar gösterimi ve gösterenin taslağını etkiler. Ortak revizyonu gösterenin **Kaydet** işlemi oluşturur. **Kendi tuvaline dön** düğmesi yerel sekmeleri ve panel düzenini geri getirir.
 
+**Düzenleme** kipinde tuvale sağ tıklayarak çerçevenin içine veya dışına not ekle. İşaretçinin üzerine gelerek kısa önizlemeyi, tıklayarak tam metni aç. Ekip görünümünde gösterilen düzenleme tuvalinin notları salt okunur açılır. Bir öğeye bağlı not, cihaz profili veya yön değiştiğinde öğeyi izler. Bağlantısız eski notlar ve hedefi o anda görünmeyen notlar kayıtlı tuval koordinatında açılır.
+
 ## YouTrack dağıtımı
 
-Manifestteki proje sekmesi `studio/index.html` girişini açar. FairyGUI çalışma alanı `studio/fairy.html` üzerinden çalışır ve kaynak dosyaları, revizyonlar ile canlı oturumlar için Atölye servisine bağlanır. YouTrack’in gömülü widget’ını, kimlik bilgisini sunucu tarafında doğrulayan bir bağlantı ile bu servise bağlamak ve hedef projede iki kullanıcıyla sınamak dağıtımın parçasıdır. [JetBrains YouTrack uygulama mimarisi](https://www.jetbrains.com/help/youtrack/devportal/app-architecture.html)
+YouTrack proje sekmesindeki **FairyGUI** düğmesi, kullanıcının o projedeki yetkisini doğrular ve bağlı Atölye çalışma alanını widget çerçevesinin dışında açar. Kaynak dosyalar, revizyonlar ve ekip oturumları Atölye servisinde tutulur. [JetBrains Host API](https://www.jetbrains.com/help/youtrack/devportal/apps-host-api.html) · [HTTP işleyicileri](https://www.jetbrains.com/help/youtrack/devportal/apps-reference-http-handlers.html)
+
+1. Yerel Atölye’de FairyGUI projesini içe al ve adresindeki `workspace` UUID’sini kaydet.
+2. Aynı veri dizinini kullanan Atölye servisini bir HTTPS ters vekil arkasında çalıştır. Ters vekil, dışarıdaki `Host` başlığını yerel Node portuna iletmelidir. YouTrack sunucusu ve kullanıcıların tarayıcıları bu HTTPS adresine erişebilmelidir.
+3. Atölye servisinin ortamına aşağıdaki değerleri tanımla. `ALARGA`, YouTrack’in proje ayarlarında görünen **Project ID** değeridir. Project ID değişirse eşlemeyi de güncelle. [JetBrains Project API](https://www.jetbrains.com/help/youtrack/devportal/v1-Project.html)
+
+   | Ortam değişkeni | Değer |
+   | --- | --- |
+   | `FAIRYBOARD_YOUTRACK_ORIGIN` | Atölye’nin HTTPS origin değeri, örneğin `https://atolye.example.org` |
+   | `FAIRYBOARD_YOUTRACK_SECRET` | Ortak bağlantı anahtarı. 32 rastgele bayttan üretilen Base64URL değerini gizli ayar olarak sakla. |
+   | `FAIRYBOARD_YOUTRACK_WORKSPACES` | Proje eşlemesi, örneğin `{"ALARGA":"11111111-1111-1111-1111-111111111111"}` |
+
+4. `node scripts/package-youtrack.mjs` ile `outputs/atolye-youtrack.zip` dosyasını oluştur. ZIP’i **Administration → Apps → Add app → Upload ZIP file** üzerinden yükle ve uygulamayı ilgili projeye bağla. Paket YouTrack 2026.2 ve üzeri için tanımlıdır. [JetBrains uygulama yükleme ve projeye bağlama](https://www.jetbrains.com/help/youtrack/devportal/apps-quick-start-guide.html)
+5. YouTrack uygulama ayarlarında `fairyServiceOrigin` ve `fairyBridgeSecret` alanlarına servisteki değerleri gir. Proje sekmesinden düzenleyici ve izleyici oturumlarıyla açılışı doğrula. `READ_ISSUE` proje erişimi, `UPDATE_ISSUE` düzenleme yetkisi sağlar. Açılış bağlantısı tek kullanımlıktır ve Atölye kullanıcı oturumunu güvenli bir çerezle sürdürür. [JetBrains gizli uygulama ayarları](https://www.jetbrains.com/help/youtrack/devportal/app-settings.html#secret-settings)
+
+Çalışma alanı yetkileri, tek kullanımlık bağlantı ve ekip imleçlerinin kimliği `node --test tests/fairy-youtrack.test.mjs` ile yerelde sınanabilir.
+
+YouTrack oturumu sona erdiğinde taslağın bulunduğu Atölye sekmesini açık tut. Aynı hesapla YouTrack proje sekmesinden Atölye’yi ayrı bir sekmede açıp taslağına dön. Atölye döndüğünde oturumu yeniden kontrol eder. **Yeniden bağlan** düğmesiyle kontrolü başlatabilirsin.
 
 ## FairyGUI Editor’a aktarım
 
@@ -33,3 +52,9 @@ Manifestteki proje sekmesi `studio/index.html` girişini açar. FairyGUI çalı�
 Unity yayın işleri **.fairyboard/native** içindeki ayrı revizyon kopyasında çalışır. Komut satırı yayını FairyGUI Editor Professional gerektirir. Lua çıktısı yapılandırılan eklenti ağacının kaynak revizyonuyla eşleştiği işlerde üretilir.
 
 Tarayıcı önizlemesi tasarıma ve kaynak düzenlemelerine yönelik. Nihai görünüm ve oyun içi davranış için FairyGUI Editor ve hedef Unity SDK’sında doğrulama yapılır.
+
+Editörün yerleşik önizleme yazı tipi Adobe Source Han Sans CN Medium 1.000, Copyright © 2014 Adobe Systems Incorporated. All Rights Reserved. [Apache 2.0 lisansı](widgets/studio/source-han-sans-cn-medium-license.txt)
+
+TrueType gliflerini önizleme için rasterize eden modül, FreeType 2.15.0 kullanır. [FreeType lisansı](widgets/studio/freetype-license.txt) · [Kaynak](https://www.freetype.org/download.html)
+
+Portions of this software are copyright © 2026 The FreeType Project (www.freetype.org). All rights reserved.

@@ -1,9 +1,11 @@
+import { instanceControllerBindings, isExportedController, readController, setInstanceController } from "./fairy-controller-data.mjs";
 import { t } from "./fairy-i18n.mjs";
 import { isTreeList, treeBranch, treeRows } from "./fairy-tree.mjs";
 
 const itemsOf = (list) => list.children.filter(({ tag }) => tag === "item");
 const propertiesOf = (row) => row.children.filter(({ tag }) => tag === "property");
 const enabled = (value) => value === "true" || value === "1" || value === true;
+const propertyIdentity = ({ target, propertyId }) => JSON.stringify([target, propertyId]);
 
 export function readListItems(list) {
   return itemsOf(list).map(({ key, attrs, children }) => ({
@@ -13,12 +15,33 @@ export function readListItems(list) {
   }));
 }
 
+export function inheritedListItemProperties(row, template) {
+  const known = new Set(row.properties.map(({ attrs }) => propertyIdentity(attrs)));
+  const keys = new Set(row.properties.map(({ key }) => key));
+  const inherited = [];
+  let index = 0;
+  for (const { tag, attrs: { target, propertyId } } of template.children) {
+    const attrs = { target, propertyId };
+    if (tag !== "customProperty" || !target || !["0", "1"].includes(propertyId) || known.has(propertyIdentity(attrs))) continue;
+    known.add(propertyIdentity(attrs));
+    let key;
+    do { key = row.key + ":property-draft-" + index++; } while (keys.has(key));
+    inherited.push({ key, attrs });
+  }
+  return inherited;
+}
+
 export function showListItemDraft(list, rows) {
   const old = new Map(itemsOf(list).map((row) => [row.key, row]));
   const children = rows.map(({ key, attrs, properties }) => {
     const overrides = new Map(properties.map((entry) => [entry.key, entry.attrs]));
-    return { tag: "item", key, attrs: { ...attrs }, children: (old.get(key)?.children ?? []).map((entry) =>
-      overrides.has(entry.key) ? { ...entry, attrs: { ...overrides.get(entry.key) } } : entry) };
+    const source = old.get(key)?.children ?? [];
+    const children = source.filter((entry) => entry.tag !== "property" || overrides.has(entry.key))
+      .map((entry) => overrides.has(entry.key) ? { ...entry, attrs: { ...overrides.get(entry.key) } } : entry);
+    for (const property of properties) {
+      if (!source.some(({ key }) => key === property.key)) children.push({ tag: "property", key: property.key, attrs: { ...property.attrs }, children: [] });
+    }
+    return { tag: "item", key, attrs: { ...attrs }, children };
   });
   const first = list.children.findIndex(({ tag }) => tag === "item");
   if (first < 0) list.children.push(...children);
@@ -49,7 +72,12 @@ export function listItemOperations(list, rows, xmlTag) {
     if (!original) continue;
     operations.push(...changedFields(row.key, original.attrs, row.attrs));
     const overrides = new Map(original.properties.map((entry) => [entry.key, entry.attrs]));
-    for (const { key, attrs } of row.properties) operations.push(...changedFields(key, overrides.get(key) ?? {}, attrs));
+    const retainedProperties = new Set(row.properties.map(({ key }) => key));
+    for (const key of overrides.keys()) if (!retainedProperties.has(key)) operations.push({ type: "remove", key });
+    for (const { key, attrs } of row.properties) {
+      if (overrides.has(key)) operations.push(...changedFields(key, overrides.get(key), attrs));
+      else operations.push({ type: "insert", key: row.key, xml: xmlTag("property", attrs) });
+    }
   }
   const index = list.children.findLastIndex(({ tag }) => tag === "item");
   let before = index < 0 ? null : list.children[index + 1]?.key ?? null;
@@ -58,12 +86,13 @@ export function listItemOperations(list, rows, xmlTag) {
   for (const row of rows.toReversed()) {
     if (anchors.has(row.key)) before = row.key;
     else if (originals.has(row.key)) additions.push({ type: "move", key: row.key, before });
-    else additions.push({ type: "insert", key: list.key, before, xml: xmlTag("item", row.attrs) });
+    else additions.push({ type: "insert", key: list.key, before,
+      xml: xmlTag("item", row.attrs, row.properties.map(({ attrs }) => xmlTag("property", attrs)).join("")) });
   }
   return [...operations, ...additions.reverse()];
 }
 
-export function openListItemsDialog({ list, activeKey, canEdit, common, element, button, resourceFor, thumbnail, pickResource, loadTemplate, submit }) {
+export function openListItemsDialog({ list, activeKey, canEdit, element, button, resourceFor, thumbnail, pickResource, loadTemplate, library, submit }) {
   const rows = readListItems(list);
   const originalKeys = new Set(rows.map(({ key }) => key));
   const tree = isTreeList(list);
@@ -80,6 +109,9 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
   const table = element("table", "list-items-table");
   const tableHead = element("thead");
   const columns = element("tr");
+  const indexHeader = element("th", "list-item-index", t("Sıra", "Index"));
+  indexHeader.scope = "col";
+  columns.append(indexHeader);
   for (const label of [t("Kaynak", "Resource"), t("Başlık", "Title"), t("İkon", "Icon"), t("Ad", "Name")]) {
     const column = element("th", "", label);
     column.scope = "col";
@@ -93,8 +125,11 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
   main.append(toolbar, scroller);
 
   const properties = element("aside", "list-item-properties");
+  const propertiesLabel = t("Öğe özellikleri", "Item properties");
+  properties.setAttribute("aria-label", propertiesLabel);
   const detail = element("div", "list-item-detail");
-  properties.append(element("h3", "", t("Öğe özellikleri", "Item properties")), detail);
+  detail.tabIndex = -1;
+  properties.append(element("h3", "", propertiesLabel), detail);
   body.append(main, properties);
 
   const footer = element("footer", "list-items-footer");
@@ -103,7 +138,9 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
   const clear = element("input");
   clear.type = "checkbox";
   clear.disabled = !canEdit;
-  clear.checked = enabled(list.attrs.autoClearItems ?? common?.listClearOnPublish);
+  const originalAutoClear = list.attrs.autoClearItems ?? null;
+  const originallyCleared = originalAutoClear?.trim().toLowerCase() === "true";
+  clear.checked = originallyCleared;
   clearLabel.append(clear, element("span", "", t("Yayımlarken öğeleri temizle", "Clear items on publish")));
   clearLabel.title = t("Satırlar kaynakta kalır ve yerel önizlemede görünür.", "Rows remain in the source and in the local preview.");
   const detailActions = element("div", "dialog-actions");
@@ -126,12 +163,13 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
 
   let selected = rows.some(({ key }) => key === activeKey) ? activeKey : rows[0]?.key;
   let defaultItem = list.attrs.defaultItem ?? null;
-  let autoClearItems = list.attrs.autoClearItems ?? null;
-  clear.addEventListener("change", () => { autoClearItems = String(clear.checked); });
   let counter = 0;
   let detailVersion = 0;
   let submitting = false;
 
+  const nameLabel = t("Öğe adı", "Item name");
+  const titleLabel = t("Öğe başlığı", "Item title");
+  const iconLabel = t("Öğe ikonu", "Item icon");
   const resourceLabel = (value) => resourceFor(value)?.name ?? value;
   function focusChoice(key) {
     if (!key || !modal.open) return;
@@ -150,14 +188,29 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
     wrap.append(element("span", "", label), input);
     return wrap;
   }
-  function inputFor(attribute, label, attrs, select) {
-    const input = element("input", "field-input");
-    input.type = "text";
+  function inputFor(attribute, label, attrs, rows = 0, select) {
+    const input = element(rows ? "textarea" : "input", "field-input");
+    if (rows) {
+      input.rows = rows;
+      input.style.resize = rows === 1 ? "none" : "vertical";
+    } else input.type = "text";
     input.setAttribute("aria-label", label);
     input.value = attrs[attribute] ?? "";
     input.disabled = !canEdit;
     if (select) input.addEventListener("focus", select);
     input.addEventListener("input", () => { attrs[attribute] = input.value; });
+    return input;
+  }
+  function itemText(row, attribute, label, inline = false) {
+    const input = inputFor(attribute, label, row.attrs, attribute === "title" ? inline ? 1 : 3 : 0,
+      inline ? () => selectRow(row.key) : undefined);
+    input.dataset.listItemText = attribute;
+    input.addEventListener("input", () => {
+      if (row.key !== selected) return;
+      const scope = inline ? detail : recordList.querySelector(`[data-list-item-key="${CSS.escape(row.key)}"]`);
+      const mirror = scope?.querySelector(`[data-list-item-text="${attribute}"]`);
+      if (mirror) mirror.value = input.value;
+    });
     return input;
   }
   function resourceControl(key, label, field, value, caption, set) {
@@ -179,6 +232,10 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
     paintRows();
     paintDetails();
   }
+  function itemIcon(row, inline = false) {
+    return resourceControl(row.key + (inline ? "/icon" : "/detail-icon"), iconLabel, "icon", row.attrs.icon,
+      resourceLabel(row.attrs.icon) || "—", (value) => setAsset(row, "icon", value));
+  }
   function paintRows() {
     templateCaption.textContent = templateLabel + (defaultItem ? " · " + resourceLabel(defaultItem) : "");
     const branches = tree ? treeRows(rows) : [];
@@ -187,17 +244,21 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
       entry.dataset.listItemKey = row.key;
       entry.style.setProperty("--item-level", branches[index]?.level || 0);
       entry.addEventListener("click", () => selectRow(row.key));
-      const select = () => selectRow(row.key);
+      const indexCell = element("th", "list-item-index");
+      indexCell.scope = "row";
+      const chooseRow = element("button", "button quiet list-item-index-button", String(index));
+      chooseRow.type = "button";
+      chooseRow.setAttribute("aria-label", t(`Öğe ${index + 1}`, `Item ${index + 1}`));
+      indexCell.append(chooseRow);
+      entry.append(indexCell);
       const url = row.attrs.url || defaultItem;
       const source = resourceControl(row.key + "/url", t("Öğe kaynağı", "Item resource"), "defaultItem", row.attrs.url, url ? resourceLabel(url) : t("Kaynak seç", "Choose resource"),
         (value) => setAsset(row, "url", value));
       if (!row.attrs.url && url) source.dataset.inherited = "";
-      const icon = resourceControl(row.key + "/icon", t("Öğe ikonu", "Item icon"), "icon", row.attrs.icon,
-        resourceLabel(row.attrs.icon) || "—", (value) => setAsset(row, "icon", value));
-      const cells = [source, inputFor("title", t("Öğe başlığı", "Item title"), row.attrs, select), icon,
-        inputFor("name", t("Öğe adı", "Item name"), row.attrs, select)];
+      const cells = [source, itemText(row, "title", titleLabel, true), itemIcon(row, true), itemText(row, "name", nameLabel, true)];
       for (const control of cells) {
         const cell = element("td");
+        if (control === source && library) cell.dataset.listItemResourceTarget = "";
         cell.append(control);
         entry.append(cell);
       }
@@ -206,14 +267,21 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
     if (!rows.length) {
       const row = element("tr");
       const empty = element("td", "list-items-empty", t("Bu listede kayıtlı öğe yok.", "This list has no authored items."));
-      empty.colSpan = 4;
+      empty.colSpan = 5;
       row.append(empty);
       recordList.append(row);
     }
     paintSelection();
   }
   function paintSelection() {
-    for (const entry of recordList.children) entry.toggleAttribute("data-selected", entry.dataset.listItemKey === selected);
+    for (const entry of recordList.children) {
+      const control = entry.querySelector(".list-item-index-button");
+      if (!control) continue;
+      const active = entry.dataset.listItemKey === selected;
+      entry.toggleAttribute("data-selected", active);
+      control.tabIndex = active ? 0 : -1;
+      control.setAttribute("aria-pressed", active);
+    }
     const { row, previous, following } = neighbors();
     up.disabled = !canEdit || !previous;
     down.disabled = !canEdit || !following;
@@ -225,40 +293,73 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
     paintSelection();
     paintDetails();
   }
+  recordList.addEventListener("keydown", (event) => {
+    if (!event.target.matches(".list-item-index-button") || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const index = event.target.closest("tr").sectionRowIndex;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1
+      : Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowUp" ? -1 : 1)));
+    selectRow(rows[next].key);
+    recordList.children[next].querySelector(".list-item-index-button").focus();
+  });
   function overridesFor(row, root) {
-    const attribute = row.attrs.controllers !== undefined || row.attrs.controller === undefined ? "controllers" : "controller";
-    const parts = (row.attrs[attribute] ?? "").split(",");
-    const values = new Map();
-    for (let i = 0; i + 1 < parts.length; i += 2) values.set(parts[i], parts[i + 1]);
-    return root.children.filter(({ tag, attrs }) => tag === "controller" && (enabled(attrs.exported) || values.has(attrs.name)))
-      .map(({ attrs }) => {
+    const values = new Map(instanceControllerBindings({ tag: "item", attrs: row.attrs }, root));
+    return root.children.filter(isExportedController).map(readController)
+      .map(({ attrs, pages }) => {
         const pick = element("select", "field-input");
         pick.setAttribute("aria-label", attrs.alias || attrs.name);
         pick.disabled = !canEdit;
         const fallback = element("option", "", t("Şablon sayfası", "Template page"));
         fallback.value = "";
         pick.append(fallback);
-        const pages = (attrs.pages ?? "").split(",");
-        for (let i = 0; i + 1 < pages.length; i += 2) {
-          const page = element("option", "", pages[i + 1] || pages[i]);
-          page.value = pages[i];
+        for (const { id, name } of pages) {
+          const page = element("option", "", name || id);
+          page.value = id;
           pick.append(page);
-        }
-        if (values.has(attrs.name) && !Array.from(pick.options).some(({ value }) => value === values.get(attrs.name))) {
-          const old = element("option", "", values.get(attrs.name));
-          old.value = values.get(attrs.name);
-          pick.append(old);
         }
         pick.value = values.get(attrs.name) ?? "";
         pick.addEventListener("change", () => {
-          const tokens = row.attrs[attribute]?.split(",") ?? [];
-          const old = tokens.findIndex((token, index) => index % 2 === 0 && token === attrs.name);
-          if (old >= 0) tokens.splice(old, 2, ...(pick.value === "" ? [] : [attrs.name, pick.value]));
-          else if (pick.value !== "") tokens.push(attrs.name, pick.value);
-          if (tokens.length) row.attrs[attribute] = tokens.join(","); else delete row.attrs[attribute];
+          const next = setInstanceController(row.attrs.controllers, attrs.name, pick.value || null);
+          if (next === null) delete row.attrs.controllers; else row.attrs.controllers = next;
         });
         return field(attrs.alias || attrs.name, pick);
       });
+  }
+  function propertyFields(row, properties, labels) {
+    return properties.flatMap((entry) => {
+      const { key, attrs } = entry;
+      const label = labels?.get(propertyIdentity(attrs)) || attrs.target || t("Özel özellik", "Custom property");
+      const inherited = !row.properties.includes(entry);
+      const inheritedLabel = t("Şablon değeri", "Template value");
+      let reset;
+      const author = () => {
+        if (!row.properties.includes(entry)) row.properties.push(entry);
+        if (attrs.propertyId !== "1") control.placeholder = "";
+        if (reset) reset.hidden = false;
+      };
+      const control = attrs.propertyId === "1" ? resourceControl(key + "/value", label, "icon", attrs.value,
+        inherited ? inheritedLabel : resourceLabel(attrs.value) || "—", (value) => {
+        attrs.value = value ?? "";
+        author();
+        paintDetails();
+      }) : inputFor("value", label, attrs, attrs.propertyId === "0" ? 3 : 0);
+      if (attrs.propertyId !== "1") {
+        if (inherited) control.placeholder = inheritedLabel;
+        control.addEventListener("input", author);
+      }
+      const valueField = field(label, control);
+      if (!canEdit) return [valueField];
+      const resetLabel = t("Şablon değerini kullan", "Use template value");
+      reset = button(resetLabel, () => {
+        row.properties = row.properties.filter((property) => property !== entry);
+        paintDetails();
+        detail.focus({ preventScroll: true });
+      }, null, "quiet");
+      reset.setAttribute("aria-label", `${label} · ${resetLabel}`);
+      reset.hidden = inherited;
+      return [valueField, reset];
+    });
   }
   function paintDetails() {
     const version = ++detailVersion;
@@ -271,13 +372,15 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
       setAsset(row, "url", null);
       focusChoice(row.key + "/url");
     }, null, "quiet"));
-    if (template?.extension === "Button" || row.attrs.selectedTitle !== undefined || row.attrs.selectedIcon !== undefined) {
-      const titleLabel = t("Seçili başlık", "Selected title");
-      const iconLabel = t("Seçili ikon", "Selected icon");
-      detail.append(field(titleLabel, inputFor("selectedTitle", titleLabel, row.attrs)), field(iconLabel,
-        resourceControl(row.key + "/selectedIcon", iconLabel, "icon", row.attrs.selectedIcon, resourceLabel(row.attrs.selectedIcon) || "—",
-          (value) => setAsset(row, "selectedIcon", value))));
-    }
+    detail.append(field(nameLabel, itemText(row, "name", nameLabel)), field(titleLabel, itemText(row, "title", titleLabel)));
+    const buttonItem = template?.extension === "Button" || row.attrs.selectedTitle !== undefined || row.attrs.selectedIcon !== undefined;
+    const selectedTitle = t("Seçili başlık", "Selected title");
+    const selectedIcon = t("Seçili ikon", "Selected icon");
+    if (buttonItem) detail.append(field(selectedTitle, inputFor("selectedTitle", selectedTitle, row.attrs, 3)));
+    detail.append(field(iconLabel, itemIcon(row)));
+    if (buttonItem) detail.append(field(selectedIcon,
+      resourceControl(row.key + "/selectedIcon", selectedIcon, "icon", row.attrs.selectedIcon, resourceLabel(row.attrs.selectedIcon) || "—",
+        (value) => setAsset(row, "selectedIcon", value))));
     const resets = [["title", t("Şablon başlığını kullan", "Use template title")], ["selectedTitle", t("Şablonun seçili başlığını kullan", "Use template selected title")]];
     if (canEdit) for (const [attribute, label] of resets) {
       if (attribute === "selectedTitle" && template?.extension !== "Button" && row.attrs.selectedTitle === undefined) continue;
@@ -293,17 +396,16 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
       folder.addEventListener("change", () => { row.attrs.isFolder = String(folder.checked); paintRows(); });
       detail.append(field(t("Klasör", "Folder"), folder));
     }
-    for (const { key, attrs } of row.properties) {
-      const label = attrs.target || t("Özel özellik", "Custom property");
-      const control = attrs.propertyId === "1" ? resourceControl(key + "/value", label, "icon", attrs.value, resourceLabel(attrs.value) || "—", (value) => {
-        attrs.value = value ?? "";
-        paintDetails();
-      }) : inputFor("value", label, attrs);
-      detail.append(field(label, control));
-    }
     if (template?.kind === "component") Promise.resolve(loadTemplate(template)).then(({ root }) => {
-      if (version === detailVersion && modal.open) detail.append(...overridesFor(row, root));
-    }).catch(() => {});
+      if (version !== detailVersion || !modal.open) return;
+      const labels = new Map(root.children.filter(({ tag }) => tag === "customProperty")
+        .map(({ attrs }) => [propertyIdentity(attrs), attrs.label]));
+      const properties = [...row.properties, ...inheritedListItemProperties(row, root)];
+      detail.append(...propertyFields(row, properties, labels), ...overridesFor(row, root));
+    }).catch(() => {
+      if (version === detailVersion && modal.open) detail.append(...propertyFields(row, row.properties));
+    });
+    else detail.append(...propertyFields(row, row.properties));
   }
   function neighbors() {
     const layout = tree ? treeRows(rows) : rows.map((item, order) => ({ item, order }));
@@ -316,7 +418,7 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
   function revealSelected(focus = false) {
     const entry = Array.from(recordList.children).find((row) => row.dataset.listItemKey === selected);
     entry?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    if (focus) entry?.querySelector("input")?.focus({ preventScroll: true });
+    if (focus) entry?.querySelector("[data-list-item-text=title]")?.focus({ preventScroll: true });
   }
   function move(direction) {
     const { row, previous, following, layout } = neighbors();
@@ -351,6 +453,90 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
   }, "delete", "quiet");
   if (canEdit) toolbar.append(add, up, down, remove);
 
+  function dockLibrary({ panel, render, resolve }) {
+    const placeholder = element("div");
+    placeholder.setAttribute("aria-hidden", "true");
+    panel.replaceWith(placeholder);
+    const dock = element("div", "list-items-library");
+    const hint = element("p", "list-items-library-hint", t(
+      "Bir bileşeni Kaynak hücresine sürükleyin veya seçili satır için kütüphaneden seçin.",
+      "Drag a component to a Resource cell or choose one in the library for the selected row."));
+    dock.append(panel, hint);
+    body.prepend(dock);
+
+    const type = "application/x-atolye-list-resource";
+    const events = new AbortController();
+    const options = { signal: events.signal };
+    let drag, target;
+    const sourceFrom = (event) => event.target.closest("[data-list-item-resource-source]");
+    const targetFrom = (event) => event.target.closest("[data-list-item-resource-target]");
+    function highlight(cell) {
+      if (target === cell) return;
+      target?.removeAttribute("data-list-item-drop");
+      target = cell;
+      target?.setAttribute("data-list-item-drop", "");
+    }
+    function endDrag() {
+      drag = undefined;
+      modal.removeAttribute("data-list-item-drag");
+      highlight();
+    }
+    function assign(key, path) {
+      const url = resolve(path);
+      if (!url || submitting) return;
+      const row = rows.find((item) => item.key === key);
+      if (!row) {
+        feedback.dataset.error = "";
+        feedback.textContent = t("Önce bir öğe ekleyin.", "Add a list item first.");
+        return;
+      }
+      selected = row.key;
+      setAsset(row, "url", url);
+      delete feedback.dataset.error;
+      const name = resourceLabel(url);
+      feedback.textContent = t(`Öğe kaynağı ${name} olarak ayarlandı.`, `Item resource set to ${name}.`);
+      focusChoice(row.key + "/url");
+    }
+    panel.addEventListener("click", (event) => {
+      const source = sourceFrom(event);
+      if (source) assign(selected, source.dataset.listItemResourceSource);
+    }, options);
+    panel.addEventListener("dragstart", (event) => {
+      const source = sourceFrom(event);
+      const path = source?.dataset.listItemResourceSource;
+      if (!path || !event.dataTransfer || submitting || !resolve(path)) { event.preventDefault(); return; }
+      drag = { source, path };
+      event.dataTransfer.effectAllowed = "copy";
+      event.dataTransfer.setData(type, path);
+      modal.setAttribute("data-list-item-drag", "");
+    }, options);
+    modal.addEventListener("dragover", (event) => {
+      const transfer = event.dataTransfer;
+      if (!transfer) return;
+      event.preventDefault();
+      const cell = drag && panel.contains(drag.source) && !submitting && transfer.types.includes(type) ? targetFrom(event) : null;
+      transfer.dropEffect = cell ? "copy" : "none";
+      highlight(cell);
+    }, options);
+    modal.addEventListener("dragleave", (event) => {
+      if (target && !target.contains(event.relatedTarget)) highlight();
+    }, options);
+    modal.addEventListener("drop", (event) => {
+      event.preventDefault();
+      const cell = targetFrom(event);
+      const path = event.dataTransfer?.getData(type);
+      const valid = cell && drag && panel.contains(drag.source) && path === drag.path;
+      endDrag();
+      if (valid) assign(cell.closest("tr").dataset.listItemKey, path);
+    }, options);
+    modal.addEventListener("dragend", endDrag, options);
+    return () => {
+      events.abort();
+      placeholder.replaceWith(panel);
+      render();
+    };
+  }
+
   async function finish(save) {
     if (submitting) return;
     const missing = rows.find((row) => !row.attrs.url && !defaultItem && (!originalKeys.has(row.key) || list.attrs.defaultItem));
@@ -362,6 +548,7 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
     }
     submitting = true;
     try {
+      const autoClearItems = clear.checked === originallyCleared ? originalAutoClear : clear.checked ? "true" : null;
       await submit({ rows, defaultItem, autoClearItems, save });
       delete feedback.dataset.error;
       if (save) modal.close();
@@ -375,10 +562,15 @@ export function openListItemsDialog({ list, activeKey, canEdit, common, element,
   detailActions.append(button(canEdit ? t("İptal", "Cancel") : t("Kapat", "Close"), () => modal.close(), null, "quiet"));
   if (canEdit) detailActions.append(button(t("Uygula", "Apply"), () => finish(false), null, "quiet"),
     button(t("Kaydet", "Save"), () => finish(true), "save", "primary"));
-  modal.addEventListener("close", () => modal.remove(), { once: true });
   document.body.append(modal);
   paintRows();
   modal.showModal();
+  const restoreLibrary = library && dockLibrary(library);
+  modal.addEventListener("close", () => {
+    try { restoreLibrary?.(); }
+    finally { modal.remove(); }
+  }, { once: true });
+  library?.render();
   paintDetails();
   return modal;
 }

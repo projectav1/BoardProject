@@ -244,6 +244,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   const salt = win.crypto.randomUUID().slice(0, 8);
   let nextToken = 0, publishFrame = 0, menu, authorPopup, followedPopup, dismissedPopup, pendingOpen, searchTimer;
   let mirroredLayout;
+  let measuredLayout;
 
   function publish() {
     if (!publishFrame) publishFrame = win.requestAnimationFrame(() => { publishFrame = 0; onPublish?.(); });
@@ -254,16 +255,27 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     if (!part.mirror) publish();
   }
 
-  const layoutObserver = new win.MutationObserver(publish);
+  function layoutChanged() {
+    measuredLayout = undefined;
+    publish();
+  }
+
+  const layoutObserver = new win.MutationObserver(layoutChanged);
+  const layoutResize = win.ResizeObserver && new win.ResizeObserver(layoutChanged);
   if (workspace) layoutObserver.observe(workspace, { attributes: true, attributeFilter: ["style", "class"] });
   if (libraryPanel) layoutObserver.observe(libraryPanel, { attributes: true, attributeFilter: ["style"] });
+  if (libraryPanel) layoutResize?.observe(libraryPanel, { box: "border-box" });
+  if (inspectorPanel) layoutResize?.observe(inspectorPanel, { box: "border-box" });
 
   function layoutSnapshot() {
     if (!workspace || !libraryPanel || !inspectorPanel) return;
+    if (measuredLayout) return measuredLayout;
     const { width: library, height } = libraryPanel.getBoundingClientRect();
     const { width: inspector } = inspectorPanel.getBoundingClientRect();
     const packages = height ? Math.min(100, (parts.get("library")?.source.getBoundingClientRect().height ?? 0) / height * 100) : 48;
-    return { library, inspector, packages, libraryOpen: library > 0, inspectorOpen: inspector > 0 };
+    const layout = { library, inspector, packages, libraryOpen: library > 0, inspectorOpen: inspector > 0 };
+    if (layoutResize) measuredLayout = layout;
+    return layout;
   }
 
   function showLayout(layout) {
@@ -274,6 +286,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     const key = layout && JSON.stringify(layout);
     if (key === mirroredLayout) return;
     mirroredLayout = key;
+    measuredLayout = undefined;
     if (layout) {
       workspace.dataset.fairyLayoutLibrary = layout.libraryOpen ? "open" : "closed";
       workspace.dataset.fairyLayoutInspector = layout.inspectorOpen ? "open" : "closed";
@@ -313,6 +326,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     const target = settings.scroller ? source.querySelector(settings.scroller) : source;
     const part = { name, source, target, scroller: settings.scroller, dirty: true, controls: new Map() };
     parts.set(name, part);
+    if (name === "library") layoutResize?.observe(source, { box: "border-box" });
     const changed = () => dirty(part);
     const observer = new win.MutationObserver((entries) => {
       if (entries.some((entry) => !["data-fairy-panel-origin", cursorAttribute].includes(entry.attributeName))) changed();
@@ -355,7 +369,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     for (const [name, part] of parts) {
       capture(part);
       if (part.html !== undefined) output[name] = part.html;
-      scroll[name] = part.mirror ? part.ownScroll ?? part.scroll ?? [0, 0] : scrollAt(part.target);
+      scroll[name] = (part.mirror ? part.ownScroll ?? part.scroll : part.scroll) ?? [0, 0];
     }
     if (authorPopup && [...parts.values()].some((part) => part.controls.get(authorPopup)?.element.isConnected)) output.popup = authorPopup;
     if (Object.keys(scroll).length) output.scroll = scroll;

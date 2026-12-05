@@ -36,7 +36,16 @@
 .fairy-image-content { display: grid; place-items: center; padding: 14px; min-width: 100%; min-height: 100%; width: max-content; height: max-content; }
 .fairy-image-art { position: relative; }
 .fairy-image-art img { display: block; width: 100%; height: 100%; object-fit: contain; user-select: none; }
-.fairy-image-guides { position: absolute; inset: 0; border: 1px dashed var(--accent-light); pointer-events: none; box-shadow: 0 0 0 1px #10151d70; }
+.fairy-image-guides { position: absolute; inset: 0; pointer-events: none; }
+.fairy-image-guide { position: absolute; color: var(--accent-light); }
+.fairy-image-guide[data-axis="x"] { top: 0; bottom: 0; border-left: 1px dashed; }
+.fairy-image-guide[data-axis="y"] { left: 0; right: 0; border-top: 1px dashed; }
+.fairy-image-guides.editable .fairy-image-guide { pointer-events: auto; touch-action: none; }
+.fairy-image-guides.editable .fairy-image-guide::before { content: ""; position: absolute; }
+.fairy-image-guides.editable .fairy-image-guide[data-axis="x"] { cursor: ew-resize; }
+.fairy-image-guides.editable .fairy-image-guide[data-axis="x"]::before { inset: 0 -5px; }
+.fairy-image-guides.editable .fairy-image-guide[data-axis="y"] { cursor: ns-resize; }
+.fairy-image-guides.editable .fairy-image-guide[data-axis="y"]::before { inset: -5px 0; }
 .fairy-image-notice { color: var(--muted); font-size: .9rem; }
 .fairy-image-settings { min-width: 0; margin: 0; padding: 15px 14px; display: grid; gap: 9px; align-content: start; border: 0; border-left: 1px solid var(--border); }
 .fairy-image-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; min-height: 31px; font-size: .86rem; }

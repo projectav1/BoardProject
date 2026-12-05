@@ -1,6 +1,9 @@
 import { t } from "./fairy-i18n.mjs";
 
-export function installCanvasNotes({ viewport, scene, context, request, showDialog, onLayout }) {
+let popoverCount = 0;
+
+export function installCanvasNotes({ viewport, scene, stage = () => scene.querySelector(":scope > svg"), context, request, showDialog, onLayout }) {
+  const document = viewport.ownerDocument;
   let records = [];
   let contextKey, painted, anchor, openId, restoringFocus;
   let epoch = 0;
@@ -12,7 +15,7 @@ export function installCanvasNotes({ viewport, scene, context, request, showDial
   const popup = document.createElement("div");
   popup.className = "canvas-note-popover";
   popup.hidden = true;
-  popup.id = "canvas-note-popover";
+  popup.id = "canvas-note-popover-" + ++popoverCount;
   const header = document.createElement("div");
   header.className = "canvas-note-heading";
   const author = document.createElement("strong");
@@ -31,7 +34,6 @@ export function installCanvasNotes({ viewport, scene, context, request, showDial
   header.append(author, revise, dismiss);
   popup.append(header, message);
   document.body.append(popup);
-  const svg = () => scene.querySelector(":scope > svg");
   const noteAuthor = (note) => note.author || t("Yerel kullanıcı", "Local user");
   const noteTarget = "[data-fairy-note-id], [data-fairy-object-id]";
 
@@ -107,12 +109,12 @@ export function installCanvasNotes({ viewport, scene, context, request, showDial
   }
 
   function position() {
-    const stage = svg();
-    const transform = stage?.getScreenCTM();
+    const svg = stage();
+    const transform = svg?.getScreenCTM();
     if (!transform || !layer.isConnected) return;
     const origin = layer.getBoundingClientRect();
     for (const { marker, note } of markers.values()) {
-      const { x, y } = screenPoint(note, stage, transform);
+      const { x, y } = screenPoint(note, svg, transform);
       marker.style.left = x - origin.left + "px";
       marker.style.top = y - origin.top + "px";
     }
@@ -176,7 +178,7 @@ export function installCanvasNotes({ viewport, scene, context, request, showDial
 
   function paint() {
     const active = context();
-    if (!svg() || !active?.visible || active.key !== contextKey || !records.length) {
+    if (!stage() || !active?.visible || active.key !== contextKey || !records.length) {
       close();
       layer.remove();
       return;
@@ -201,10 +203,10 @@ export function installCanvasNotes({ viewport, scene, context, request, showDial
     const bounds = [0, 0, 0, 0];
     const active = context();
     if (!active?.visible || active.key !== contextKey) return bounds;
-    const stage = svg();
-    const transform = stage?.getScreenCTM(), inverse = transform?.inverse();
+    const svg = records.some((note) => note.anchor) ? stage() : undefined;
+    const transform = svg?.getScreenCTM(), inverse = transform?.inverse();
     for (const note of records) {
-      const { x, y } = note.anchor && inverse ? screenPoint(note, stage, transform).matrixTransform(inverse) : note;
+      const { x, y } = note.anchor && inverse ? screenPoint(note, svg, transform).matrixTransform(inverse) : note;
       [-y, x - width, y - height, -x].forEach((extent, side) => { bounds[side] = Math.max(bounds[side], extent); });
     }
     return bounds;
@@ -294,8 +296,8 @@ export function installCanvasNotes({ viewport, scene, context, request, showDial
   }
 
   viewport.addEventListener("contextmenu", (event) => {
-    const stage = svg(), active = context();
-    if (!stage || !active?.visible || active.readOnly) return;
+    const svg = stage(), active = context();
+    if (!svg || !active?.visible || active.readOnly) return;
     const marker = event.target.closest?.("[data-canvas-note]");
     const existing = marker && records.find((note) => note.id === marker.dataset.canvasNote);
     if (existing) {
@@ -303,14 +305,14 @@ export function installCanvasNotes({ viewport, scene, context, request, showDial
       edit(active, existing);
       return;
     }
-    const transform = stage.getScreenCTM();
+    const transform = svg.getScreenCTM();
     if (!transform) return;
     const pointer = new DOMPoint(event.clientX, event.clientY);
     const { x, y } = pointer.matrixTransform(transform.inverse());
     if (![x, y].every(Number.isFinite)) return;
     event.preventDefault();
-    edit(active, { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)), anchor: pointerAnchor(stage, event.target, pointer) });
+    edit(active, { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)), anchor: pointerAnchor(svg, event.target, pointer) });
   });
   viewport.addEventListener("scroll", () => { if (openId) placePopup(); else hide(); });
-  return { refresh, paint, position, insets };
+  return { refresh, paint, position, insets, close };
 }

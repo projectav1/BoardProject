@@ -213,5 +213,19 @@ export function createTransitionStrip({ element, options, button, setSample, dra
     return Boolean(transition);
   }
 
-  return { element: controls, setTransitions, pause };
+  function captureView() {
+    return transition && { name: transition.name, time, reverse: reversed, applied };
+  }
+
+  function restoreView(view) {
+    const model = entries.get(view.name);
+    reversed = Boolean(model && view.reverse);
+    time = model && Number.isFinite(view.time) ? Math.max(0, view.time) : 0;
+    choose(model ?? transition, true);
+    select.value = transition?.name ?? "";
+    if (model && view.applied) publish(false);
+    else pause({ clearPreview: true });
+  }
+
+  return { element: controls, setTransitions, pause, captureView, restoreView };
 }

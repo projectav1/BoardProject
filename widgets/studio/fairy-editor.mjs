@@ -1,25 +1,32 @@
 import {
-  controllerKey, numericResizeEdits, previewControllerPage, previewObservation, previewViewport,
-  readEditorControllerView, renderPreview, storeEditorControllerView,
+  applyPreviewScrollGesture, cancelPreviewScrollGesture, controllerKey, dismissPreviewPopup, graphCornerRadii, groupFlag, numericResizeEdits, previewControllerPage, previewObservation, previewViewport,
+  previewSliderControl, previewSoundTarget, readEditorControllerView, refreshPreviewClips, renderPreview, roundToEven, setPreviewInputValue, stopPreviewStageSounds, storeEditorControllerView,
 } from "./fairy-preview.mjs";
+import { previewColorSpaceKey, readPreviewColorSpace } from "./fairy-blend.mjs";
 import { createControlPanel, isControlGear } from "./fairy-control.mjs";
-import { controllerDependentPaths, controllerPatch, dependentControllerPatch, readController } from "./fairy-controller-data.mjs";
+import { editPolygon, isEditablePolygon, polygonVertices, regularPolygonDistances } from "./fairy-polygon.mjs";
+import { isSkeletonLoader, readSkeletonSource, skeletonChoices, skeletonSourceDimensions, skeletonSourceFormat } from "./fairy-skeleton.mjs";
+import { controllerDependentPaths, controllerHomePage, controllerPatch, dependentControllerPatch, instanceControllerBindings,
+  isExportedController, readController, setInstanceController } from "./fairy-controller-data.mjs";
 import {
-  colorFields, fieldChoices, fieldLabels, initialRangeValues, nativeExtensionDefault, nativeExtensionFields,
-  nativeExtensionNumber, numericField, numericLiteral, patchSafeArea, propertyFields, safeAreaChoices, safeAreaData,
-  sourceChoices, sourceColor, tupleFields,
+  colorFields, fieldChoices, fieldLabels, geometrySourceValue, graphInspectorFields, imageBrightnessColor, imageBrightnessValue,
+  imageFillFieldEnabled, imageFillFields, imageFlipAxis, initialRangeValues, nativeExtensionDefault, nativeExtensionFields,
+  listLayoutFields, listPropertyFields, nativeNumberLimits, numericField, numericLiteral, patchSafeArea, propertyFields, safeAreaChoices, safeAreaData,
+  sourceChoices, sourceColor, textInputFields, textLayoutFields, textSourceFlags, textStyleFields, treeSettingsFields, tupleFields,
 } from "./fairy-fields.mjs";
-import { alignmentGuides, arrangementEdits, arrangementTargets, measureGrid, movePositions, resizeAnchorDelta, resizeFromHandle, solveCanvasMove } from "./fairy-positions.mjs";
-import { buildObjectHierarchy } from "./fairy-hierarchy.mjs";
+import { alignmentGuides, arrangementEdits, arrangementTargets, groupResizeFromHandle, measureGrid, movePositions, resizeAnchorDelta, resizeFromHandle, solveCanvasMove } from "./fairy-positions.mjs";
+import { buildCanvasGroups, buildObjectHierarchy, canvasGroupOrderEdits, remapDisplayKeys } from "./fairy-hierarchy.mjs";
 import { listItemOperations, openListItemsDialog, readListItems, showListItemDraft } from "./fairy-list-items.mjs";
 import { isTreeList, treeBranch, treeRows } from "./fairy-tree.mjs";
-import { scrollMotionOptions } from "./fairy-scroll.mjs";
-import { installMiddlePan } from "./fairy-viewport.mjs";
+import { dispatchScrollWheel, scrollMotionOptions } from "./fairy-scroll.mjs";
+import { installMiddlePan, sizeCanvasArtwork } from "./fairy-viewport.mjs";
+import { dismissPreviewTooltip, previewTooltipSnapshot } from "./fairy-tooltips.mjs";
 import { installCanvasNotes } from "./fairy-notes.mjs";
-import { installCanvasPresence } from "./fairy-presence.mjs";
+import { installCanvasPresence, isLatestPlaySample } from "./fairy-presence.mjs";
 import { installFairyLivePanels } from "./fairy-live-panels.mjs";
 import { installFairyLiveView } from "./fairy-live-view.mjs";
 import { readTransition } from "./fairy-transition.mjs";
+import { defaultEaseCurve, readCurveKnots, seedMotionPath, writeCurveKnots } from "./fairy-curve.mjs";
 import { createTransitionStrip } from "./fairy-transition-strip.mjs";
 import { initLanguage, locale, reloadLanguage, t } from "./fairy-i18n.mjs";
 
@@ -118,7 +125,8 @@ const types = {
   Button: "Button", Label: "Label", Slider: "Slider", ScrollBar: "ScrollBar", ProgressBar: "ProgressBar", ComboBox: "ComboBox",
 };
 const typeIcons = { Button: "button", Component: "component", Image: "image", MovieClip: "play", Loader: "image", Loader3D: "cube", Text: "text", RichText: "text", InputText: "text", GList: "list", GTree: "list", Group: "group", Controller: "toggle", Transition: "play" };
-const paintReference = new Set(["icon", "selectedIcon", "url", "defaultItem", "dropdown", "font", "sound"]);
+const soundFields = ["sound", "showSound", "hideSound"];
+const paintReference = new Set(["icon", "selectedIcon", "url", "defaultItem", "dropdown", "font", ...soundFields, "designImage"]);
 const typeLabels = {
   Component: t("Bileşen", "Component"), Image: t("Görsel", "Image"), MovieClip: t("Animasyon klibi", "Movie Clip"), Graph: t("Şekil", "Graph"),
   Text: t("Metin", "Text"), RichText: t("Zengin metin", "Rich Text"), InputText: t("Metin girişi", "Text Input"),
@@ -140,9 +148,12 @@ let editorObjects = {};
 let objectViews = new Map();
 let activeKey = "0";
 let selectedKeys = new Set([activeKey]);
+let groupScope;
 let nativePublish = false;
 let nativeLua = false;
+let nativeColorSpace, previewColorSpace = readPreviewColorSpace();
 let componentCache = new Map();
+let inspectedSkeleton;
 let draft = new Map();
 let inserts = new Map();
 let timeline;
@@ -167,10 +178,12 @@ let moveTool = true, canvasTool = "select", drag = null, previewResult;
 let placementTool, placementPath, spacePan = false;
 let parentComponents = [];
 const openComponents = new Map();
+const groupScopePaints = new WeakMap();
 const unsavedChanges = t("Kaydedilmemiş değişiklik", "Unsaved changes");
 const previewInteractions = new Map();
 const privatePlayFields = new Set();
 let playSession = null;
+let playStartRequest;
 const languageResumeKey = "atolye.fairy.languageResume";
 let languageSwitching = false;
 let playbackFrame = 0;
@@ -195,7 +208,7 @@ const canvasPan = installMiddlePan($("canvas-viewport"), () => $("scene").queryS
   previewFit = false;
   canvasNotes.position();
   canvasPresence.position();
-}, { leftDrag: handToolActive });
+}, { leftDrag: (event) => handToolActive() && !event.target.closest?.(".canvas-note-marker") });
 const canvasNotes = installCanvasNotes({
   viewport: $("canvas-viewport"), scene: $("scene"), request: api, showDialog: dialog, onLayout: applyZoom,
   context: () => current && workspace ? {
@@ -205,7 +218,7 @@ const canvasNotes = installCanvasNotes({
 });
 const canvasPresence = installCanvasPresence({
   viewport: $("canvas-viewport"), scene: $("scene"), request: api,
-  context: () => workspace && historicalRevision === null && !$("workspace").hidden
+  context: () => !youTrackProblem && workspace && historicalRevision === null && !$("workspace").hidden
     ? apiPath("/presence", { path: current?.path, rev: current?.revision ?? workspace.revision }) : null,
   followedCanvas: () => canvasLiveView.followedCanvas(),
   onRevision: (revision) => void refreshTeamRevision(revision),
@@ -220,7 +233,7 @@ const livePanels = installFairyLivePanels({
 });
 const canvasLiveView = installFairyLiveView({
   viewport: $("canvas-viewport"), roster: $("active-people"),
-  context: () => workspace && current && historicalRevision === null ? {
+  context: () => !youTrackProblem && workspace && current && historicalRevision === null ? {
     workspaceId: workspace.id, path: current.path, revision: current.revision,
   } : null,
   watch: (id) => { canvasPresence.watchLive(id); queueLiveCanvas(); },
@@ -228,27 +241,41 @@ const canvasLiveView = installFairyLiveView({
   sendInteraction: (id, action) => canvasPresence.interact(id, action),
   render: renderLiveCanvas,
   move: paintLiveGesture,
-  onCanvasChange: () => canvasPresence.position(),
+  onCanvasChange: () => {
+    paintGroupScope();
+    if (canvasLiveView.followedCanvas()) canvasNotes.close();
+    canvasPresence.position();
+  },
+  notes: { request: api, url: (path, rev) => apiPath("/notes", { path, rev }) },
 });
 const actors = new URLSearchParams(location.search);
 const actor = actors.get("user");
-const role = actors.get("role");
+let role = actors.get("role");
+let youTrackSession = false;
+let youTrackSubject, youTrackProblem;
+let youTrackGeneration = 0;
 
 function apiPath(part = "", query = {}) {
   const params = new URLSearchParams(Object.entries(query).filter(([, value]) => value !== undefined));
   return "/api/workspaces/" + encodeURIComponent(workspace.id) + part + (params.size ? "?" + params : "");
 }
 
-async function api(url, options = {}) {
+async function api(url, { checkYouTrack = false, speculative = false, ...options } = {}) {
+  if (youTrackProblem && !checkYouTrack) throw youTrackProblem;
+  const generation = youTrackGeneration;
   const headers = new Headers(options.headers);
   headers.set("Accept-Language", locale);
-  if (actor) headers.set("X-Atolye-User", encodeURIComponent(actor));
-  if (role === "viewer") headers.set("X-Atolye-Role", role);
+  if (youTrackSubject) headers.set("X-Atolye-Subject", youTrackSubject);
+  if (!youTrackSession && actor) headers.set("X-Atolye-User", encodeURIComponent(actor));
+  if (!youTrackSession && role === "viewer") headers.set("X-Atolye-Role", role);
   if (typeof options.body === "string") headers.set("Content-Type", "application/json");
   const response = await fetch(url, { cache: "no-store", ...options, headers });
   if (!response.ok) {
     const details = await response.json().catch(() => ({}));
-    throw Object.assign(new Error(details.message || details.error || t(`İşlem başarısız (${response.status}).`, `Request failed (${response.status}).`)), { status: response.status, details });
+    const error = Object.assign(new Error(details.message || details.error || t(`İşlem başarısız (${response.status}).`, `Request failed (${response.status}).`)), { status: response.status, details });
+    if (!speculative && generation === youTrackGeneration && (response.status === 401 && details.error === "youtrack_session_required" ||
+      response.status === 403 && details.error === "youtrack_account_changed")) pauseYouTrack(error);
+    throw error;
   }
   return response;
 }
@@ -261,6 +288,27 @@ async function json(url, body, method = "POST") {
 function status(message = "", error = false) {
   $("status").textContent = message;
   $("status").toggleAttribute("data-error", error);
+}
+
+function pauseYouTrack(error) {
+  const first = !youTrackProblem;
+  youTrackProblem = error;
+  const switched = error.details.error === "youtrack_account_changed";
+  $("youtrack-session-title").textContent = switched ? t("YouTrack hesabı değişti", "The YouTrack account changed")
+    : youTrackSubject ? t("YouTrack oturumu sona erdi", "Your YouTrack session ended")
+      : t("YouTrack oturumu gerekli", "A YouTrack session is required");
+  $("youtrack-session-notice").hidden = false;
+  if (!first) return;
+  youTrackSession = true;
+  youTrackGeneration++;
+  $("import-folder").hidden = $("import-resource").hidden = true;
+  cancelAnimationFrame(interactionFrame);
+  interactionFrame = 0;
+  receivedInteractions.length = 0;
+  cancelPreviewScrollGesture($("scene"));
+  for (const origin of livePlayPresses.keys()) releaseLivePlayPress(origin, true);
+  canvasPresence.refresh();
+  updateActions();
 }
 
 function paintPlay() {
@@ -306,10 +354,13 @@ function stopPlay() {
   playbackFrame = 0;
   playGestures.clear();
   stopPreviewSounds();
+  stopPreviewStageSounds($("scene"));
+  dismissPreviewTooltip($("scene"));
   $("canvas-mode").value = playSession.mode;
   pages = playSession.pages;
   controllerChanges = [];
   playSession = null;
+  cancelPreviewScrollGesture($("scene"));
   for (const origin of livePlayPresses.keys()) releaseLivePlayPress(origin, true);
   previewInteractions.clear();
   privatePlayFields.clear();
@@ -318,7 +369,6 @@ function stopPlay() {
 
 function setBusy(on) {
   busy = on;
-  for (const id of ["settings", "versions", "download"]) $(id).disabled = on;
   updateActions();
 }
 
@@ -352,12 +402,18 @@ function updateCanvasTools() {
   $("canvas-viewport").classList.toggle("has-hand-tool", hand);
   $("canvas-viewport").classList.toggle("is-placing", Boolean(placementTool && !hand));
   if (!hand) canvasPan.cancel({ handOnly: true });
+  if (polygonEdit && (polygonEdit.owner !== current || polygonEdit.key !== activeKey || selectedKeys.size !== 1 || !editing)) {
+    closePolygonEditor(false);
+  }
   paintResizeHandles();
+  paintPolygonHandles();
 }
 
 function updateActions() {
-  $("language").disabled = busy || opening || languageSwitching;
-  $("save").disabled = busy || opening || !editable() || !hasDraft() && !numberEdit?.hasValue();
+  for (const id of ["settings", "versions", "download"]) $(id).disabled = busy || Boolean(youTrackProblem);
+  $("projects").disabled = Boolean(youTrackProblem);
+  $("language").disabled = busy || opening || languageSwitching || Boolean(youTrackProblem);
+  $("save").disabled = busy || opening || Boolean(youTrackProblem) || !editable() || !hasDraft() && !numberEdit?.hasValue();
   $("undo").disabled = busy || opening || !current || !editable() || !draftUndo.length && (hasDraft() || !undo.length);
   $("redo").disabled = busy || opening || !current || !editable() || !draftRedo.length && (hasDraft() || !redo.length);
   $("new-component").disabled = busy || opening || !editable();
@@ -368,6 +424,7 @@ function updateActions() {
   $("canvas-viewport").classList.toggle("is-moving", !busy && !opening && canvasTool === "select" && moveTool && editable() && isCanvasEdit());
   updateCanvasTools();
   $("component-back").disabled = busy || opening;
+  paintGroupScope();
   $("revision").disabled = busy || historicalRevision === null;
   if (workspace) $("revision").textContent = historicalRevision === null ? "R" + workspace.revision : "R" + historicalRevision + t(" · Geçmiş", " · History");
   paintComponentTabs();
@@ -404,6 +461,27 @@ function resourceFromUrl(value, branch = $("branch").value) {
   return matches.find((item) => item.branch === branch) || matches.find((item) => !item.branch) || null;
 }
 
+function skeletonInspectorChoices(node) {
+  if (!isSkeletonLoader(node.tag)) return;
+  const resource = resourceFromUrl(node.attrs.url);
+  const format = resource && skeletonSourceFormat(resource);
+  if (!format) return;
+  const address = assetUrl(resource.path, current.revision);
+  if (inspectedSkeleton?.address !== address) {
+    const choices = readSkeletonSourceFile(resource, current.revision)
+      .then((source) => skeletonChoices(readSkeletonSource(resource, source), resource.kind)).catch(() => {
+        if (inspectedSkeleton?.address === address) inspectedSkeleton = undefined;
+      });
+    inspectedSkeleton = { address, choices };
+  }
+  return inspectedSkeleton.choices;
+}
+
+async function readSkeletonSourceFile(resource, revision) {
+  const response = await api(assetUrl(resource.path, revision));
+  return skeletonSourceFormat(resource) === "binary" ? response.arrayBuffer() : response.text();
+}
+
 function currentResource() {
   return catalog?.resources.find((item) => item.path === current?.path) || null;
 }
@@ -412,8 +490,7 @@ function componentName(path, resource = catalog?.resources.find((item) => item.p
   return (resource?.name || path.split("/").at(-1)).replace(/\.xml$/i, "");
 }
 
-function referencedComponent(node) {
-  const owner = currentResource();
+function referencedComponent(node, owner = currentResource()) {
   const id = node?.attrs?.src;
   if (!id || !owner) return null;
   const pkg = node.attrs.pkg || owner.packageId;
@@ -421,7 +498,7 @@ function referencedComponent(node) {
 }
 
 function typeOf(node) {
-  if (node.tag === "text" && node.attrs.input === "true") return "InputText";
+  if (node.tag === "text" && groupFlag(node.attrs.input)) return "InputText";
   if (isTreeList(node)) return "GTree";
   if (node.tag !== "component") return Object.hasOwn(types, node.tag) ? types[node.tag] : node.tag;
   return node.attrs.extention || node.attrs.extension || referencedComponent(node)?.extension || "Component";
@@ -470,9 +547,9 @@ function rootWithFields(adapters = true, temporary = []) {
     if (value === null) delete node.attrs[attribute];
     else node.attrs[attribute] = value;
   }
-  if (adapters) for (const { key, tag, attrs } of inserts.values()) {
+  if (adapters) for (const { key, tag, attrs, childKey = key + ":draft" } of inserts.values()) {
     const node = findNode(root, key);
-    if (node && Object.keys(attrs).length) node.children.push({ key: key + ":draft", tag, attrs: { ...attrs }, children: [] });
+    if (node && Object.keys(attrs).length) node.children.push({ key: childKey, tag, attrs: { ...attrs }, children: [] });
   }
   for (const { key, attribute, value, adapter } of temporary) {
     const node = findNode(root, key);
@@ -487,7 +564,7 @@ function rootWithFields(adapters = true, temporary = []) {
       if (!target) continue;
     }
     if (value === null) delete target.attrs[attribute];
-    else target.attrs[attribute] = value;
+    else target.attrs[attribute] = geometrySourceValue(target.tag, attribute, value, target.attrs[attribute]);
     if (adapter && target.key.endsWith(":draft") && !Object.keys(target.attrs).length) {
       node.children = node.children.filter((entry) => entry !== target);
     }
@@ -512,6 +589,11 @@ function effectiveRoot(withNumbers = false, transient = []) {
 
 function prepareSet(key, attribute, value, adapter, update = true) {
   if (!current || busy || opening || !editable() || !isCanvasEdit()) return false;
+  const source = findNode(current.root, key);
+  if (!adapter && ["xy", "size", "restrictSize", "default", "values"].includes(attribute)) {
+    const pending = draft.get(key + ":" + attribute);
+    value = geometrySourceValue(source?.tag, attribute, value, pending ? pending.value : source?.attrs[attribute]);
+  }
   if (!adapter) for (const change of listItemDrafts()) {
     const lookup = (rows) => rows.flatMap((row) => [row, ...row.properties]).find((row) => row.key === key);
     const entry = lookup(change.rows);
@@ -527,7 +609,6 @@ function prepareSet(key, attribute, value, adapter, update = true) {
     if (before) recordDraft(before);
     return true;
   }
-  const source = findNode(current.root, key);
   if (!source) return false;
   const before = update ? draftState() : null;
   if (adapter) {
@@ -546,6 +627,28 @@ function prepareSet(key, attribute, value, adapter, update = true) {
     else draft.set(id, { type: "set", key, attribute, value });
   }
   if (before) recordDraft(before);
+  return true;
+}
+
+let componentPropertySequence = 0;
+
+function stageComponentProperty(owner, key, tag, entry, attrs) {
+  if (current !== owner || busy || opening || !editable() || !isCanvasEdit() || !findNode(owner.root, key)) return false;
+  if (entry && attrs && Object.keys(entry.attrs).length === Object.keys(attrs).length &&
+      Object.entries(attrs).every(([name, value]) => entry.attrs[name] === value)) return false;
+  const before = draftState();
+  if (!entry || inserts.has(entry.key)) {
+    const childKey = entry?.key ?? key + ":property-draft-" + ++componentPropertySequence;
+    if (attrs) inserts.set(childKey, { key, tag, childKey, attrs });
+    else if (!inserts.delete(childKey)) return false;
+  } else if (attrs) {
+    for (const name of new Set([...Object.keys(entry.attrs), ...Object.keys(attrs)])) {
+      prepareSet(entry.key, name, attrs[name] ?? null, undefined, false);
+    }
+  } else draft.set("remove:" + entry.key, { type: "remove", key: entry.key });
+  recordDraft(before);
+  refreshControllerTree();
+  renderInspector();
   return true;
 }
 
@@ -598,7 +701,7 @@ function escapeXml(value) {
 }
 
 function xmlTag(tag, attrs = {}, content = "") {
-  const pairs = Object.entries(attrs).map(([key, value]) => " " + key + '="' + escapeXml(value) + '"').join("");
+  const pairs = Object.entries(attrs).map(([key, value]) => " " + key + '="' + escapeXml(geometrySourceValue(tag, key, value)) + '"').join("");
   return content ? "<" + tag + pairs + ">" + content + "</" + tag + ">" : "<" + tag + pairs + "/>";
 }
 
@@ -641,8 +744,8 @@ function pendingOperations(plan = pendingControllerPlan()) {
   });
   const replaced = new Set(operations.filter(({ type }) => type === "set").map(({ key, attribute }) => key + "|" + attribute));
   const rendered = operations.length && inserts.size ? effectiveRoot() : null;
-  const additions = [...inserts.values()].filter(({ key }) => retained(key)).map(({ key, tag, attrs }) => {
-    const adapter = rendered && findNode(rendered, key)?.children.find((node) => node.key === key + ":draft" && node.tag === tag);
+  const additions = [...inserts.values()].filter(({ key }) => retained(key)).map(({ key, tag, attrs, childKey = key + ":draft" }) => {
+    const adapter = rendered && findNode(rendered, key)?.children.find((node) => node.key === childKey && node.tag === tag);
     return { type: "insert", key, xml: xmlTag(tag, adapter?.attrs ?? attrs) };
   });
   return [...fields.filter(({ key, attribute }) => retained(key) && !covered.has(key) && !replaced.has(key + "|" + attribute)),
@@ -653,26 +756,51 @@ function assetUrl(path, revision = current?.revision ?? workspace.revision) {
   return apiPath("/file", { path, rev: revision });
 }
 
-async function loadComponent(path, rev = workspace.revision) {
+async function loadComponent(path, rev = workspace.revision, { direct = false } = {}) {
+  const cache = componentCache;
   const cacheKey = rev + ":" + path;
-  if (!componentCache.has(cacheKey)) {
-    const reading = json(apiPath("/component", { path, rev })).catch((error) => {
-      componentCache.delete(cacheKey);
+  if (!cache.has(cacheKey)) {
+    const url = apiPath("/component", { path, rev });
+    const request = direct ? json(url + "&dependencies=direct").catch((error) => {
+      if ([401, 403, 404, 422].includes(error?.status)) throw error;
+      return json(url);
+    }).then(({ dependencies, ...snapshot }) => {
+      if (Array.isArray(dependencies)) for (const child of dependencies) {
+        if (child?.revision !== rev || typeof child.path !== "string" || child.root?.tag !== "component") continue;
+        const childKey = rev + ":" + child.path;
+        if (!cache.has(childKey)) cache.set(childKey, child);
+      }
+      return snapshot;
+    }) : json(url);
+    const reading = request.catch((error) => {
+      cache.delete(cacheKey);
       throw error;
     });
-    componentCache.set(cacheKey, reading);
+    cache.set(cacheKey, reading);
   }
-  return componentCache.get(cacheKey);
+  return cache.get(cacheKey);
 }
 
-function fitCanvas() {
+function fittedCanvasZoom([width, height], [viewportWidth, viewportHeight], editing) {
+  if (width <= 0 || height <= 0 || !viewportWidth || !viewportHeight) return;
+  const fitted = Math.min(1.25, Math.max(1, viewportWidth - 55) / width, Math.max(1, viewportHeight - 55) / height);
+  return editing ? fitted : Math.max(.05, fitted);
+}
+
+let centeredCanvas;
+function fitCanvas(reuse) {
   const viewport = $("canvas-viewport");
-  const art = $("scene").querySelector(":scope > svg");
-  const [width, height] = dimensions;
-  if (!art || width <= 0 || height <= 0 || !viewport.clientWidth || !viewport.clientHeight) return;
-  const fitted = Math.min(1.25, Math.max(1, viewport.clientWidth - 55) / width,
-    Math.max(1, viewport.clientHeight - 55) / height);
-  zoom = isCanvasEdit() ? fitted : Math.max(.05, fitted);
+  const scene = $("scene");
+  const art = scene.querySelector(":scope > svg");
+  if (!art) return;
+  if (reuse && reuse === centeredCanvas) {
+    // The canvas is already scaled and the last centered scroll position is still in effect.
+    applyZoom(reuse.viewport);
+    if (scene.style.padding === reuse.padding) return;
+  }
+  const fitted = fittedCanvasZoom(dimensions, [viewport.clientWidth, viewport.clientHeight], isCanvasEdit());
+  if (fitted === undefined) return;
+  zoom = fitted;
   previewFit = true;
   canvasPan.reset();
   applyZoom();
@@ -682,29 +810,39 @@ function fitCanvas() {
     viewport.scrollLeft + frame.left - view.left - viewport.clientLeft + (frame.width - viewport.clientWidth) / 2,
     viewport.scrollTop + frame.top - view.top - viewport.clientTop + (frame.height - viewport.clientHeight) / 2,
   );
+  centeredCanvas = {
+    owner: current, zoom, editing: isCanvasEdit(), dimensions: dimensions.slice(), overflow: editorOverflow.slice(),
+    viewport: [viewport.clientWidth, viewport.clientHeight], scroll: [viewport.scrollLeft, viewport.scrollTop], padding: scene.style.padding,
+  };
 }
 
-function applyZoom() {
+const artworkScale = new WeakMap();
+function scaleArtwork(svg, width, height, scale) {
+  const previous = artworkScale.get(svg);
+  if (width <= 0 || height <= 0 || previous?.width === width && previous.height === height && previous.scale === scale) return;
+  artworkScale.set(svg, { width, height, scale });
+  sizeCanvasArtwork(svg, width, height);
+  svg.toggleAttribute("data-compact-notches", scale < .25);
+  for (const notch of svg.querySelectorAll(".fairy-type-notch")) {
+    notch.firstElementChild.setAttribute("transform", "scale(" + (1 / scale) + ")");
+    notch.toggleAttribute("data-inside", Number(notch.dataset.notchTop) * scale < 19);
+  }
+}
+
+function applyZoom(viewportSize) {
   const scene = $("scene");
   const svg = scene.querySelector(":scope > svg");
-  const [width, height] = dimensions.map((axis) => Math.round(axis * zoom));
+  const [width, height] = dimensions.map((axis) => axis * zoom);
   const noteInsets = canvasNotes.insets(dimensions);
   if (svg && (svg.hasAttribute("data-editor-overflow") || noteInsets.some(Boolean))) {
     const viewport = $("canvas-viewport");
     // Leave enough room to center the frame even when artwork overflows on only one side.
-    const margin = [(viewport.clientHeight - height) / 2, (viewport.clientWidth - width) / 2];
+    const [viewWidth, viewHeight] = viewportSize ?? [viewport.clientWidth, viewport.clientHeight];
+    const margin = [(viewHeight - height) / 2, (viewWidth - width) / 2];
     scene.style.padding = editorOverflow.map((amount, side) =>
       Math.max(margin[side % 2], 26 + Math.ceil(Math.max(amount, noteInsets[side]) * zoom)) + "px").join(" ");
   } else scene.style.padding = "";
-  if (svg && dimensions[0] > 0 && dimensions[1] > 0) {
-    svg.style.width = width + "px";
-    svg.style.height = height + "px";
-    svg.toggleAttribute("data-compact-notches", zoom < .25);
-    for (const notch of svg.querySelectorAll(".fairy-type-notch")) {
-      notch.firstElementChild.setAttribute("transform", "scale(" + (1 / zoom) + ")");
-      notch.toggleAttribute("data-inside", Number(notch.dataset.notchTop) * zoom < 19);
-    }
-  }
+  if (svg) scaleArtwork(svg, width, height, zoom);
   canvasPan.apply();
   canvasNotes.paint();
   canvasPresence.refresh();
@@ -744,26 +882,31 @@ function queuePlaybackFrame() {
   });
 }
 
-function selectControllerPage(name, id) {
+function selectControllerPage(name, id, button, scope = "root") {
   if (controllerChangeOwner !== current) {
     controllerChangeOwner = current;
     controllerChanges = [];
   }
   const selection = { type: "page", value: id };
+  if (scope !== "root") {
+    previewInteractions.set(controllerKey(scope, name), selection);
+    controllerChanges.push([name, selection, button, scope]);
+    return;
+  }
   const overrides = new Map(pages);
   overrides.delete(name);
   overrides.set(name, selection);
   pages = overrides;
-  controllerChanges.push([name, selection]);
+  controllerChanges.push(button === undefined ? [name, selection] : [name, selection, button]);
 }
 
-function queueControllerPreview(delay = 48) {
+function queueControllerPreview() {
   if (!current || controllerPreviewOwner !== current || controllerPreviewTimer || previewRendering) return;
-  // Keep rapid selections in one redraw while the canvas stays responsive to input.
+  // Keep selections queued in the same task or during a render in order.
   controllerPreviewTimer = setTimeout(() => {
     controllerPreviewTimer = 0;
     if (current === controllerPreviewOwner && !previewRendering) void drawPreview();
-  }, delay);
+  }, 0);
 }
 
 function canvasLayoutOptions(component, editing) {
@@ -780,6 +923,7 @@ function canvasLayoutOptions(component, editing) {
   }
   return {
     pages, controllerView, device, orientation, safeArea: area, showSafeArea: safeArea.show,
+    colorSpace: previewColorSpace || nativeColorSpace,
     branch: $("branch").value || currentResource()?.branch || "",
     transition: timeline, sampleValues: testValues,
     hiddenIds: editing ? new Set(Object.keys(editorObjects).filter((id) => editorObjects[id]?.hidden)) : undefined,
@@ -798,30 +942,38 @@ function liveXml({ tag, key, attrs, children }) {
 function hasLiveChanges() {
   const branch = $("branch").value;
   return hasDraft() || Boolean(numberEdit?.hasValue() || liveGesture || pages.size || playSession || timeline ||
+    isCanvasEdit() && groupScope ||
     $("device").value || branch && branch !== currentResource()?.branch ||
     safeArea.mode !== "device" || !safeArea.show || objectViews.size || Object.keys(testValues).length);
 }
 
 function shareCanvas() {
-  if (!lastLivePaint || lastLivePaint.owner !== current || !workspace || !editable() || $("workspace").hidden) return;
+  if (youTrackProblem || !lastLivePaint || lastLivePaint.owner !== current || !workspace || !editable() || $("workspace").hidden) return;
   if (canvasLiveView.followedCanvas()) {
+    cancelPreviewScrollGesture($("scene"));
     canvasPresence.publishLive(null);
     return;
   }
-  const { root, layout, editing, playing } = lastLivePaint;
-  const { device, orientation, safeArea, showSafeArea, branch, transition, sampleValues, hiddenIds, objectVisibility } = layout;
+  const { root, layout, editing, playing, playToken } = lastLivePaint;
+  const { device, orientation, safeArea, showSafeArea, branch, transition, sampleValues, hiddenIds, objectVisibility, colorSpace } = layout;
+  const views = new Map(objectVisibility);
+  if (editing) for (const id of Object.keys(editorObjects)) {
+    if (objectLocked(id)) views.set(id, { ...views.get(id), locked: true });
+  }
   const scene = {
     root, editing, selection: [...$("scene").querySelectorAll("[data-fairy-selected]")].map(({ dataset }) => dataset.fairyKey),
     panels: livePanels.snapshot(),
-    options: { device, orientation, safeArea, showSafeArea, branch, transition, sampleValues, playing,
-      pages: [...layout.pages], hiddenIds: [...hiddenIds ?? []], objectVisibility: [...objectVisibility],
+    options: { device, orientation, safeArea, showSafeArea, branch, transition, sampleValues, playing, colorSpace,
+      playSession: playToken,
+      groupScope: editing ? groupScope : undefined,
+      pages: [...layout.pages], hiddenIds: [...hiddenIds ?? []], objectVisibility: [...views],
       observation: previewObservation($("scene")),
       interactions: playing ? [...previewInteractions].filter(([key]) => !privatePlayFields.has(key)) : [],
     },
   };
   const serialized = JSON.stringify(scene);
   if (serialized !== liveSceneJSON) { liveScene = JSON.parse(serialized); liveSceneJSON = serialized; }
-  canvasPresence.publishLive(liveScene, hasLiveChanges());
+  canvasPresence.publishLive(liveScene, hasLiveChanges(), playing ? previewTooltipSnapshot($("scene")) : null);
   if (liveGesture) canvasPresence.publishGesture(liveGesture);
 }
 
@@ -844,14 +996,32 @@ const receivedInteractions = [];
 let interactionFrame = 0;
 
 function queueLiveInteraction(action) {
-  if (receivedInteractions.length >= 24) return;
-  receivedInteractions.push({ action, session: playSession, until: performance.now() + 1800 });
+  if (action.playSession !== undefined && action.playSession !== playSession?.token) return;
+  const entry = { action, session: playSession, until: performance.now() + 1800 };
+  const tail = receivedInteractions.at(-1);
+  if (isLatestPlaySample(action) && tail?.action.kind === action.kind && isLatestPlaySample(tail.action) && tail.session === entry.session &&
+      tail.action.origin === action.origin && tail.action.path === action.path &&
+      tail.action.revision === action.revision && tail.action.key === action.key) {
+    receivedInteractions[receivedInteractions.length - 1] = entry;
+    return;
+  }
+  if (receivedInteractions.length >= 32) {
+    if (action.kind === "play-scroll-drag" && action.value.phase === "move") return;
+    let disposable = receivedInteractions.findIndex(({ action }) => isLatestPlaySample(action));
+    if (disposable < 0 && !isLatestPlaySample(action)) {
+      disposable = receivedInteractions.findIndex(({ action: queued }) => queued.kind === "play-scroll-drag" && queued.value.phase === "move");
+    }
+    if (disposable < 0) return;
+    receivedInteractions.splice(disposable, 1);
+  }
+  receivedInteractions.push(entry);
   if (!interactionFrame) interactionFrame = requestAnimationFrame(deliverLiveInteraction);
 }
 
 function livePlayTarget(key) {
-  const target = $("scene").querySelector(`[data-fairy-play-key="${CSS.escape(key)}"]`);
-  if (target?.matches('[role="button"], [role="option"], [role="treeitem"]') &&
+  const id = CSS.escape(key);
+  const target = $("scene").querySelector(`[data-fairy-play-key="${id}"], [data-fairy-play-sound="${id}"]`);
+  if (target?.matches('[role="button"], [role="option"], [role="treeitem"], [data-fairy-play-sound]') &&
       target.getAttribute("aria-disabled") !== "true" && target.getClientRects().length) return target;
 }
 
@@ -860,17 +1030,56 @@ function releaseLivePlayPress(origin, cancel = false) {
   if (!press) return;
   clearTimeout(press.timeout);
   livePlayPresses.delete(origin);
+  if (press.suppressClick) return;
   // The control may have been redrawn while the pointer was held.
   window.dispatchEvent(new PointerEvent(cancel ? "pointercancel" : "pointerup", { pointerId: press.pointerId }));
 }
 
 function applyLivePlay(action) {
   const { kind, key, origin } = action;
+  if (kind === "play-input") {
+    const target = $("scene").querySelector(`[data-fairy-shared-input][data-fairy-play-key="${CSS.escape(key)}"]`);
+    if (target?.getClientRects().length) setPreviewInputValue(target, action.value, { origin });
+    return;
+  }
+  if (kind === "play-slider") {
+    const target = $("scene").querySelector(`[role="slider"][data-fairy-play-key="${CSS.escape(key)}"]`);
+    const control = target?.getClientRects().length && previewSliderControl(target);
+    if (control) {
+      if (typeof action.value === "string") control.applyKey(action.value);
+      else control.applyFraction(action.value);
+    }
+    return;
+  }
+  if (kind === "play-scroll") {
+    dispatchScrollWheel($("scene").querySelector(":scope > svg"), key, action.value);
+    return;
+  }
+  if (kind === "play-scroll-drag") {
+    if (applyPreviewScrollGesture($("scene"), action)) {
+      const press = livePlayPresses.get(origin);
+      if (press && !press.suppressClick) {
+        press.suppressClick = true;
+        window.dispatchEvent(new PointerEvent("pointercancel", { pointerId: press.pointerId }));
+      }
+    }
+    return;
+  }
+  if (kind === "play" && action.value?.button === 2) {
+    const row = $("scene").querySelector(`[data-fairy-list-right-click="${CSS.escape(key)}"]`);
+    if (row?.getClientRects().length) {
+      const { shiftKey, ctrlKey, metaKey } = action.value;
+      row.dispatchEvent(new MouseEvent("auxclick", { button: 2, bubbles: true, cancelable: true, shiftKey, ctrlKey, metaKey }));
+    }
+    return;
+  }
   const target = livePlayTarget(key);
   const template = target?.getAttribute("data-fairy-button-template");
+  const arrow = target?.getAttribute("data-fairy-scrollbar-arrow");
   const press = livePlayPresses.get(origin);
   if (kind === "play-press") {
-    if (press?.key === key && target && (press.target === target || template && press.template === template)) {
+    if (press?.key === key && (press.suppressClick || target && (press.target === target ||
+        template && press.template === template || arrow && press.arrow === arrow))) {
       clearTimeout(press.timeout);
       press.timeout = setTimeout(() => releaseLivePlayPress(origin, true), 3000);
       return;
@@ -879,19 +1088,24 @@ function applyLivePlay(action) {
     if (!target) return;
     const pointerId = nextLivePointer++;
     const timeout = setTimeout(() => releaseLivePlayPress(origin, true), 3000);
-    livePlayPresses.set(origin, { key, target, template, pointerId, timeout });
+    livePlayPresses.set(origin, { key, target, template, arrow, pointerId, timeout, combo: target.hasAttribute("data-fairy-combo-trigger") });
     target.dispatchEvent(new PointerEvent("pointerdown", {
       pointerId, pointerType: "mouse", button: 0, buttons: 1, isPrimary: true, bubbles: true, cancelable: true,
     }));
     return;
   }
+  const shiftKey = action.value?.shiftKey === true;
+  const ctrlKey = action.value?.ctrlKey === true;
+  const metaKey = action.value?.metaKey === true;
   if (kind === "play-release") {
     if (press && press.key !== key) return;
-    const click = action.value === "click" && (!press || press.template === template);
+    const click = (action.value === "click" || shiftKey || ctrlKey || metaKey) &&
+      (!press || !press.suppressClick && press.template === template && press.arrow === arrow);
     releaseLivePlayPress(origin, !click);
     if (!click) return;
   }
-  target?.dispatchEvent(new MouseEvent("click", { button: 0, bubbles: true, cancelable: true }));
+  const detail = kind === "play-release" && (press?.combo || arrow) ? 1 : 0;
+  target?.dispatchEvent(new MouseEvent("click", { button: 0, bubbles: true, cancelable: true, detail, shiftKey, ctrlKey, metaKey }));
 }
 
 function deliverLiveInteraction() {
@@ -902,10 +1116,10 @@ function deliverLiveInteraction() {
   else if (!busy && !opening && !previewRendering && !drag && !numberEdit && !numberCommit &&
       !document.querySelector("dialog[open]")) {
     receivedInteractions.shift();
-    if (["play", "play-press", "play-release"].includes(action.kind)) {
+    if (["play", "play-press", "play-release", "play-scroll", "play-scroll-drag", "play-slider", "play-input"].includes(action.kind)) {
       if (session && session === playSession) applyLivePlay(action);
     } else if (action.kind === "select-node" && isCanvasEdit()) {
-      if ($("scene").querySelector(`[data-fairy-key="${CSS.escape(action.key)}"]`)) selectNode(action.key);
+      if ($("scene").querySelector(`[data-fairy-key="${CSS.escape(action.key)}"]`)) selectCanvasNode(action.key);
     } else livePanels.apply(action, { canEdit: action.role === "editor" });
   }
   if (receivedInteractions.length) interactionFrame = requestAnimationFrame(deliverLiveInteraction);
@@ -927,7 +1141,7 @@ function clipLivePreview(svg) {
   svg.append(group);
 }
 
-async function renderLiveCanvas(mount, view) {
+async function renderLiveCanvas(mount, view, onSharedInput) {
   const project = workspace?.id;
   if (!project) return false;
   const { path, revision, scene } = view;
@@ -945,19 +1159,23 @@ async function renderLiveCanvas(mount, view) {
   }
   if (workspace?.id !== project || !mount.isConnected) return false;
   const fileUrl = (file) => "/api/workspaces/" + encodeURIComponent(project) + "/file?" + new URLSearchParams({ path: file, rev: revision });
-  const { pages, hiddenIds, objectVisibility, interactions, playing, ...options } = scene.options;
+  const { pages, hiddenIds, objectVisibility, interactions, playing, groupScope: scope, ...options } = scene.options;
   const result = await renderPreview({
     mount, catalog: sourceCatalog, component: { path, revision, root: scene.root },
     assetUrl: fileUrl, loadComponent: (file) => loadComponent(file, revision), selection: new Set(scene.selection),
     onSelect: scene.editing ? () => {} : undefined,
     options: {
       ...options, pages: new Map(pages), hiddenIds: new Set(hiddenIds), objectVisibility: new Map(objectVisibility),
-      interactions: new Map(interactions), onInteraction: playing ? () => {} : undefined,
+      interactions: new Map(interactions), onInteraction: playing ? () => {} : undefined, onSharedInput,
     },
   });
   if (result.committed) {
     mount.toggleAttribute("data-object-selection", Boolean(scene.selection.length));
-    if (!scene.editing) clipLivePreview(mount.firstElementChild);
+    if (scene.editing) {
+      const views = new Map(objectVisibility);
+      paintCanvasLocks(mount, (id) => views.get(id)?.locked === true);
+      if (scope) paintCanvasGroups(mount, buildCanvasGroups(scene.root, scope));
+    } else clipLivePreview(mount.firstElementChild);
   }
   return result.committed;
 }
@@ -999,9 +1217,24 @@ function restoreCanvasOrigin(origin) {
   const { left, top } = art.getBoundingClientRect();
   viewport.scrollLeft += left - origin[0];
   viewport.scrollTop += top - origin[1];
+  const frame = art.getBoundingClientRect();
+  const offset = [origin[0] - frame.left, origin[1] - frame.top];
+  if (offset.some(Boolean)) {
+    // Scroll positions can be clamped or rounded. Preserve the fractional remainder in the pan.
+    canvasPan.restoreOffset(canvasPan.offset().map((value, axis) => value + offset[axis]));
+    canvasNotes.position();
+    canvasPresence.position();
+  }
 }
 
-async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = false, resizing, viewOrigin } = {}) {
+function preserveCanvasZoom() {
+  const frame = $("scene").querySelector(":scope > svg")?.getBoundingClientRect();
+  if (!frame?.width || !frame.height) return;
+  previewFit = false;
+  return [frame.left + frame.width / 2, frame.top + frame.height / 2];
+}
+
+async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = false, resizing, viewOrigin, viewCenter } = {}) {
   if (!current || !catalog) return;
   if (!resizing && drag?.resize) finishDrag(null, true, false);
   if (controllerPreviewOwner === current) motionFrame = numbersOnly = false;
@@ -1015,31 +1248,52 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
   playbackFrame = 0;
   const iteration = ++renderId;
   const owner = current;
-  const component = { ...owner, root: resizing?.root ?? effectiveRoot(isCanvasEdit()) };
-  const steps = controllerChangeOwner === current ? controllerChanges.slice() : [];
+  const editing = isCanvasEdit();
   const playing = playSession;
+  const numberPreview = editing && !playing && numberEdit?.owner === owner && numberEdit.operations.length;
+  const root = resizing?.root ?? (hasDraft() || numberPreview ? effectiveRoot(editing) : owner.root);
+  const component = { ...owner, root };
+  const steps = controllerChangeOwner === current ? controllerChanges.slice() : [];
   const batch = playing?.events.slice();
   if (!motionFrame && stripMode === "transition") refreshTimeline(component.root);
-  const editing = isCanvasEdit();
   const layout = canvasLayoutOptions(component, editing);
+  const fit = previewFit && !viewOrigin && !motionFrame && !numbersOnly && !resizing;
+  const viewport = $("canvas-viewport");
+  const viewportSize = fit && [viewport.clientWidth, viewport.clientHeight];
+  const changedPages = lastLivePaint?.owner === owner && lastLivePaint.layout.pages !== layout.pages;
   previewRendering = true;
   if (!motionFrame && !numbersOnly && !resizing) previewResult = undefined;
   let committed = false;
+  let reuseFit;
   try {
     const result = await renderPreview({
       mount: $("scene"), component, catalog, selection: selectedKeys, assetUrl,
       loadComponent: (path) => loadComponent(path, component.revision),
-      onSelect: editing ? selectNode : undefined,
-      onOpen: editing ? openReference : undefined,
+      onSelect: editing ? selectCanvasNode : undefined,
+      onOpen: editing ? openCanvasReference : undefined,
       options: {
         ...layout,
+        prepareArtwork(art, { size, editorOverflow = [0, 0, 0, 0] }) {
+          const scale = (viewportSize && previewFit ? fittedCanvasZoom(size, viewportSize, editing) : undefined) ?? zoom;
+          scaleArtwork(art, size[0] * scale, size[1] * scale, scale);
+          const previous = centeredCanvas;
+          if (viewportSize && previewFit && previous?.owner === owner && previous.editing === editing &&
+              previous.zoom === zoom && previous.zoom === scale && previous.viewport.every((value, index) => value === viewportSize[index]) &&
+              previous.scroll[0] === viewport.scrollLeft && previous.scroll[1] === viewport.scrollTop &&
+              previous.dimensions.every((value, index) => value === size[index]) &&
+              previous.overflow.every((value, index) => value === editorOverflow[index])) {
+            reuseFit = previous;
+          }
+        },
         onObservationChange: queueLiveCanvas,
+        onDiagnosticsChange: (items) => { if (diagnostics === items) updateWarnings(); },
         controllerSteps: steps,
         playSession: playing?.token,
+        playControllerView: playing?.controllerView,
         motionEvents: batch,
         onSound: playing && ((sound) => previewSound(playing, sound)),
         onControllerState: playing && (() => { if (iteration === renderId && playing === playSession) renderStates(); }),
-        onInteraction: !playing ? undefined : ({ key, value, controller, page, refresh, motion, sensitive }) => {
+        onInteraction: !playing ? undefined : ({ key, value, controller, page, button, scope, refresh, motion, sensitive }) => {
           if (playing !== playSession || current?.path !== component.path || current?.revision !== component.revision) return;
           if (motion) playing.events.push(motion);
           if (key !== undefined) {
@@ -1047,7 +1301,7 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
             if (sensitive) privatePlayFields.add(key); else privatePlayFields.delete(key);
             queueLiveCanvas();
           }
-          if (controller !== undefined && page !== undefined) selectControllerPage(controller, page);
+          if (controller !== undefined && page !== undefined) selectControllerPage(controller, page, button, scope);
           if (refresh !== false && !motion) drawPreview();
           else if (motion) queuePlaybackFrame();
         },
@@ -1055,24 +1309,15 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
     });
     if (iteration !== renderId || !result?.committed) return;
     committed = true;
-    lastLivePaint = { owner, layout, root: liveXml(component.root), editing, playing: Boolean(playing) };
+    const loaderResources = new Map(result.elements?.filter(({ tag }) => tag === "loader")
+      .map(({ key, id, resourcePath }) => [key, { id, path: resourcePath }]));
+    lastLivePaint = { owner, layout, root: liveXml(component.root), editing, playing: Boolean(playing),
+      playToken: playing?.token, loaderResources };
     if (steps.length) controllerChanges.splice(0, steps.length);
     if (playing === playSession && batch?.length) playing.events.splice(0, batch.length);
     previewResult = result;
-    if (resizing) {
-      paintResizePreview(resizing.state, result);
-      queueLiveCanvas();
-      return true;
-    }
-    updateCanvasTools();
-    paintSelection();
-    paintObjectViews();
-    renderStates(component.root);
-    syncInstanceControllerFields();
     dimensions = result.size || result.sourceSize || [0, 0];
     editorOverflow = result.editorOverflow ?? [0, 0, 0, 0];
-    diagnostics = result.diagnostics || [];
-    $("canvas-message").hidden = true;
     $("canvas-size").textContent = dimensions.every(Boolean) ? dimensions.map((value) => value.toLocaleString(locale, { maximumFractionDigits: 1, useGrouping: false })).join(" × ") : "";
     const art = $("scene").querySelector(":scope > svg");
     if (art) {
@@ -1081,6 +1326,28 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
       $("hierarchy-preview-size").textContent = $("canvas-size").textContent;
       $("hierarchy-preview").hidden = false;
     }
+    if (resizing) {
+      paintGroupScope();
+      paintResizePreview(resizing.state, result);
+      queueLiveCanvas();
+      return true;
+    }
+    if (editing && groupScope && changedPages) {
+      const groups = buildCanvasGroups(component.root, groupScope);
+      const attached = new Set(result.elements.filter(({ attached }) => attached).map(({ key }) => key));
+      const previous = groupScope;
+      for (let node = groups.group; node; node = groups.ownerOf(node.key)) {
+        if (!attached.has(node.key)) groupScope = groups.ownerOf(node.key)?.attrs.id;
+      }
+      if (previous !== groupScope) selectNode("0");
+    }
+    updateCanvasTools();
+    paintSelection();
+    paintObjectViews();
+    renderStates(component.root);
+    syncInstanceControllerFields();
+    diagnostics = result.diagnostics || [];
+    $("canvas-message").hidden = true;
     if (!drag?.moved) shareGesture(null);
     queueLiveCanvas();
     if (motionFrame) {
@@ -1095,11 +1362,16 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
     const measure = $("safe-area-measure");
     if (measure) {
       const safe = result.safeAreaPixels;
-      measure.textContent = safe ? [safe.width, safe.height].map(Math.round).join(" × ") + t(" px güvenli alan", " px safe area") : t("Tam çerçeve", "Full frame");
+      const label = safeArea.mode === "off" ? t(" px güvenli alan kılavuzu", " px safe area guide") : t(" px güvenli alan", " px safe area");
+      measure.textContent = safe ? [safe.width, safe.height].map(Math.round).join(" × ") + label : t("Tam çerçeve", "Full frame");
     }
     if (stripMode === "transition") refreshTimeline(component.root);
     updateInspectorDetails();
-    if (previewFit) fitCanvas(); else applyZoom();
+    if (previewFit && !viewOrigin) fitCanvas(reuseFit); else applyZoom();
+    if (!previewFit && viewCenter && art) {
+      const { width, height } = art.getBoundingClientRect();
+      viewOrigin = [viewCenter[0] - width / 2, viewCenter[1] - height / 2];
+    }
     restoreCanvasOrigin(viewOrigin);
     updateWarnings();
     return true;
@@ -1110,7 +1382,7 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
   } finally {
     if (iteration === renderId) {
       previewRendering = false;
-      queueControllerPreview(0);
+      queueControllerPreview();
       if (numberPreviewPending) queueNumberPreview();
       if (committed) queuePlaybackFrame();
     }
@@ -1130,7 +1402,8 @@ function updateDeviceArrows() {
   $("device-next").disabled = disabled;
 }
 
-function stepDevice(step) {
+async function stepDevice(step) {
+  if (canvasNudge && !(await waitForCanvasNudge())) return;
   const list = $("device");
   const count = list.options.length;
   if (!current || count < 2) return;
@@ -1267,8 +1540,15 @@ function libraryRow(resource) {
   item.append(mark, element("span", "row-name", name), element("span", "row-detail", resource.branch || displayType(type)));
   item.title = resource.path;
   item.dataset.fairyType = type;
-  item.addEventListener("click", async () => {
+  if ($("packages-panel").closest(".list-items-library")) {
+    item.disabled = resource.kind !== "component" || resource.path === current?.path;
+    if (!item.disabled) {
+      item.draggable = true;
+      item.dataset.listItemResourceSource = resource.path;
+    }
+  } else item.addEventListener("click", async () => {
     if (resource.kind === "image") return openImageSource(resource, revision);
+    if (resource.kind === "spine" || resource.kind === "dragonbones") return openSkeletonSource(resource, revision);
     if (resource.kind !== "component") {
       dialog(resource.name, [detailList([[t("Paket", "Package"), resource.packageName], [t("Tür", "Type"), displayType(type)], [t("Kaynak yolu", "Source path"), resource.path]])]);
       return;
@@ -1296,6 +1576,25 @@ function libraryRow(resource) {
   return row;
 }
 
+async function acceptResourceEdit(id, result, savedNotice, draftNotice) {
+  if (workspace?.id !== id || result.applied === false) return;
+  if (result.baseRevision && result.files?.length && result.files.every((file) => file.beforeHash)) {
+    undo.push({
+      before: result.baseRevision, after: result.revision,
+      files: result.files.map((file) => ({ path: file.path, beforeHash: file.beforeHash, afterHash: file.hash })),
+    });
+    redo = [];
+  }
+  if (current && hasDraft() && (await loadComponent(current.path, result.revision)).hash !== current.hash) {
+    status(draftNotice);
+    updateActions();
+    return;
+  }
+  await refreshCatalog(result.revision);
+  if (current) await openComponent(current.path, { preserve: true, internal: true });
+  status(savedNotice);
+}
+
 async function openImageSource(resource, revision = current?.revision ?? historicalRevision ?? workspace?.revision) {
   if (!workspace || busy) return;
   try {
@@ -1304,26 +1603,112 @@ async function openImageSource(resource, revision = current?.revision ?? histori
     await openImageResource({
       resource, assetUrl, workspaceId: id, revision,
       readOnly: !editable() || !isCanvasEdit(), request: api,
-      onSaved: async (result) => {
-        if (workspace?.id !== id || result.applied === false) return;
-        if (result.baseRevision && result.files?.length && result.files.every((file) => file.beforeHash)) {
-          undo.push({
-            before: result.baseRevision, after: result.revision,
-            files: result.files.map((file) => ({ path: file.path, beforeHash: file.beforeHash, afterHash: file.hash })),
-          });
-          redo = [];
-        }
-        if (current && hasDraft() && (await loadComponent(current.path, result.revision)).hash !== current.hash) {
-          status(t(`Görsel R${result.revision} revizyonunda kaydedildi. Açık bileşenin taslağı korunuyor.`,
-            `Image saved in revision R${result.revision}. The open component’s draft is preserved.`));
-          updateActions();
-          return;
-        }
-        await refreshCatalog(result.revision);
-        if (current) await openComponent(current.path, { preserve: true, internal: true });
-        status(t(`Görsel R${result.revision} revizyonunda kaydedildi.`, `Image saved in revision R${result.revision}.`));
-      },
+      onSaved: (result) => acceptResourceEdit(id, result,
+        t(`Görsel R${result.revision} revizyonunda kaydedildi.`, `Image saved in revision R${result.revision}.`),
+        t(`Görsel R${result.revision} revizyonunda kaydedildi. Açık bileşenin taslağı korunuyor.`,
+          `Image saved in revision R${result.revision}. The open component’s draft is preserved.`)),
     });
+  } catch (error) { status(error.message, true); }
+}
+
+async function openSkeletonSource(resource, revision = current?.revision ?? historicalRevision ?? workspace?.revision) {
+  if (!workspace || busy) return;
+  const id = workspace.id;
+  const [assets, name] = resource.path.split("/", 2);
+  const path = `${assets}/${name}/${assets === "assets" ? "package.xml" : "package_branch.xml"}`;
+  try {
+    const registry = await json(apiPath("/component", { path, rev: revision }));
+    if (workspace?.id !== id) return;
+    const matches = child(registry.root, "resources")?.children.filter((node) => node.tag === resource.kind && node.attrs.id === resource.id);
+    if (matches?.length !== 1) throw new Error(t("İskeletin paket kaydı bulunamadı.", "The skeleton is not in the package registry."));
+    const [node] = matches;
+    const canEdit = editable() && isCanvasEdit();
+    const { attrs } = node;
+    const anchor = (attrs.anchor ?? "0,0").split(",");
+    const stored = [attrs.width, attrs.height, anchor[0], anchor[1]].map((value) => Number(value) || 0);
+    const shown = stored.map((value) => Math.max(0, Math.min(2147483647, Math.trunc(value))));
+    const shaders = [["", t("Varsayılan", "Default")], ["FairyGUI/Image", "FairyGUI/Image"]];
+    const shader = options(sourceChoices(shaders, attrs.shader ?? ""), attrs.shader ?? "");
+    shader.disabled = !canEdit;
+    const inputs = [];
+    const pair = (label, axes) => {
+      const body = element("div", "tuple-fields");
+      for (const axis of axes) {
+        const slot = element("div", "tuple-input");
+        const input = element("input", "field-input");
+        const caption = element("label", "tuple-caption", axis);
+        input.type = "number";
+        input.step = "1";
+        input.min = "0";
+        input.max = "2147483647";
+        input.value = String(shown[inputs.length]);
+        input.disabled = !canEdit;
+        input.id = "fairy-field-" + ++fieldSequence;
+        caption.htmlFor = input.id;
+        inputs.push(input);
+        slot.append(caption, input);
+        body.append(slot);
+      }
+      return field(label, body, null, inputs.at(-2));
+    };
+    const size = pair(fieldLabels.size, [t("Genişlik", "Width"), t("Yükseklik", "Height")]);
+    const origin = pair(t("Ankraj", "Anchor"), ["X", "Y"]);
+    const authoredPma = attrs.pma === undefined || groupFlag(attrs.pma);
+    let premultiplied = authoredPma;
+    const alpha = element("div", "inspector-checks");
+    alpha.append(inspectorCheckbox(t("Önceden çarpılmış alfa", "Premultiplied Alpha"), authoredPma, canEdit,
+      (next) => { premultiplied = next; }));
+    const message = element("div", "warning-row");
+    message.setAttribute("role", "status");
+    let resetting = false;
+    let resetGeometry = false;
+    const reset = button(t("Sıfırla", "Reset"), async () => {
+      resetting = reset.disabled = save.disabled = true;
+      message.textContent = "";
+      try {
+        const source = await readSkeletonSourceFile(resource, registry.revision);
+        const defaults = skeletonSourceDimensions(resource, source);
+        if (workspace?.id !== id || !size.isConnected) return;
+        for (const [index, input] of inputs.entries()) {
+          input.value = String(Math.max(0, Math.min(2147483647, defaults[index])));
+        }
+        resetGeometry = true;
+      } catch (error) { message.textContent = error.message; }
+      finally { resetting = reset.disabled = save.disabled = false; }
+    }, "undo", "quiet");
+    reset.disabled = !canEdit || !skeletonSourceFormat(resource);
+    const save = button(t("Kaydet", "Save"), async () => {
+      if (resetting || busy || !editable() || !isCanvasEdit() || workspace?.id !== id) return;
+      const invalid = inputs.find((input) => !input.validity.valid || input.value === "");
+      if (invalid) { invalid.focus(); message.textContent = t("Boyut ve ankraj için tam sayılar girin.", "Enter whole numbers for size and anchor."); return; }
+      const value = inputs.map((input, index) => !resetGeometry && Number(input.value) === shown[index] ? stored[index] : Number(input.value));
+      const operations = [];
+      const set = (attribute, next) => operations.push({ type: "set", key: node.key, attribute, value: next });
+      if (value[0] !== stored[0]) set("width", String(value[0]));
+      if (value[1] !== stored[1]) set("height", String(value[1]));
+      if (value[2] !== stored[2] || value[3] !== stored[3]) set("anchor", value.slice(2).join(","));
+      if (shader.value !== (attrs.shader ?? "")) set("shader", shader.value || null);
+      if (premultiplied !== authoredPma) set("pma", premultiplied ? null : "false");
+      if (!operations.length) { $("dialog").close(); return; }
+      setBusy(true);
+      save.disabled = true;
+      try {
+        const result = await json(apiPath("/edits"), { baseRevision: registry.revision, mutationId: crypto.randomUUID(),
+          message: (t("İskelet kaynağı · ", "Skeleton resource · ") + resource.name).slice(0, 300),
+          files: [{ path, hash: registry.hash, operations }] });
+        if (size.isConnected) $("dialog").close();
+        await acceptResourceEdit(id, { ...result, baseRevision: result.revision - 1,
+          files: result.files.map((file) => ({ ...file, beforeHash: registry.hash })) },
+          t(`İskelet kaynağı R${result.revision} revizyonunda kaydedildi.`, `Skeleton resource saved in revision R${result.revision}.`),
+          t(`İskelet kaynağı R${result.revision} revizyonunda kaydedildi. Açık bileşenin taslağı korunuyor.`,
+            `Skeleton resource saved in revision R${result.revision}. The open component’s draft is preserved.`));
+      } catch (error) { if (size.isConnected) message.textContent = error.message; else status(error.message, true); }
+      finally { setBusy(false); save.disabled = false; }
+    }, "check", "primary");
+    save.disabled = !canEdit;
+    const actions = element("div", "dialog-actions");
+    actions.append(save, reset, button(t("Kapat", "Close"), () => $("dialog").close(), null, "quiet"));
+    dialog(resource.name, [field(t("Gölgelendirici", "Shader"), shader), size, origin, alpha, message, actions]);
   } catch (error) { status(error.message, true); }
 }
 
@@ -1416,7 +1801,7 @@ async function closeComponentTab(path) {
       $("canvas-message").hidden = false;
       status();
       updateBackLink();
-      updateBoardLink();
+      updateWorkspaceLinks();
       updateWarnings();
       renderLibrary();
       renderInspector();
@@ -1430,6 +1815,12 @@ async function closeComponentTab(path) {
 }
 
 function referenceResource(root, node) {
+  if (node.tag === "loader" && lastLivePaint?.owner === current) {
+    const painted = lastLivePaint.loaderResources?.get(node.key);
+    if (painted && painted.id === (node.attrs.id ?? "")) {
+      return catalog.resources.find(({ path }) => path === painted.path) ?? null;
+    }
+  }
   const parent = node.tag === "item" && findNode(root, node.key.slice(0, node.key.lastIndexOf(":")));
   const link = node.attrs.url || node.attrs.defaultItem || child(node, "item")?.attrs.url ||
     (parent?.tag === "list" || isTreeList(parent) ? parent.attrs.defaultItem : "");
@@ -1441,6 +1832,7 @@ async function openReference(key) {
   const root = effectiveRoot();
   const node = findNode(root, key);
   if (!node) return;
+  if (node.tag === "group") return enterGroup(key);
   const resource = referenceResource(root, node);
   if (resource?.kind === "image") return openImageSource(resource);
   if (resource?.kind !== "component" || resource.path === current.path) return;
@@ -1461,7 +1853,14 @@ function objectLocked(id) {
   return objectViews.get(id)?.locked ?? (editorObjects[id]?.locked === true);
 }
 
+function paintCanvasLocks(mount, locked) {
+  for (const layer of mount.querySelectorAll("[data-fairy-key]")) {
+    layer.toggleAttribute("data-fairy-canvas-locked", locked(layer.dataset.fairyObjectId));
+  }
+}
+
 function paintObjectViews() {
+  if (isCanvasEdit()) paintCanvasLocks($("scene"), objectLocked);
   const visible = new Map(previewResult?.elements.map((entry) => [entry.id, entry.visible]));
   for (const row of $("object-tree").querySelectorAll("[data-object-id]")) {
     const id = row.dataset.objectId;
@@ -1536,8 +1935,8 @@ function renderTree() {
     main.append(icon(typeIcons[type] || "file"), element("span", "row-name", titleOf(node)), element("span", "row-detail", typeName));
     main.title = titleOf(node) + " · " + typeName;
     main.addEventListener("click", (event) => {
-      selectNode(node.key, event.shiftKey);
-      if (transitionsOnly && node.tag === "transition" && node.attrs.name) showStrip("transition", true, node.attrs.name);
+      selectHierarchyNode(node.key, event.shiftKey);
+      if (transitionsOnly && node.tag === "transition" && node.attrs.name) showStrip("transition", { refresh: true, transitionName: node.attrs.name });
     });
     main.addEventListener("dblclick", (event) => { if (!event.shiftKey) void openReference(node.key); });
     row.append(main);
@@ -1554,7 +1953,11 @@ function renderTree() {
           const next = event.currentTarget.getAttribute("aria-pressed") !== "true";
           objectViews.set(id, { ...objectViews.get(id), [field]: next });
           paintObjectViews();
-          if (field === "locked") updateCanvasTools();
+          if (field === "locked") {
+            updateCanvasTools();
+            if (node.tag === "group" && activeKey === node.key) renderInspector();
+            queueLiveCanvas();
+          }
           if (field === "visible") void drawPreview();
         }, null, "icon");
         toggle.dataset.objectControl = field;
@@ -1575,6 +1978,89 @@ function renderTree() {
   paintObjectViews();
 }
 
+function canvasGroupRoot() {
+  if (current && lastLivePaint?.owner === current) return lastLivePaint.root;
+  return current?.root;
+}
+
+function selectHierarchyNode(key, extend = false) {
+  if (!current) return;
+  const root = hasDraft() ? effectiveRoot() : current.root;
+  const scope = buildCanvasGroups(root).ownerOf(key)?.attrs.id;
+  const sameScope = scope === groupScope;
+  groupScope = scope;
+  selectNode(key, extend && sameScope);
+}
+
+function selectCanvasNode(key, extend = false) {
+  const root = canvasGroupRoot();
+  if (root) selectNode(canvasGroupTarget(buildCanvasGroups(root, groupScope), key)?.key ?? "0", extend);
+}
+
+function openCanvasReference(key) {
+  const root = canvasGroupRoot();
+  if (!root) return;
+  const node = canvasGroupTarget(buildCanvasGroups(root, groupScope), key);
+  if (node) return openReference(node.tag === "group" ? node.key : key);
+}
+
+function enterGroup(key) {
+  if (!isCanvasEdit() || canvasLiveView.followedCanvas()) return;
+  const root = canvasGroupRoot();
+  if (!root) return;
+  const { group } = buildCanvasGroups(root, findNode(root, key)?.attrs.id);
+  if (group?.key !== key || groupScope === group.attrs.id) return;
+  groupScope = group.attrs.id;
+  collapsed.delete(key);
+  renderTree();
+  selectNode("0");
+}
+
+function leaveGroup() {
+  const root = canvasGroupRoot();
+  if (!root || !groupScope || !isCanvasEdit() || busy || opening || canvasLiveView.followedCanvas()) return false;
+  const groups = buildCanvasGroups(root, groupScope);
+  const group = groups.group;
+  groupScope = group && groups.ownerOf(group.key)?.attrs.id;
+  selectNode(group && previewResult?.elements.some(({ key, visible }) => key === group.key && visible) ? group.key : "0");
+  $("canvas-viewport").focus({ preventScroll: true });
+  return true;
+}
+
+function paintCanvasGroups(mount, groups) {
+  const svg = mount.querySelector(":scope > svg");
+  if (!svg) return;
+  const scope = groups?.group?.attrs.id;
+  let frame = groupScopePaints.get(svg);
+  if (!frame) {
+    if (!scope) return;
+    frame = { layers: [...svg.querySelectorAll("[data-fairy-key]")] };
+    groupScopePaints.set(svg, frame);
+  }
+  if (frame.scope === scope) return;
+  frame.scope = scope;
+  const order = frame.layers.map((layer) => {
+    const key = layer.dataset.fairyKey;
+    const depth = scope ? groups.depthOf(key) : 0;
+    layer.toggleAttribute("data-fairy-group-dim", Boolean(scope && depth < groups.depth));
+    layer.toggleAttribute("data-fairy-group-context", Boolean(scope && groups.pick(key)?.key !== key));
+    return { layer, depth };
+  });
+  order.sort((a, b) => a.depth - b.depth);
+  // Move the open scope to the front for editing, without changing source display order.
+  frame.layers[0]?.parentElement.append(...order.map(({ layer }) => layer));
+}
+
+function paintGroupScope() {
+  const root = canvasGroupRoot();
+  const groups = root && groupScope && isCanvasEdit() ? buildCanvasGroups(root, groupScope) : undefined;
+  paintCanvasGroups($("scene"), groups);
+  const back = $("group-scope-back");
+  back.hidden = !groups?.group || Boolean(canvasLiveView.followedCanvas());
+  back.disabled = busy || opening;
+  $("group-scope-name").textContent = groups?.group ? titleOf(groups.group) : "";
+}
+
 function selectNode(key, extend = false) {
   const root = current && (controllerEdits().length || removalEdits().length || listItemDrafts().length ? effectiveRoot() : current.root);
   if (!root || !findNode(root, key)) return;
@@ -1589,6 +2075,7 @@ function selectNode(key, extend = false) {
     activeKey = key;
     selectedKeys = new Set([key]);
   }
+  if (polygonEdit && (activeKey !== polygonEdit.key || selectedKeys.size !== 1)) closePolygonEditor(false);
   if (objectPane === "transitions" && display(key)) {
     objectPane = "hierarchy";
     renderTree();
@@ -1625,6 +2112,7 @@ function paintSelection() {
     entry.setAttribute("aria-pressed", selected);
     entry.setAttribute("tabindex", entry.dataset.fairyKey === activeObject ? "0" : "-1");
   }
+  paintGroupScope();
   queueLiveCanvas();
 }
 
@@ -1666,6 +2154,7 @@ function bindNumberEdit(inputs, { attribute, read, normalize, write, preview, sy
   let lastPreview = baseline;
   let candidate = invalidNumber;
   let editedAxis;
+  let basePreview;
   const readCandidate = () => {
     const value = read();
     return value === invalidNumber || !normalize ? value : normalize(value, editedAxis, baseline);
@@ -1683,6 +2172,7 @@ function bindNumberEdit(inputs, { attribute, read, normalize, write, preview, sy
       if (numberEdit === edit) return true;
       if (numberEdit) finishNumberEdit(true);
       if (snapshot) readBaseline();
+      basePreview = previewResult ?? null;
       lastPreview = baseline;
       candidate = invalidNumber;
       editedAxis = undefined;
@@ -1696,7 +2186,7 @@ function bindNumberEdit(inputs, { attribute, read, normalize, write, preview, sy
       candidate = readCandidate();
       if (candidate !== invalidNumber && candidate !== lastPreview) {
         lastPreview = candidate;
-        edit.operations = candidate === baseline ? [] : preview?.(candidate, baseline) ?? [];
+        edit.operations = candidate === baseline ? [] : preview?.(candidate, baseline, basePreview) ?? [];
         sync?.();
         queueNumberPreview();
       }
@@ -1717,7 +2207,7 @@ function bindNumberEdit(inputs, { attribute, read, normalize, write, preview, sy
         return written !== false;
       };
       if (value === invalidNumber || value === baseline) return settled(false);
-      const written = write(value, baseline);
+      const written = write(value, baseline, basePreview);
       return written?.then ? written.then(settled) : settled(written);
     },
     commit(axis) {
@@ -1894,7 +2384,7 @@ function pivotControl(label, body, inputs, commit, canEdit) {
 }
 
 function tupleInput(label, tuple, value, set, reset, canEdit, {
-  attribute, preview, inheritedKey, increment, pivot = false, pivotTemplate, keepAspect = false,
+  attribute, preview, inheritedKey, increment, pivot = false, pivotTemplate, aspectRatio,
 } = {}) {
   let values = value === undefined ? [] : value.split(",");
   if (value !== undefined && (values.length !== tuple.labels.length || values.some(part => !numericLiteral(part.trim())))) return null;
@@ -1905,7 +2395,7 @@ function tupleInput(label, tuple, value, set, reset, canEdit, {
     const slot = element("div", "tuple-input");
     const input = element("input", "field-input");
     input.type = "number";
-    input.step = "any";
+    input.step = tuple.step ?? "any";
     if (tuple.minimums?.[index] !== undefined) input.min = tuple.minimums[index];
     input.value = values[index]?.trim() ?? "";
     input.placeholder = tuple.defaults?.[index] ?? "—";
@@ -1927,27 +2417,26 @@ function tupleInput(label, tuple, value, set, reset, canEdit, {
     if (pivot && values.length && parts.every((part, index) => Number(part) === Number(values[index]))) return values.join(",");
     return parts.join(",");
   };
-  const write = (next, baseline) => {
+  const write = (next, baseline, basePreview) => {
     const settled = (result) => {
       if (result === false) return false;
       values = next.split(",");
       delete body.dataset.inheritedSize;
       return result;
     };
-    const written = set(next, baseline);
+    const written = set(next, baseline, basePreview);
     return written?.then ? written.then(settled) : settled(written);
   };
-  let aspectBasis;
-  const normalize = keepAspect ? (next, axis, baseline) => {
-    if (axis !== 0 && axis !== 1 || typeof baseline !== "string") return next;
-    const base = baseline.split(",").map(Number);
-    if (base.every((value) => Number.isFinite(value) && value > 0)) aspectBasis = base;
-    if (!aspectBasis) return next;
+  const normalize = aspectRatio ? (next, axis, baseline) => {
+    if (axis !== 0 && axis !== 1) return next;
+    const ratio = aspectRatio(typeof baseline === "string" ? baseline.split(",").map(Number) : []);
+    if (!ratio) return next;
     const parts = next.split(",");
     const other = 1 - axis;
-    const coupled = Number(parts[axis]) * (aspectBasis[other] / aspectBasis[axis]);
+    const extent = Math.trunc(Number(parts[axis]));
+    const coupled = Math.fround(axis === 0 ? extent / ratio : extent * ratio);
     if (!Number.isFinite(coupled)) return next;
-    parts[other] = String(Number(coupled.toFixed(6)));
+    parts[other] = String(roundToEven(coupled));
     inputs[other].value = parts[other];
     return parts.join(",");
   } : undefined;
@@ -2023,25 +2512,63 @@ function tintInput(label, value, set, reset, canEdit, actualDefault) {
   return field(label, group, reset, raw);
 }
 
+const groupFieldDefaults = {
+  advanced: "false", layout: "none", lineGap: "0", colGap: "0", columnGap: "0",
+  excludeInvisibles: "false", autoSizeDisabled: "false", mainGridIndex: "-1",
+};
+
+function groupPropertyFields(attrs) {
+  if (!groupFlag(attrs.advanced)) return [];
+  const fields = ["layout"];
+  if (attrs.layout === "hz") fields.push("colGap");
+  else if (attrs.layout === "vt") fields.push("lineGap");
+  else return fields;
+  fields.push("excludeInvisibles", "autoSizeDisabled", "mainGridIndex");
+  return fields;
+}
+
 function knownFieldDefault(node, attribute) {
   const geometry = { rotation: "0", alpha: "1", visible: "true", touchable: "true", grayed: "false", anchor: "false", blend: "normal" };
   if (Object.hasOwn(geometry, attribute)) return geometry[attribute];
+  if (node.key === "0" && node.tag === "component") {
+    const design = { bgColorEnabled: "false", bgColor: "#ffffff", designImageOffsetX: "0", designImageOffsetY: "0",
+      designImageAlpha: "50", designImageLayer: "0", designImageForTest: "false", reversedMask: "false" };
+    if (Object.hasOwn(design, attribute)) return design[attribute];
+  }
   const text = ["text", "richtext", "inputtext"].includes(node.tag);
-  const image = ["image", "loader", "movieclip"].includes(node.tag);
+  const loader = ["loader", "loader3d", "loader3D"].includes(node.tag);
+  const movie = ["movieclip", "jta"].includes(node.tag);
+  const image = node.tag === "image" || loader || movie;
   const list = ["list", "tree"].includes(node.tag);
   if (["align", "vAlign"].includes(attribute) && (text || image || list)) return attribute === "align" ? "left" : "top";
   if (attribute === "font" && text) return catalog.settings?.Common?.font || "Arial";
   if (attribute === "fontSize" && text) return String(catalog.settings?.Common?.fontSize ?? 12);
   if (attribute === "color") return text ? catalog.settings?.Common?.textColor || "#000000" : image ? "#ffffff" : undefined;
-  if (attribute === "autoSize" && node.tag === "text") return "both";
-  if (attribute === "autoSize" && node.tag === "loader") return "false";
+  if (["strokeColor", "shadowColor"].includes(attribute) && text) return "#000000";
+  if (attribute === "strokeSize" && text) return "1";
+  if (attribute === "maxLength" && text) return "0";
+  if (attribute === "keyboardType" && text) return "0";
+  if (attribute === "autoSize" && text) {
+    return node.tag === "inputtext" || groupFlag(node.attrs.input) ? "none" : "both";
+  }
+  if (loader && ["autoSize", "useResize", "clearOnPublish"].includes(attribute)) return "false";
+  if (attribute === "loop" && loader) return isSkeletonLoader(node.tag) ? "false" : "true";
+  if (attribute === "playing" && isSkeletonLoader(node.tag)) return "true";
+  if (attribute === "frame" && (loader || movie)) return "0";
   if (attribute === "selectionMode" && list) return "single";
   if (attribute === "layout" && list) return "column";
+  if (list && ["lineGap", "colGap", "lineItemCount", "lineItemCount2", "apex"].includes(attribute)) return "0";
+  if (list && attribute === "renderOrder") return "ascent";
+  if (list && attribute === "foldInvisibleItems") return "false";
+  if (list && attribute === "scrollItemToViewOnClick") return "true";
+  if (list && attribute === "selectionController") return "";
+  if (attribute === "autoItemSize" && list) return String(["column", "row"].includes(node.attrs.layout ?? "column"));
   if (attribute === "treeView") return String(node.tag === "tree");
   if (attribute === "clickToExpand") return "0";
   if (attribute === "indent") return "30";
+  if (attribute === "opaque" && node.key === "0" && node.tag === "component") return "true";
   if (attribute === "overflow" && (list || node.tag === "component")) return "visible";
-  if (attribute === "scrollBar") return catalog.settings?.Common?.scrollBars?.defaultDisplay ?? "visible";
+  if (attribute === "scrollBar") return "default";
   if (attribute === "scroll" && list) return ["row", "flow_vt", "pagination"].includes(node.attrs.layout) ? "horizontal" : "vertical";
   if (attribute === "scroll" && node.tag === "component") return "vertical";
   if (attribute === "pageController") return "";
@@ -2050,6 +2577,9 @@ function knownFieldDefault(node, attribute) {
   if (attribute === "frameRate" && node.tag === "transition") return "24";
   if (attribute === "mode" && node.tag === "Button") return "Common";
   if (attribute === "downEffect" && node.tag === "Button") return "none";
+  if (text && attribute === "leading") return "3";
+  if (text && attribute === "letterSpacing") return "0";
+  if (text && textSourceFlags.has(attribute)) return "false";
   if (["singleLine", "bold", "italic", "underline", "checked", "shrinkOnly", "autoPlay", "password"].includes(attribute)) return "false";
   if (attribute === "playing" || attribute === "fillClockwise") return "true";
   if (image && ["fill", "flip", "fillMethod"].includes(attribute)) return "none";
@@ -2066,16 +2596,95 @@ function scrollMotionFields(node, updateNode, canEdit) {
   };
   const choices = [["true", t("Evet", "Yes")], ["false", t("Hayır", "No")]];
   return [
-    [t("İçeriği sürükle", "Drag content"), "touch", 16, 32],
     [t("Sınırda geri sekme", "Bounce at edges"), "bounce", 64, 128],
-    [t("Kaydırma ataleti", "Scroll inertia"), "inertia", 0, 256],
-    [t("Sayfa kipi", "Page mode"), "pageMode", 8, 0],
+    [t("İçeriği sürükle", "Drag content"), "touch", 16, 32],
+    [t("Dikey çubuğu solda göster", "Place vertical bar at left"), "barOnLeft", 1, 0],
+    [t("Çubuğu yalnızca taşmada göster", "Show bar only on overflow"), "displayInDemand", 4, 0],
     [t("Öğeye oturt", "Snap to item"), "snap", 2, 0],
+    [t("Sayfa kipi", "Page mode"), "pageMode", 8, 0],
+    [t("Kaydırma ataleti", "Scroll inertia"), "inertia", 0, 256],
+    [t("Kırpmayı devre dışı bırak", "Disable clipping"), "maskDisabled", 512, 0],
+    [t("Kenar payını kırpma", "Do not clip margins"), "dontClipMargin", 2048, 0],
+    [t("Çubuk içeriğin üstünde", "Scroll bar overlays content"), "floating", 1024, 0],
   ].map(([label, name, on, off]) => {
     const mask = on | off;
-    const reset = canEdit && on && off && (flags & mask) ? () => write(mask, 0) : null;
-    return choiceInput(label, choices, String(values[name]), (next) => write(mask, next === "true" ? on : off), reset, canEdit);
+    const inherited = Boolean(on && off);
+    const available = inherited ? [["", t("Projeden al", "Project default")], ...choices] : choices;
+    const value = inherited && !(flags & mask) ? "" : String(values[name]);
+    return choiceInput(label, available, value, (next) => write(mask, next ? (next === "true" ? on : off) : 0), null, canEdit);
   });
+}
+
+const openInspectorOptions = new Set();
+
+function inspectorOptions(title, fields) {
+  const details = element("details");
+  const stack = element("div", "property-stack");
+  stack.append(...fields);
+  details.open = openInspectorOptions.has(title);
+  details.append(element("summary", "", title), stack);
+  details.addEventListener("toggle", () => {
+    if (!details.isConnected) return;
+    if (details.open) openInspectorOptions.add(title); else openInspectorOptions.delete(title);
+  });
+  return details;
+}
+
+function scrollInspectorFields(node, updateNode, context, canEdit) {
+  const input = (attribute) => propertyInput(node, attribute, updateNode, context);
+  const [bounce, touch, ...flags] = scrollMotionFields(node, updateNode, canEdit);
+  return [input("scrollBar"), bounce, touch, input("scrollBarRes"), input("scrollBarMargin"), input("ptrRes"), ...flags];
+}
+
+function listOverflowField(node, canEdit) {
+  const { overflow = "visible", scroll } = node.attrs;
+  const direction = scroll ?? knownFieldDefault(node, "scroll");
+  const choices = fieldChoices(node, "overflow").slice(0, 2).concat(
+    fieldChoices(node, "scroll").map(([name, label]) => ["scroll:" + name, t("Kaydır · ", "Scroll · ") + label]),
+  );
+  const write = (value) => {
+    const [nextOverflow, nextDirection] = value.split(":");
+    const before = draftState();
+    const overflowChanged = prepareSet(node.key, "overflow", nextOverflow === "visible" ? null : nextOverflow, undefined, false);
+    const directionChanged = nextDirection && nextDirection !== direction &&
+      prepareSet(node.key, "scroll", nextDirection, undefined, false);
+    if (overflowChanged || directionChanged) recordDraft(before);
+    renderInspector();
+  };
+  return choiceInput(fieldLabels.overflow, choices, overflow === "scroll" ? "scroll:" + direction : overflow, write,
+    canEdit && node.attrs.overflow !== undefined ? () => write("visible") : null, canEdit);
+}
+
+function listInspectorFields(node, fields, updateNode, context, canEdit, editItems) {
+  const input = (attribute) => propertyInput(node, attribute, updateNode, context);
+  return [...fields.flatMap((attribute) => {
+    if (attribute === "layout") {
+      return [input(attribute), inspectorOptions(t("Yerleşim ayarları", "Layout settings"), listLayoutFields.map(input))];
+    }
+    if (attribute === "overflow") {
+      const field = listOverflowField(node, canEdit);
+      return node.attrs.overflow === "scroll"
+        ? [field, inspectorOptions(t("Kaydırma ayarları", "Scroll settings"), scrollInspectorFields(node, updateNode, context, canEdit))]
+        : [field];
+    }
+    if (attribute === "margin") {
+      return [inspectorOptions(fieldLabels.margin, [input(attribute), input("clipSoftness")])];
+    }
+    if (attribute === "treeView" && isTreeList(node)) {
+      return [input(attribute), inspectorOptions(t("Ağaç ayarları", "Tree settings"), treeSettingsFields.map(input))];
+    }
+    return [input(attribute)];
+  }), editItems];
+}
+
+function groupMainChildField(node, updateNode, context, canEdit) {
+  const index = node.attrs.mainGridIndex;
+  const enabled = index !== undefined && index.trim() !== "" && Number(index) >= 0;
+  const choices = [["true", t("Evet", "Yes")], ["false", t("Hayır", "No")]];
+  const field = choiceInput(t("Yalnız seçilen dizindeki öğeyi esnet", "Resize only the indexed child"), choices, String(enabled), (next) => {
+    if (updateNode("mainGridIndex", next === "true" ? "0" : null)) renderInspector();
+  }, null, canEdit);
+  return enabled ? [field, propertyInput(node, "mainGridIndex", updateNode, context)] : [field];
 }
 
 function treeLevelOptions(rows, row) {
@@ -2098,53 +2707,80 @@ function treeLevelOptions(rows, row) {
 }
 
 function propertyInput(node, attribute, change, context) {
-  const value = node.attrs[attribute];
+  const list = node.tag === "list" || node.tag === "tree";
+  const skeleton = isSkeletonLoader(node.tag);
+  const skeletonName = skeleton && (attribute === "animation" || attribute === "skin");
+  const groupSize = node.tag === "group" && attribute === "size";
+  const isGroupField = node.tag === "group" && Object.hasOwn(groupFieldDefaults, attribute);
+  const groupDefault = isGroupField ? groupFieldDefaults[attribute] : undefined;
+  const alias = list && attribute === "colGap" ? "columnGap" : attribute === "autoItemSize" ? "autoResizeItem" :
+    attribute === "extention" ? "extension" : undefined;
+  const sourceAttribute = alias && node.attrs[attribute] === undefined && node.attrs[alias] !== undefined ? alias : attribute;
+  const value = node.attrs[sourceAttribute] ?? (skeletonName ? node.attrs[attribute + "Name"] :
+    isGroupField && attribute === "colGap" ? node.attrs.columnGap : undefined);
   const transitionItem = node.tag === "item" && context.parent?.tag === "transition";
   const treeItem = context.treeItem;
-  const actualDefault = treeItem && attribute === "isFolder" ? String(treeItem.folder) :
+  const actualDefault = context.extensionDefaults?.[attribute] ?? (treeItem && attribute === "isFolder" ? String(treeItem.folder) :
     treeItem && attribute === "url" ? context.parent.attrs.defaultItem :
     transitionItem && attribute === "target" ? "" :
     attribute === "anchor" && context.anchorDefault !== undefined ? context.anchorDefault :
-      nativeExtensionDefault(node, attribute, context.extensionPart) ?? knownFieldDefault(node, attribute);
+      groupDefault ?? nativeExtensionDefault(node, attribute, context.extensionPart) ?? knownFieldDefault(node, attribute));
   const inspectorLabel = {
     tooltips: t("Araç ipuçları", "Tooltips"), customData: t("Özel veri", "Custom data"),
     filterData: t("Filtre verisi", "Filter data"), colorFilter: t("Renk filtresi", "Color filter"),
+    advanced: t("Grup kipi", "Group mode"), excludeInvisibles: t("Gizli öğeleri yerleşim dışında tut", "Exclude hidden items"),
+    autoSizeDisabled: t("Sabit grup boyutu", "Fixed group bounds"), mainGridIndex: t("Ana öğe dizini (0’dan başlar)", "Main child index (zero-based)"),
   }[attribute];
   const label = transitionItem && attribute === "time" ? t("Başlangıç karesi", "Start frame") :
     transitionItem && attribute === "duration" ? t("Süre (kare)", "Duration (frames)") :
-      node.tag === "ComboBox" && attribute === "direction" ? fieldLabels.popupDirection : fieldLabels[attribute] || inspectorLabel || attribute;
-  const canEdit = editable() && isCanvasEdit() && attribute !== "id" &&
-    !(attribute === "treeView" && node.tag === "tree");
-  const set = (next, baseline) => canEdit && change(attribute, next, baseline);
-  const preview = (next, baseline) => context.numberPreview?.(attribute, next, baseline) ?? [{ key: node.key, attribute, value: next }];
-  const reset = value !== undefined && canEdit ? () => { set(null); renderInspector(); } : null;
+      node.tag === "ComboBox" && attribute === "direction" ? fieldLabels.popupDirection :
+        list && attribute === "lineItemCount" ? node.attrs.layout === "flow_vt" ? fieldLabels.lineItemCount2 : t("Sütun sayısı", "Column count") :
+          fieldLabels[attribute] || inspectorLabel || attribute;
+  const canEdit = context.fieldEditable !== false && editable() && isCanvasEdit() && attribute !== "id" &&
+    !(attribute === "treeView" && node.tag === "tree") && !(groupSize && objectLocked(node.attrs.id));
+  const set = (next, baseline, basePreview) => canEdit && change(sourceAttribute,
+    isGroupField && next === groupDefault ? null : next, baseline, basePreview);
+  const preview = (next, baseline, basePreview) => context.numberPreview?.(sourceAttribute, next, baseline, basePreview) ??
+    [{ key: node.key, attribute: sourceAttribute, value: next }];
+  const reset = !groupSize && value !== undefined && canEdit && !context.extensionOverride
+    ? () => { set(null); (context.refreshFields ?? renderInspector)(); } : null;
+  if (["mask", "hitTest"].includes(attribute) && node.key === "0" && node.tag === "component") {
+    const packageId = attribute === "hitTest" ? currentResource()?.packageId : undefined;
+    const sources = child(node, "displayList")?.children.filter(({ tag, attrs }) => attrs.id &&
+      (tag === "graph" || tag === "image" && (attribute === "mask" || attrs.src && (!attrs.pkg || attrs.pkg === packageId)))) ?? [];
+    return choiceInput(label, [["", t("Yok", "None")], ...sources.map(({ attrs }) => [attrs.id, attrs.name || attrs.id])],
+      value ?? "", (next) => { if (set(next || null)) renderInspector(); }, reset, canEdit);
+  }
   if (treeItem && attribute === "level") {
     const choices = [...context.treeLevels.keys()].map((level) => [level, level]);
     return choiceInput(label, choices, String(treeItem.level), set, null, canEdit);
   }
-  if (attribute === "scrollBarRes") {
-    const [vertical = "", horizontal = ""] = value?.split(",") ?? [];
+  if (attribute === "scrollBarRes" || attribute === "ptrRes") {
+    const scrollBars = attribute === "scrollBarRes";
+    const slots = scrollBars
+      ? [["vertical", t("Dikey çubuk", "Vertical scroll bar")], ["horizontal", t("Yatay çubuk", "Horizontal scroll bar")]]
+      : [["header", t("Yenileme üst bileşeni", "Refresh header")], ["footer", t("Yenileme alt bileşeni", "Refresh footer")]];
+    const [first = "", second = ""] = value?.split(",") ?? [];
     const branch = $("branch").value || currentResource()?.branch || "";
-    const choices = [...new Map(catalog.resources.filter((resource) => resource.extension === "ScrollBar" &&
+    const choices = [...new Map(catalog.resources.filter((resource) => (scrollBars ? resource.extension === "ScrollBar" : resource.kind === "component") &&
       (!resource.branch || resource.branch === branch)).map((resource) => [nativeUrl(resource), resource.name + " · " + resource.packageName]))];
-    const project = catalog.settings?.Common?.scrollBars ?? {};
+    const project = scrollBars && catalog.settings?.Common?.scrollBars;
     const fragment = document.createDocumentFragment();
-    for (const [axis, source, title] of [
-      ["vertical", vertical, t("Dikey çubuk", "Vertical scroll bar")],
-      ["horizontal", horizontal, t("Yatay çubuk", "Horizontal scroll bar")],
-    ]) {
-      const inherited = project[axis] || "";
+    slots.forEach(([key, title], index) => {
+      const source = index ? second : first;
+      const inherited = project?.[key] || "";
       const actual = source || inherited;
       const selected = nativeUrl(resourceFromUrl(actual, branch)) || actual;
       const write = (next) => {
-        const refs = axis === "vertical" ? [next, horizontal] : [vertical, next];
+        const refs = index ? [first, next] : [next, second];
         set(refs.some(Boolean) ? refs.join(",") : null);
         renderInspector();
       };
-      const empty = inherited ? t("Proje kaynağına dön", "Use project resource") : t("Çubuk yok", "No scroll bar");
+      const empty = inherited ? t("Proje kaynağına dön", "Use project resource") :
+        scrollBars ? t("Çubuk yok", "No scroll bar") : t("Yok", "None");
       fragment.append(choiceInput(title, [["", empty], ...choices], selected, write,
         source && canEdit ? () => write("") : null, canEdit));
-    }
+    });
     return fragment;
   }
   if (paintReference.has(attribute)) {
@@ -2157,16 +2793,38 @@ function propertyInput(node, attribute, change, context) {
     pick.type = "button";
     pick.title = [resource?.name, address].filter(Boolean).join(" · ") || t("Kaynak seç", "Choose resource");
     pick.disabled = !canEdit;
-    pick.addEventListener("click", () => pickResource(label, treeItem && attribute === "url" ? "defaultItem" : attribute, value ?? "", (next) => {
+    const pickerType = attribute === "url" && treeItem ? "defaultItem" :
+      attribute === "url" && skeleton ? "skeletal" : attribute;
+    pick.addEventListener("click", () => pickResource(label, pickerType, value ?? "", (next) => {
       if (attribute === "dropdown") return setDropdownTemplate(next, set);
-      set(next); renderInspector();
+      set(next);
+      if (context.restoreResourceDialog) context.restoreResourceDialog(); else renderInspector();
     }));
     body.append(preview, pick);
     if (resource?.kind === "image") body.append(button(t("Görsel kaynağını aç", "Open image resource"), () => openImageSource(resource), "image", "icon"));
+    if (skeleton && resource && (resource.kind === "spine" || resource.kind === "dragonbones")) {
+      body.append(button(t("İskelet kaynağını aç", "Open skeleton resource"), () => openSkeletonSource(resource), "settings", "icon"));
+    }
     return field(label, body, reset, pick);
   }
-  const choices = fieldChoices(node, attribute, context)?.filter(([key]) =>
+  const groupChoices = isGroupField && attribute === "advanced" ? [
+    ["false", t("Normal · yalnızca Editor", "Normal · Editor only")], ["true", t("Gelişmiş", "Advanced")],
+  ] : isGroupField && attribute === "autoSizeDisabled" ? [["true", t("Evet", "Yes")], ["false", t("Hayır", "No")]] : undefined;
+  const choices = groupChoices ?? fieldChoices(node, attribute, context)?.filter(([key]) =>
     attribute !== "isFolder" || !treeItem?.children.length || key !== "false");
+  if (skeleton && choices && (attribute === "align" || attribute === "vAlign")) {
+    const buttons = element("div", "inspector-checks");
+    buttons.setAttribute("role", "group");
+    buttons.setAttribute("aria-label", label);
+    const current = choices.find(([key]) => key === value)?.[0] ?? choices[Number(value)]?.[0] ?? actualDefault;
+    for (const [key, name] of choices) {
+      const align = button(name, () => { if (set(key === actualDefault ? null : key)) renderInspector(); }, "align-" + key, "icon");
+      align.setAttribute("aria-pressed", String(key === current));
+      align.disabled = !canEdit;
+      buttons.append(align);
+    }
+    return field(label, buttons, reset, buttons.querySelector("button[aria-pressed=true]"));
+  }
   if (choices) {
     if (attribute === "anchor" && value === undefined && context.pivotTemplate) {
       const row = choiceInput(label, choices, undefined, set, null, false, actualDefault);
@@ -2177,36 +2835,50 @@ function propertyInput(node, attribute, change, context) {
       });
       return row;
     }
-    const inherited = attribute === "scrollBar" && value === "default" && actualDefault ? actualDefault : value;
+    const inherited = (groupDefault === "false" || list && [...listLayoutFields, "treeView"].includes(attribute)) && value !== undefined
+      ? String(groupFlag(value)) : value;
     return choiceInput(label, choices, inherited, (next) => {
-      set(next);
-      if (["controller", "objectId", "fillMethod", "type", "overflow", "treeView", "isFolder", "level"].includes(attribute) ||
-          transitionItem && attribute === "target") renderInspector();
+      set(next === "false" && (textSourceFlags.has(attribute) || ["bgColorEnabled", "designImageForTest", "clearOnPublish"].includes(attribute)) ||
+        next === "" && (attribute === "extention" || list && ["selectionController", "pageController"].includes(attribute)) ? null : next);
+      if (isGroupField && ["advanced", "layout"].includes(attribute) ||
+          list && ["layout", "renderOrder"].includes(attribute) ||
+          attribute === "downEffect" && node.tag === "Button" ||
+          ["controller", "objectId", "fillMethod", "type", "opaque", "overflow", "treeView", "isFolder", "level", "bgColorEnabled", "extention"].includes(attribute) ||
+          transitionItem && ["target", "tween", "ease"].includes(attribute)) renderInspector();
     }, reset, canEdit, actualDefault);
   }
   if (Object.hasOwn(tupleFields, attribute)) {
     const tuple = tupleFields[attribute];
-    const row = tupleInput(label, attribute === "size" ? { ...tuple, minimums: [0, 0] } : tuple, value, set, reset, canEdit, {
+    const tupleValue = attribute === "corner" && value !== undefined ? graphCornerRadii(value).join(",") : value;
+    const row = tupleInput(label, attribute === "size" ? { ...tuple, minimums: [0, 0] } : tuple, groupSize ? undefined : tupleValue, set, reset, canEdit, {
       attribute, preview,
-      inheritedKey: attribute === "size" && value === undefined ? node.key : undefined,
+      inheritedKey: attribute === "size" && (value === undefined || groupSize) ? node.key : undefined,
       increment: attribute === "pivot" || attribute === "scale" ? .01 : 1,
       pivot: attribute === "pivot",
       pivotTemplate: attribute === "pivot" ? context.pivotTemplate : undefined,
-      keepAspect: attribute === "size" && context.keepAspect,
+      aspectRatio: attribute === "size" && context.aspectRatio,
     });
     if (row) return row;
   }
   if (colorFields.has(attribute)) return tintInput(label, value, set, reset, canEdit, actualDefault);
-  const multiline = ["text", "tooltips", "customData"].includes(attribute) ||
-    (["title", "selectedTitle", "pages"].includes(attribute) && value?.includes("\n"));
+  const displayedValue = value ?? actualDefault ?? "";
+  const multiline = ["text", "prompt", "tooltips", "customData"].includes(attribute) ||
+    (["title", "selectedTitle", "pages"].includes(attribute) && displayedValue.includes("\n"));
   const control = element(multiline ? "textarea" : "input", "field-input");
-  const numeric = numericField(node, attribute, context.parent) && (value === undefined || numericLiteral(value));
-  const limits = nativeExtensionNumber(node, attribute);
+  const numeric = (numericField(node, attribute, context.parent) || isGroupField && attribute === "mainGridIndex") &&
+    (value === undefined || numericLiteral(value));
+  const limits = isGroupField && ["lineGap", "colGap", "columnGap", "mainGridIndex"].includes(attribute)
+    ? attribute === "mainGridIndex" ? { min: -1, max: 32767 } : { min: -2147483648, max: 2147483647 }
+    : nativeNumberLimits(node, attribute);
   const rangeField = ["value", "max"].includes(attribute) ? context.rangeEditor : undefined;
   const boundedValue = rangeField && attribute === "value";
   if (numeric) {
     control.type = "number";
     control.step = "any";
+    if (attribute === "fillAmount" && ["image", "loader"].includes(node.tag)) {
+      control.min = "0";
+      control.max = "100";
+    }
     if (transitionItem && ["time", "duration"].includes(attribute) || node.tag === "transition" && attribute === "frameRate") {
       control.min = attribute === "frameRate" ? "1" : "0";
       control.step = "1";
@@ -2221,9 +2893,18 @@ function propertyInput(node, attribute, change, context) {
       control.step = "1";
     }
   }
-  control.value = value ?? actualDefault ?? "";
+  control.value = displayedValue;
   control.disabled = !canEdit;
   const row = field(label, control, reset);
+  if (skeletonName && context.skeletonChoices) {
+    void context.skeletonChoices.then((names) => {
+      if (!row.isConnected || document.activeElement === control || !names) return;
+      const entries = names[attribute].map((name) => [name, name]);
+      if (attribute === "animation") entries.unshift(["", t("Yok", "None")]);
+      row.replaceWith(choiceInput(label, entries, value || (attribute === "animation" ? "" : undefined),
+        (next) => set(next || null), reset, canEdit && entries.length > 0));
+    });
+  }
   if (numeric) {
     const increment = ["alpha", "downEffectValue", "delay", "duration", "autoPlayDelay"].includes(attribute) ? .01 : 1;
     const edit = bindNumberEdit([control], {
@@ -2347,7 +3028,27 @@ function editRangeInstance(node, metadata, type) {
   };
 }
 
-function comboBoxItemSection(node, metadata, context, canEdit) {
+function openComboBoxItems(key) {
+  const owner = current;
+  const node = owner && findNode(effectiveRoot(), key);
+  if (!node || typeOf(node) !== "ComboBox") return;
+  const canEdit = editable() && isCanvasEdit();
+  const metadata = child(node, "ComboBox");
+  const feedback = element("p", "error");
+  const reopen = () => { if (current?.path === owner.path) openComboBoxItems(key); };
+  const savedStructure = () => {
+    if (!hasDraft()) return true;
+    feedback.textContent = t("Önce özellik değişikliklerini kaydet.", "Save the property changes first.");
+    return false;
+  };
+  const changeStructure = async (operation) => {
+    if (current === owner && savedStructure() && await structural(operation)) reopen();
+  };
+  const clear = compositeCheck(metadata ?? { attrs: {} }, "autoClearItems", (attribute, value) => {
+    if (current !== owner) return;
+    if (metadata && !metadata.key.endsWith(":draft")) prepareSet(metadata.key, attribute, value);
+    else prepareSet(key, attribute, value, "ComboBox");
+  }, canEdit);
   const siblings = metadata?.children ?? [];
   const rows = siblings.filter(({ tag }) => tag === "item");
   const panels = rows.map((row, index) => {
@@ -2355,9 +3056,9 @@ function comboBoxItemSection(node, metadata, context, canEdit) {
     const rowLabel = (title, value) => title || value || t(`Öğe ${index + 1}`, `Item ${index + 1}`);
     const caption = element("summary", "", rowLabel(row.attrs.title, row.attrs.value));
     const fields = element("div", "property-stack");
-    const rowContext = { ...context, parent: metadata };
+    const rowContext = { parent: metadata, restoreResourceDialog: reopen };
     fields.append(...propertyFields.ComboBoxItem.map((attribute) => propertyInput(row, attribute, (name, value) => {
-      if (!prepareSet(row.key, name, value)) return;
+      if (current !== owner || !prepareSet(row.key, name, value)) return;
       if (value === null) delete row.attrs[name]; else row.attrs[name] = value;
       caption.textContent = rowLabel(row.attrs.title, row.attrs.value);
     }, rowContext)));
@@ -2365,23 +3066,25 @@ function comboBoxItemSection(node, metadata, context, canEdit) {
     if (!canEdit) return details;
 
     const actions = element("div", "property-actions");
-    const up = button(t("Yukarı taşı", "Move up"), () => structural({ type: "move", key: row.key, before: rows[index - 1].key }), "up", "icon");
+    const up = button(t("Yukarı taşı", "Move up"), () => changeStructure({ type: "move", key: row.key, before: rows[index - 1].key }), "up", "icon");
     const down = button(t("Aşağı taşı", "Move down"), () => {
       const following = siblings.indexOf(rows[index + 1]);
-      return structural({ type: "move", key: row.key, before: siblings[following + 1]?.key ?? null });
+      return changeStructure({ type: "move", key: row.key, before: siblings[following + 1]?.key ?? null });
     }, "down", "icon");
     up.disabled = index === 0;
     down.disabled = index === rows.length - 1;
     const remove = button(t("Öğeyi kaldır", "Remove item"), () => {
+      if (!savedStructure()) return;
       dialog(t("Öğeyi kaldır", "Remove item"), [
         element("p", "", t(`${caption.textContent} açılır listeden çıkarılacak.`, `${caption.textContent} will be removed from the dropdown.`)),
-        button(t("Kaldır", "Remove"), () => { $("dialog").close(); structural({ type: "remove", key: row.key }); }, "delete", "primary"),
+        button(t("Kaldır", "Remove"), () => changeStructure({ type: "remove", key: row.key }), "delete", "primary"),
+        button(t("Geri", "Back"), reopen, null, "quiet"),
       ]);
     }, "delete", "icon");
     actions.append(up, down, remove);
     if (row.attrs.title && rows.find(({ attrs }) => attrs.title === row.attrs.title) === row) {
       actions.append(button(t("Başlangıç başlığı yap", "Use as starting title"), () => {
-        if (prepareSet(metadata.key, "title", row.attrs.title)) renderInspector();
+        if (current === owner && prepareSet(metadata.key, "title", row.attrs.title)) renderInspector();
       }, null, "quiet"));
     }
     details.append(actions);
@@ -2390,21 +3093,130 @@ function comboBoxItemSection(node, metadata, context, canEdit) {
 
   if (!panels.length) panels.push(element("p", "empty-note", t("Bu örnekte kayıtlı öğe yok.", "This instance has no authored items.")));
   if (canEdit) panels.push(button(t("Öğe ekle", "Add item"), () => {
-    if (hasDraft()) { status(t("Önce özellik değişikliklerini kaydet.", "Save the property changes first."), true); return; }
+    if (!savedStructure()) return;
     const title = element("input", "field-input");
     const value = element("input", "field-input");
     const add = button(t("Ekle", "Add"), () => {
       const item = xmlTag("item", { title: title.value, value: value.value });
-      $("dialog").close();
-      structural({ type: "insert", key: metadata?.key ?? node.key, xml: metadata ? item : xmlTag("ComboBox", {}, item) });
+      return changeStructure({ type: "insert", key: metadata?.key ?? node.key, xml: metadata ? item : xmlTag("ComboBox", {}, item) });
     }, "plus", "primary");
-    dialog(t("Açılır listeye öğe ekle", "Add dropdown item"), [field(fieldLabels.title, title), field(fieldLabels.value, value), add]);
+    dialog(t("Açılır listeye öğe ekle", "Add dropdown item"), [field(fieldLabels.title, title), field(fieldLabels.value, value),
+      add, button(t("Geri", "Back"), reopen, null, "quiet")]);
     title.focus();
   }, "plus"));
-  return section(t("Açılır liste öğeleri", "Dropdown items"), panels);
+  dialog(t("Açılır liste öğeleri", "Dropdown items"), [clear, ...panels, feedback]);
 }
 
 const typedTransitionValues = new Set(["Shake", "Sound", "Transition"]);
+const disabledTransitionPaths = new WeakMap();
+
+function motionFramePair(value) {
+  const parts = value?.split(",");
+  const pair = parts?.slice(0, 2);
+  return (parts?.length === 2 || parts?.length === 4) && pair.every((coordinate) => coordinate === "-" || numericLiteral(coordinate))
+    ? pair.map((coordinate) => coordinate === "-" ? undefined : Number(coordinate)) : null;
+}
+
+function motionFrameOffset(start, end) {
+  return start && end && end.map((coordinate, axis) => coordinate === undefined ? 0 :
+    Math.fround(Math.fround(coordinate) - Math.fround(start[axis] ?? 0)));
+}
+
+function syncMotionEnd(value, offset, previous) {
+  if (!offset?.some((coordinate, axis) => coordinate !== previous?.[axis])) return value;
+  const knots = readCurveKnots(value);
+  if (!knots) return value;
+  const last = knots.at(-1);
+  if (offset.every((coordinate, axis) => coordinate === last.position[axis])) return value;
+  last.position = offset;
+  return writeCurveKnots(knots) ?? value;
+}
+
+function motionEndValue(source, start, previous, next, ownerSize) {
+  const values = source.split(",");
+  const extents = motionFramePair(ownerSize);
+  for (const [axis, coordinate] of next.entries()) {
+    if (coordinate === previous[axis]) continue;
+    const position = Math.fround(Math.fround(start[axis] ?? 0) + Math.fround(coordinate));
+    if (!Number.isFinite(position)) return null;
+    values[axis] = position;
+    if (values.length === 4) {
+      const ratio = Math.fround(position / extents?.[axis]);
+      if (!Number.isFinite(ratio)) return null;
+      values[axis + 2] = ratio;
+    }
+  }
+  return values.join(",");
+}
+
+function transitionCurveField(node, attribute, canEdit) {
+  const owner = current;
+  const project = workspace.id;
+  const { attrs, key } = node;
+  const value = attrs[attribute];
+  const motion = attribute === "path";
+  const start = motion && motionFramePair(attrs.startValue);
+  const end = motion && motionFramePair(attrs.endValue);
+  const offset = motionFrameOffset(start, end);
+  const seed = motion ? seedMotionPath(start, end) : defaultEaseCurve;
+  const label = motion ? t("Hareket yolu", "Motion path") : t("Özel hız eğrisi", "Custom easing");
+  const currentFrame = () => edit.isConnected && current === owner && workspace?.id === project && activeKey === key;
+  const allowed = () => canEdit && currentFrame() && !opening && !busy && editable() && isCanvasEdit();
+  function save(next) {
+    if (!allowed()) return false;
+    const root = effectiveRoot();
+    const live = findNode(root, key)?.attrs;
+    if (!live || [attribute, "startValue", "endValue", "type", "target", "tween", "ease"].some((name) => live[name] !== attrs[name])) return false;
+    let endValue;
+    if (start && end && value && next && next !== value) {
+      const oldEnd = readCurveKnots(value)?.at(-1).position;
+      const nextEnd = readCurveKnots(next)?.at(-1).position;
+      if (oldEnd && nextEnd && nextEnd.some((coordinate, axis) => coordinate !== oldEnd[axis])) {
+        endValue = motionEndValue(attrs.endValue, start, oldEnd, nextEnd, root.attrs.size);
+        if (endValue === null) return false;
+      }
+    }
+    const before = draftState();
+    if (prepareSet(key, attribute, next, undefined, false)) {
+      if (endValue !== undefined) prepareSet(key, "endValue", endValue, undefined, false);
+      recordDraft(before);
+      renderInspector();
+    }
+    return true;
+  }
+  const edit = button(motion ? canEdit ? t("Yolu düzenle", "Edit path") : t("Yolu gör", "View path") :
+    canEdit ? t("Eğriyi düzenle", "Edit curve") : t("Eğriyi gör", "View curve"), async () => {
+    try {
+      const { openCurveEditor } = await import("./fairy-curve-editor.mjs");
+      if (currentFrame() && !document.querySelector("dialog.curve-editor-dialog[open]")) {
+        openCurveEditor({ value, kind: motion ? "path" : "ease", title: label, canEdit: allowed, onSave: save, seed, element, button });
+      }
+    } catch (error) {
+      status(error.message, true);
+    }
+  }, "shape", "quiet");
+  if (!motion) return field(label, edit, value && canEdit ? () => save(null) : null);
+  const controls = element("div", "inspector-checks");
+  const remembered = disabledTransitionPaths.get(owner)?.get(key);
+  const toggle = (checked) => {
+    if (!checked) {
+      const paths = disabledTransitionPaths.get(owner) ?? new Map();
+      paths.set(key, { value, startValue: attrs.startValue, endValue: attrs.endValue });
+      disabledTransitionPaths.set(owner, paths);
+      if (!save(null)) {
+        if (remembered) paths.set(key, remembered);
+        else paths.delete(key);
+      }
+    } else {
+      const previous = remembered && motionFrameOffset(motionFramePair(remembered.startValue), motionFramePair(remembered.endValue));
+      save(remembered ? syncMotionEnd(remembered.value, offset, previous) : seed);
+    }
+  };
+  controls.append(inspectorCheckbox(t("Yol kullan", "Use path"), Boolean(value), canEdit && Boolean(seed || value || remembered), toggle), edit);
+  edit.disabled = !value;
+  if (!seed && !value && !remembered) controls.title = t("Yol için başlangıç ve bitiş koordinatlarını girin.", "Set the start and end coordinates to create a path.");
+  return field(label, controls);
+}
 
 function transitionValueFields(node, root, parent, context) {
   const canEdit = editable() && isCanvasEdit();
@@ -2500,6 +3312,162 @@ function showInspectorPanels(target, panels) {
   target.replaceChildren(...panels);
 }
 
+function customPropertyTypes() {
+  return [["0", t("Metin", "Text")], ["1", t("İkon", "Icon")]];
+}
+
+async function customPropertyTarget(root, resource, { target, propertyId }, revision, visited = new Set()) {
+  const names = target.split(".");
+  let value, list;
+  let objects = child(root, "displayList")?.children ?? [];
+  for (const [index, name] of names.entries()) {
+    if (!name) return;
+    const object = objects.find(({ attrs }) => attrs.name === name);
+    if (!object) return;
+    const reference = list ? resourceFromUrl(object.attrs.url || list.attrs.defaultItem, $("branch").value || resource?.branch) :
+      object.tag === "component" ? referencedComponent(object, resource) : undefined;
+    if (index === names.length - 1) {
+      if (value !== undefined) return { value };
+      if (reference?.kind === "component") {
+        const { root: definition } = await loadComponent(reference.path, revision);
+        const type = definition.attrs.extention ?? definition.attrs.extension;
+        const field = propertyId === "1" ? "icon" : "title";
+        const overrides = list ? object.attrs : child(object, type)?.attrs;
+        const explicit = overrides?.[field] ?? child(definition, type)?.attrs[field];
+        if (explicit !== undefined) return { value: explicit };
+        if (!["Button", "Label", "ComboBox"].includes(type) || visited.has(reference.path)) return { value: "" };
+        visited.add(reference.path);
+        return await customPropertyTarget(definition, reference, { target: field, propertyId }, revision, visited) ?? { value: "" };
+      }
+      if (propertyId === "0") return { value: object.attrs.text ?? "" };
+      const id = object.tag === "image" && object.attrs.src;
+      return { value: id ? "ui://" + (object.attrs.pkg || resource?.packageId || "") + id : object.attrs.url ?? "" };
+    }
+    if (object.tag === "list" || object.tag === "tree") {
+      list = object;
+      objects = list.children.filter(({ tag }) => tag === "item");
+      continue;
+    }
+    if (reference?.kind !== "component") return;
+    const descendant = names.slice(index + 1).join(".");
+    value ??= object.children.findLast((entry) => entry.tag === "property" &&
+      entry.attrs.target === descendant && entry.attrs.propertyId === propertyId)?.attrs.value;
+    ({ root } = await loadComponent(reference.path, revision));
+    resource = reference;
+    list = undefined;
+    objects = child(root, "displayList")?.children ?? [];
+  }
+}
+
+function editCustomProperty(node, definition) {
+  const owner = current;
+  const title = t("Bileşen özelliğini düzenle", "Edit component property");
+  const target = element("input", "field-input");
+  target.value = definition?.attrs.target ?? "";
+  const type = options(customPropertyTypes(), definition?.attrs.propertyId ?? "0");
+  const label = element("input", "field-input");
+  label.value = definition?.attrs.label ?? "";
+  const error = element("p", "error");
+  const accept = button(t("Uygula", "Apply"), async () => {
+    const attrs = { ...definition?.attrs, target: target.value.trim(), propertyId: type.value };
+    if (!attrs.propertyId) {
+      error.textContent = t("Metin veya ikon türünü seç.", "Select text or icon as the property type.");
+      return;
+    }
+    if (label.value.trim()) attrs.label = label.value.trim(); else delete attrs.label;
+    const latest = current === owner && effectiveRoot();
+    if (!latest) return;
+    if (latest.children.some((entry) => entry.tag === "customProperty" && entry.key !== definition?.key &&
+      entry.attrs.target === attrs.target && entry.attrs.propertyId === attrs.propertyId)) {
+      error.textContent = t("Bu hedef ve özellik türü zaten tanımlı.", "This target and property type are already defined.");
+      return;
+    }
+    accept.disabled = true;
+    try {
+      if (!await customPropertyTarget(latest, currentResource(), attrs, owner.revision)) {
+        error.textContent = t("Bileşendeki bir öğenin adını veya noktalı yolunu gir.", "Enter the name or dotted path of an object in this component.");
+        return;
+      }
+      if (!accept.isConnected || current !== owner) return;
+      $("dialog").close();
+      stageComponentProperty(owner, node.key, "customProperty", definition, attrs);
+    } catch (failure) {
+      error.textContent = failure.message;
+    } finally { accept.disabled = false; }
+  }, "check", "primary");
+  dialog(title, [field(t("Öğe yolu", "Object path"), target), field(t("Özellik türü", "Property type"), type),
+    field(t("Alan etiketi", "Field label"), label), error, accept]);
+  target.focus();
+}
+
+function customPropertyDefinitions(root, canEdit) {
+  const definitions = root.children.filter(({ tag }) => tag === "customProperty");
+  if (!definitions.length && !canEdit) return null;
+  const owner = current;
+  const labels = new Map(customPropertyTypes());
+  const rows = definitions.map((entry) => {
+    const { target, propertyId, label } = entry.attrs;
+    const name = label || target;
+    const description = [target, labels.get(propertyId) ?? propertyId].filter(Boolean).join(" · ");
+    const control = canEdit ? button(description, () => editCustomProperty(root, entry), null, "quiet")
+      : element("span", "", description);
+    return field(name, control, canEdit ? () => stageComponentProperty(owner, root.key, "customProperty", entry, null) : null);
+  });
+  if (canEdit) rows.push(button(t("Özellik ekle", "Add property"), () => editCustomProperty(root), "plus", "quiet"));
+  return section(t("Bileşen özel alanları", "Component custom properties"), rows);
+}
+
+function customPropertyInstance(node, resource, canEdit) {
+  const stack = element("div", "property-stack");
+  const panel = section(t("Bileşen özel alanları", "Component custom properties"), [stack]);
+  panel.hidden = true;
+  const owner = current;
+  loadComponent(resource.path, owner.revision).then(async ({ root }) => {
+    if (current !== owner || !stack.isConnected) return;
+    const identity = ({ target, propertyId }) => JSON.stringify([target, propertyId]);
+    const stored = new Map(node.children.filter(({ tag, attrs }) => tag === "property" && attrs.target)
+      .map((entry) => [identity(entry.attrs), entry]));
+    const fields = new Map(root.children.filter(({ tag, attrs }) => tag === "customProperty" && attrs.target)
+      .map(({ attrs }) => [identity(attrs), attrs]));
+    for (const [id, entry] of stored) if (!fields.has(id)) fields.set(id, entry.attrs);
+    const rows = await Promise.all([...fields].filter(([, { propertyId }]) => ["0", "1"].includes(propertyId)).map(async ([id, attrs]) => {
+      const { target, propertyId } = attrs;
+      const label = attrs.label || target;
+      const entry = stored.get(id);
+      const isIcon = propertyId === "1";
+      const inherited = await customPropertyTarget(root, resource, attrs, owner.revision).catch(() => undefined);
+      const value = entry?.attrs.value ?? inherited?.value ?? "";
+      const write = (next) => stageComponentProperty(owner, node.key, "property", entry,
+        next === null ? null : { ...entry?.attrs, target, propertyId, value: next });
+      const box = element("div", "asset-field");
+      const override = element("input");
+      override.type = "checkbox";
+      override.checked = Boolean(entry);
+      override.disabled = !canEdit;
+      override.setAttribute("aria-label", t("Örnek değerini kullan · ", "Use instance value · ") + label);
+      override.addEventListener("change", () => write(override.checked ? value : null));
+      const image = isIcon && resourceFromUrl(value);
+      const control = isIcon
+        ? button(image?.name || value || t("Kaynak seç", "Choose resource"), () => pickResource(label, "icon", value, write), null, "quiet")
+        : element("input", "field-input");
+      if (!isIcon) {
+        control.value = value;
+        control.addEventListener("change", () => write(control.value));
+      }
+      control.disabled = !canEdit || !entry;
+      box.append(override, control);
+      const row = field(label, box, null, control);
+      row.title = target;
+      return row;
+    }));
+    if (current === owner && stack.isConnected) {
+      stack.append(...rows);
+      panel.hidden = !rows.length;
+    }
+  }).catch(() => {});
+  return panel;
+}
+
 function exportedControllerSection(node, resource, canEdit) {
   const stack = element("div", "property-stack");
   const panel = section(playSession ? t("Örnek denetimleri", "Instance controls") : t("Özel özellikler", "Custom properties"), [stack]);
@@ -2507,19 +3475,17 @@ function exportedControllerSection(node, resource, canEdit) {
   const owner = current;
   loadComponent(resource.path, owner.revision).then(({ root }) => {
     if (!stack.isConnected || current !== owner) return;
-    const attribute = Object.hasOwn(node.attrs, "controllers") ? "controllers" : "controller";
-    const tokens = (node.attrs[attribute] || "").split(",");
-    const overrides = new Map();
-    for (let i = 0; i + 1 < tokens.length; i += 2) overrides.set(tokens[i], tokens[i + 1]);
+    const authored = node.attrs.controller;
+    const overrides = new Map(instanceControllerBindings(node, root));
     const scope = "root/" + node.key;
-    for (const controller of root.children.filter(({ tag, attrs }) => tag === "controller" && ["true", "1"].includes(attrs.exported))) {
-      const { attrs, pages, selectedId } = readController(controller);
+    const branch = $("branch").value || currentResource()?.branch || "";
+    for (const controller of root.children.filter(isExportedController)) {
+      const { attrs, pages } = readController(controller);
       if (!pages.length) continue;
       const label = attrs.alias || attrs.name;
       const choices = pages.map(({ id, name }, index) => [id, name || id || String(index)]);
-      const value = overrides.get(attrs.name) ?? selectedId ?? pages[0].id;
+      const value = overrides.get(attrs.name) ?? controllerHomePage(attrs, pages, branch, catalog?.settings?.CustomProperties);
       if (playSession) {
-        const key = controllerKey(scope, attrs.name);
         const select = options(choices, value);
         const empty = element("option", "", t("Etkin sayfa yok", "No active page"));
         empty.value = "";
@@ -2529,7 +3495,7 @@ function exportedControllerSection(node, resource, canEdit) {
         select.dataset.instanceController = attrs.name;
         select.addEventListener("change", () => {
           if (!playSession || !select.isConnected || current !== owner || !select.value) return;
-          previewInteractions.set(key, { type: "page", value: select.value });
+          selectControllerPage(attrs.name, select.value, undefined, scope);
           void drawPreview();
         });
         const row = field(label, select);
@@ -2538,11 +3504,10 @@ function exportedControllerSection(node, resource, canEdit) {
         continue;
       }
       const write = (value) => {
-        if (value === null) overrides.delete(attrs.name); else overrides.set(attrs.name, value);
-        prepareSet(node.key, attribute, overrides.size ? [...overrides].flat().join(",") : null);
+        prepareSet(node.key, "controller", setInstanceController(authored, attrs.name, value));
         renderInspector();
       };
-      const reset = canEdit && overrides.has(attrs.name) ? () => write(null) : null;
+      const reset = canEdit && setInstanceController(authored, attrs.name, null) !== (authored ?? null) ? () => write(null) : null;
       const row = choiceInput(label, choices, value, write, reset, canEdit);
       row.title = attrs.name;
       stack.append(row);
@@ -2624,6 +3589,17 @@ function detailList(rows) {
 }
 
 const intrinsicSizeTags = new Set(["image", "component", "movieclip", "jta"]);
+const inspectorAspectRatios = new WeakMap();
+
+function lockedInspectorAspect(owner, key, dimensions) {
+  let ratios = inspectorAspectRatios.get(owner);
+  if (!ratios) inspectorAspectRatios.set(owner, ratios = new Map());
+  if (ratios.has(key)) return ratios.get(key);
+  if (dimensions.length !== 2 || !dimensions.every((extent) => Number.isFinite(extent) && extent > 0)) return undefined;
+  const ratio = Math.fround(dimensions[0] / dimensions[1]);
+  if (Number.isFinite(ratio) && ratio > 0) ratios.set(key, ratio);
+  return ratios.get(key);
+}
 
 function syncOriginalSize(control, intrinsic) {
   const key = control.dataset.useSourceSize;
@@ -2634,8 +3610,18 @@ function syncOriginalSize(control, intrinsic) {
   control.title = intrinsic ? intrinsic.join(" × ") : t("Kaynak boyutlarına erişilemiyor.", "Source dimensions are unavailable.");
 }
 
-function inspectorSizeEdits(node, value, baseline) {
+function inspectorSizeEdits(node, value, baseline, basePreview = previewResult) {
+  value = geometrySourceValue(node.tag, "size", value);
   if (node.key === "0") return numericResizeEdits(effectiveRoot(), value, baseline, { elements: previewResult?.elements });
+  if (node.tag === "group") {
+    const locked = (entry) => objectLocked(entry.attrs.id);
+    const item = basePreview?.elements.find(({ key }) => key === node.key);
+    if (!item || !value || locked(node)) return [];
+    const { elements, controllers, sourceSize, containerSize } = basePreview;
+    const targets = value.split(",").map((size, axis) => ({ key: node.key, axis, size: Number(size) }))
+      .filter(({ axis, size }) => Number.isFinite(size) && Math.abs(size - (axis === 0 ? item.bounds.width : item.bounds.height)) >= .005);
+    return arrangementEdits(effectiveRoot(), targets, elements, controllers, sourceSize, containerSize ?? sourceSize, locked);
+  }
   const source = findNode(current?.root, node.key);
   const attrs = { ...source?.attrs };
   for (const name of ["size", "xy", "pivot", "anchor", "restrictSize"]) {
@@ -2648,12 +3634,12 @@ function inspectorSizeEdits(node, value, baseline) {
   return numericResizeEdits({ ...node, attrs }, value, baseline, { item, sourceSize });
 }
 
-function setInspectorSize(node, size, baseline) {
+function setInspectorSize(node, size, baseline, basePreview) {
   const before = draftState();
   const focus = document.activeElement;
   const axis = focus?.dataset.liveNumber === "size" && $("inspector").contains(focus) ? focus.dataset.numberAxis : undefined;
   let changed = false;
-  for (const { key, attribute, value } of inspectorSizeEdits(node, size, baseline)) {
+  for (const { key, attribute, value } of inspectorSizeEdits(node, size, baseline, basePreview)) {
     changed = prepareSet(key, attribute, value, undefined, false) || changed;
   }
   if (!changed) return false;
@@ -2663,7 +3649,25 @@ function setInspectorSize(node, size, baseline) {
   return true;
 }
 
-function inspectorSizeOptions(node, canEdit, keepAspect) {
+async function fitComponentContent(node) {
+  const owner = current;
+  const frame = renderId;
+  const component = { ...owner, root: effectiveRoot() };
+  try {
+    const projected = await renderPreview({
+      mount: element("div"), measureFrom: $("scene"), component, catalog, assetUrl,
+      loadComponent: (path) => loadComponent(path, owner.revision), onSelect: () => {},
+      options: { ...canvasLayoutOptions(component, true), device: undefined, safeArea: false, transition: undefined, measureFitSize: true },
+    });
+    if (current !== owner || renderId !== frame || activeKey !== node.key || !editable() || !isCanvasEdit()) return;
+    const size = projected.fitContentSize;
+    if (size) setInspectorSize(node, size.map((extent) => Math.max(0, extent)).join(","));
+  } catch (error) {
+    if (current === owner) status(error.message, true);
+  }
+}
+
+function inspectorSizeOptions(node, canEdit, keepAspect, sourceSizing) {
   const owner = current;
   const group = element("div", "size-options");
   const option = (label, change) => {
@@ -2684,12 +3688,18 @@ function inspectorSizeOptions(node, canEdit, keepAspect) {
       return;
     }
   });
-  original.dataset.useSourceSize = node.key;
-  original.dataset.canEdit = String(canEdit);
-  syncOriginalSize(original, size());
+  if (sourceSizing) {
+    original.dataset.useSourceSize = node.key;
+    original.dataset.canEdit = String(canEdit);
+    syncOriginalSize(original, size());
+  } else original.disabled = true;
   const aspect = option(t("Oranı koru", "Keep Aspect"), (input) => {
-    if (prepareSet(node.key, "aspect", input.checked ? "true" : null)) renderInspector();
-    else input.checked = keepAspect;
+    if (!prepareSet(node.key, "aspect", input.checked ? "true" : null)) {
+      input.checked = keepAspect;
+      return;
+    }
+    inspectorAspectRatios.get(owner)?.delete(node.key);
+    renderInspector();
   });
   aspect.checked = keepAspect;
   return group;
@@ -2905,6 +3915,400 @@ function effectsSection(node, context, updateNode, canEdit, blend) {
   return section(t("Efekt", "Effect"), controls);
 }
 
+function inspectorCheckbox(label, checked, canEdit, change) {
+  const wrapper = element("label");
+  const control = element("input");
+  control.type = "checkbox";
+  control.checked = checked;
+  control.disabled = !canEdit;
+  control.addEventListener("change", () => {
+    if (canEdit) change(control.checked);
+  });
+  wrapper.append(control, document.createTextNode(label));
+  return wrapper;
+}
+
+let polygonEdit;
+let polygonMenu;
+
+function polygonTarget() {
+  if (!polygonEdit || polygonEdit.owner !== current || activeKey !== polygonEdit.key ||
+      selectedKeys.size !== 1 || !isCanvasEdit() || !editable() || busy || opening) return;
+  const node = findNode(effectiveRoot(), polygonEdit.key);
+  if (node?.tag !== "graph" || !isEditablePolygon(node.attrs.type) || objectLocked(node.attrs.id)) return;
+  const item = previewResult?.elements.find(({ key }) => key === node.key);
+  if (item?.editTransform && item.bounds.width > 0 && item.bounds.height > 0) {
+    return { node, item, size: [item.bounds.width, item.bounds.height] };
+  }
+}
+
+function closePolygonEditor(refresh = true) {
+  polygonMenu?.remove();
+  polygonMenu = undefined;
+  const gesture = polygonEdit?.gesture;
+  polygonEdit = undefined;
+  const viewport = $("canvas-viewport");
+  if (gesture && viewport.hasPointerCapture(gesture.id)) viewport.releasePointerCapture(gesture.id);
+  $("scene").querySelector(".fairy-polygon-handles")?.remove();
+  if (refresh) {
+    renderInspector();
+    updateCanvasTools();
+  }
+}
+
+function openPolygonEditor(node) {
+  if (node?.tag !== "graph" || !isEditablePolygon(node.attrs.type) ||
+      !editable() || !isCanvasEdit() || busy || opening || objectLocked(node.attrs.id)) return false;
+  closePolygonEditor(false);
+  canvasTool = "select";
+  placementTool = undefined;
+  polygonEdit = { owner: current, key: node.key, index: undefined, locked: false };
+  selectNode(node.key);
+  return true;
+}
+
+function polygonOperation(action, edit = polygonEdit) {
+  if (!edit || polygonEdit !== edit) return;
+  const target = polygonTarget();
+  if (!target) return;
+  const result = editPolygon(target.node.attrs, target.size, { locked: edit.locked, index: edit.index, ...action });
+  if (!result) return;
+  const before = draftState();
+  let changed = false;
+  for (const [attribute, value] of Object.entries(result.attributes)) {
+    changed = prepareSet(target.node.key, attribute, value, undefined, false) || changed;
+  }
+  edit.index = result.index;
+  if (changed) recordDraft(before);
+  renderInspector();
+  paintPolygonHandles();
+}
+
+function polygonInspector(node, canEdit) {
+  const selected = polygonEdit?.key === node.key && polygonEdit.owner === current;
+  const entry = button(selected ? t("Köşe düzenlemeyi bitir", "Finish editing vertices") : t("Köşeleri düzenle", "Edit vertices"),
+    () => selected ? closePolygonEditor() : openPolygonEditor(node), "settings", "quiet");
+  entry.disabled = !canEdit || objectLocked(node.attrs.id);
+  if (!selected) return [entry];
+  const target = polygonTarget();
+  const points = target && polygonVertices(node.attrs, target.size);
+  const index = polygonEdit.index;
+  const regular = node.attrs.type === "regular_polygon";
+  const controls = [entry, element("p", "template-info",
+    t("Köşeyi sürükleyin veya seçin. Eklemek ya da silmek için sağ tıklayın.",
+      "Drag or select a vertex. Right-click to add or delete one."))];
+  if (points?.[index]) {
+    const dimensions = regular ? [[t("Uzaklık", "Distance"), regularPolygonDistances(node.attrs)[index], (distance) => ({ type: "distance", distance })]] :
+      ["X", "Y"].map((label, axis) => [label, points[index][axis],
+        (value) => ({ type: "move", point: points[index].map((part, component) => component === axis ? value : part) })]);
+    const edit = polygonEdit;
+    for (const [label, value, command] of dimensions) {
+      const input = element("input", "field-input");
+      input.type = "number";
+      input.step = "any";
+      if (regular) { input.min = "0"; input.max = "1"; }
+      input.value = String(Number(value.toFixed(3)));
+      input.disabled = !canEdit;
+      input.addEventListener("change", () => {
+        if (input.value.trim() && input.validity.valid) polygonOperation({ ...command(Number(input.value)), index }, edit);
+      });
+      controls.push(field(t("Köşe", "Vertex") + " " + index + " · " + label, input));
+    }
+  }
+  if (regular) controls.push(button(t("Tüm uzaklıkları sıfırla", "Reset all distances"),
+    () => polygonOperation({ type: "reset" }), "refresh", "quiet"));
+  else controls.push(inspectorCheckbox(t("Şekli kilitle", "Lock shape"), polygonEdit.locked, canEdit, (checked) => {
+    polygonEdit.locked = checked;
+  }));
+  return controls;
+}
+
+function paintPolygonHandles(target = polygonTarget()) {
+  const art = $("scene").querySelector(":scope > svg");
+  art?.querySelector(":scope > .fairy-polygon-handles")?.remove();
+  if (!polygonEdit) return;
+  if (!target && !isEditablePolygon(findNode(effectiveRoot(), polygonEdit.key)?.attrs.type)) {
+    closePolygonEditor(false);
+    return;
+  }
+  if (!art || !target || handToolActive() || placementTool) return;
+  const attrs = { ...target.node.attrs, ...polygonEdit.gesture?.preview };
+  const [a, b, c, d, tx, ty] = target.item.editTransform.matrix;
+  const points = polygonVertices(attrs, target.size).map(([x, y]) => [a * x + c * y + tx, b * x + d * y + ty]);
+  const svg = (tag) => document.createElementNS(art.namespaceURI, tag);
+  const layer = svg("g");
+  layer.setAttribute("class", "fairy-polygon-handles");
+  const outline = svg("polygon");
+  outline.setAttribute("points", points.map((point) => point.join(",")).join(" "));
+  outline.setAttribute("vector-effect", "non-scaling-stroke");
+  layer.append(outline);
+  for (const [index, [x, y]] of points.entries()) {
+    const handle = svg("circle");
+    handle.setAttribute("cx", x);
+    handle.setAttribute("cy", y);
+    handle.setAttribute("r", 4.5 / zoom);
+    handle.setAttribute("vector-effect", "non-scaling-stroke");
+    handle.setAttribute("aria-label", t("Köşe", "Vertex") + " " + index);
+    handle.dataset.polygonVertex = String(index);
+    handle.toggleAttribute("data-selected", polygonEdit.index === index);
+    layer.append(handle);
+  }
+  art.append(layer);
+}
+
+function polygonLayer(art) {
+  return art?.querySelector(`[data-fairy-key="${CSS.escape(polygonEdit.key)}"]`);
+}
+
+function startPolygonDrag(event) {
+  const handle = event.target.closest?.("[data-polygon-vertex]");
+  const target = handle && polygonTarget();
+  if (!target || event.button !== 0 || handToolActive()) return;
+  const layer = polygonLayer(handle.ownerSVGElement);
+  const point = layer && toolPoint(event, layer);
+  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  polygonEdit.index = Number(handle.dataset.polygonVertex);
+  const vertex = polygonVertices(target.node.attrs, target.size)[polygonEdit.index];
+  polygonEdit.gesture = { id: event.pointerId, layer, start: [point.x, point.y], vertex, client: [event.clientX, event.clientY] };
+  $("canvas-viewport").focus({ preventScroll: true });
+  $("canvas-viewport").setPointerCapture(event.pointerId);
+  renderInspector();
+  paintPolygonHandles(target);
+}
+
+function movePolygonDrag(event) {
+  const gesture = polygonEdit?.gesture;
+  const target = gesture?.id === event.pointerId && gesture.layer.isConnected && polygonTarget();
+  if (!target) return;
+  event.stopImmediatePropagation();
+  if (!gesture.preview && Math.hypot(event.clientX - gesture.client[0], event.clientY - gesture.client[1]) < 3) return;
+  const point = toolPoint(event, gesture.layer);
+  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+  gesture.point = [point.x, point.y].map((value, axis) => value - gesture.start[axis] + gesture.vertex[axis]);
+  gesture.preview = editPolygon(target.node.attrs, target.size,
+    { type: "move", index: polygonEdit.index, point: gesture.point, locked: polygonEdit.locked })?.attributes;
+  paintPolygonHandles(target);
+}
+
+function finishPolygonDrag(event, cancel = false) {
+  const gesture = polygonEdit?.gesture;
+  if (!gesture || gesture.id !== event.pointerId) return;
+  event.stopImmediatePropagation();
+  polygonEdit.gesture = undefined;
+  const viewport = $("canvas-viewport");
+  if (viewport.hasPointerCapture(gesture.id)) viewport.releasePointerCapture(gesture.id);
+  if (!cancel && gesture.layer.isConnected && gesture.preview) polygonOperation({ type: "move", point: gesture.point });
+  else paintPolygonHandles();
+}
+
+function polygonContextMenu(event) {
+  const target = polygonTarget();
+  const layer = target && polygonLayer($("scene").querySelector(":scope > svg"));
+  if (!layer || handToolActive() || placementTool) return;
+  const point = toolPoint(event, layer);
+  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  polygonMenu?.remove();
+  const menu = element("div", "fairy-polygon-menu");
+  menu.setAttribute("popover", "auto");
+  menu.style.left = event.clientX + "px";
+  menu.style.top = event.clientY + "px";
+  const handle = event.target.closest?.("[data-polygon-vertex]");
+  const index = handle && Number(handle.dataset.polygonVertex);
+  const count = polygonVertices(target.node.attrs, target.size).length;
+  const edit = polygonEdit;
+  const action = handle ? { type: "remove", index } : { type: "add", point: [point.x, point.y] };
+  const control = button(handle ? t("Köşeyi sil", "Delete vertex") : t("Köşe ekle", "Add vertex"), () => {
+    menu.remove();
+    if (polygonMenu === menu) polygonMenu = undefined;
+    polygonOperation(action, edit);
+  }, handle ? "close" : "plus", "quiet");
+  control.disabled = handle ? count <= 3 : target.node.attrs.type === "regular_polygon" && count >= 100;
+  menu.append(control);
+  polygonMenu = menu;
+  document.body.append(menu);
+  menu.showPopover();
+  menu.style.left = Math.max(0, Math.min(event.clientX, innerWidth - menu.offsetWidth)) + "px";
+  menu.style.top = Math.max(0, Math.min(event.clientY, innerHeight - menu.offsetHeight)) + "px";
+  menu.addEventListener("toggle", (event) => {
+    if (event.newState !== "closed") return;
+    menu.remove();
+    if (polygonMenu === menu) polygonMenu = undefined;
+  });
+}
+
+function textInspectorPanels(node, type, caption, update, context, canEdit) {
+  const property = (name, fieldEditable = true) => propertyInput(node, name, update, { ...context, fieldEditable });
+  const styles = element("div", "inspector-checks");
+  for (const attribute of textStyleFields) {
+    styles.append(inspectorCheckbox(fieldLabels[attribute], groupFlag(node.attrs[attribute]), canEdit,
+      (checked) => update(attribute, checked ? "true" : null)));
+  }
+  if (type === "InputText") {
+    const title = t("Giriş ayarları", "Input settings");
+    styles.append(button(title, () => dialog(title, [section(title, textInputFields.map((name) => property(name)))]), "settings", "quiet"));
+  }
+  const toggle = (label, checked, change) => {
+    const row = element("div", "inspector-checks");
+    row.append(inspectorCheckbox(label, checked, canEdit, (next) => {
+      if (change(next)) renderInspector();
+    }));
+    return row;
+  };
+  const hasStroke = node.attrs.strokeColor !== undefined;
+  const hasShadow = node.attrs.shadowColor !== undefined;
+  return [
+    section(caption, [property("text"), styles, ...textLayoutFields.map((name) => property(name))]),
+    section(t("Metin efektleri", "Text effects"), [
+      toggle(t("Kontur", "Stroke"), hasStroke, (checked) => update("strokeColor", checked ? "#000000" : null)),
+      property("strokeSize", hasStroke), property("strokeColor", hasStroke),
+      toggle(t("Gölge", "Shadow"), hasShadow, (checked) => update("shadowColor", checked ? "#000000" : null)),
+      property("shadowOffset", hasShadow), property("shadowColor", hasShadow),
+    ]),
+  ];
+}
+
+function imageTintFields(node, update, context, canEdit) {
+  const tint = propertyInput(node, "color", (attribute, value) => {
+    if (update(attribute, value)) renderInspector();
+  }, context);
+  const brightness = element("input", "field-input");
+  brightness.type = "number";
+  brightness.min = "0";
+  brightness.max = "255";
+  brightness.step = "1";
+  brightness.value = String(imageBrightnessValue(node.attrs.color));
+  brightness.disabled = !canEdit;
+  const brightnessRow = field(t("Parlaklık", "Brightness"), brightness);
+  const edit = bindNumberEdit([brightness], {
+    attribute: "color",
+    read: () => readNumber(brightness),
+    preview: (value) => [{ key: node.key, attribute: "color", value: imageBrightnessColor(Number(value)) }],
+    write: (value) => {
+      if (update("color", imageBrightnessColor(Number(value)))) renderInspector();
+    },
+  });
+  if (canEdit) enableNumberScrub(brightness, brightnessRow.firstElementChild, edit, 1);
+  return [tint, brightnessRow];
+}
+
+function imageInspectorPanel(node, update, context, canEdit) {
+  const { attrs } = node;
+  const flips = element("div", "inspector-checks");
+  for (const [axis, label] of [["hz", t("Yatay", "Horizontal")], ["vt", t("Dikey", "Vertical")]]) {
+    flips.append(inspectorCheckbox(label, attrs.flip === axis || attrs.flip === "both", canEdit, (checked) => {
+      const latest = findNode(effectiveRoot(), node.key)?.attrs.flip;
+      update("flip", imageFlipAxis(latest, axis, checked));
+    }));
+  }
+  const flipRow = element("div", "inspector-checks-row");
+  flipRow.append(element("span", "", fieldLabels.flip), flips);
+  const fill = imageFillFields.map((attribute) => propertyInput(node, attribute, update,
+    { ...context, fieldEditable: imageFillFieldEnabled(attrs.fillMethod, attribute) }));
+  return section(displayType("Image"), [...imageTintFields(node, update, context, canEdit), flipRow, ...fill]);
+}
+
+const labelInputFields = ["prompt", "restrict", "maxLength", "keyboardType", "password"];
+const compositeChecks = new Set(["checked", "reverse", "wholeNumbers", "changeOnClick", "fixedGripSize", "password", "autoClearItems"]);
+
+function compositeCheck(node, attribute, change, canEdit, fallback = "false") {
+  const check = element("input");
+  check.type = "checkbox";
+  check.checked = ["true", "1"].includes(node.attrs[attribute] ?? fallback);
+  check.disabled = !canEdit;
+  check.addEventListener("change", () => {
+    const value = String(check.checked);
+    change(attribute, value === fallback ? null : value);
+  });
+  return field(fieldLabels[attribute], check);
+}
+
+async function compositeTemplateDefaults(resource, revision) {
+  const common = catalog.settings?.Common ?? {};
+  const { root } = await loadComponent(resource.path, revision);
+  const type = resource.extension;
+  const metadata = child(root, type)?.attrs ?? {};
+  const defaults = { sound: type === "Button" ? metadata.sound ?? common.buttonClickSound ?? "" : "",
+    volume: type === "Button" ? metadata.volume ?? "100" : "100" };
+  const namedTitle = (definition) => child(definition, "displayList")?.children.find(({ attrs }) => attrs.name === "title");
+  let title = namedTitle(root);
+  let template = resource;
+  const visited = new Set([resource.path]);
+  while (title?.tag === "component") {
+    const nested = referencedComponent(title, template);
+    if (nested?.kind !== "component" || !["Label", "Button"].includes(nested.extension) || visited.has(nested.path)) break;
+    visited.add(nested.path);
+    const overrides = child(title, nested.extension)?.attrs ?? {};
+    defaults.title ??= overrides.title;
+    defaults.titleColor ??= overrides.titleColor;
+    const titleSize = overrides.titleFontSize?.trim();
+    if (titleSize && Number.isFinite(Number(titleSize))) defaults.titleFontSize ??= titleSize;
+    if (flagInputPassword(overrides.password)) defaults.password = "true";
+    if (overrides.prompt !== undefined) defaults.prompt ??= overrides.prompt;
+    if (overrides.restrict !== undefined) defaults.restrict ??= overrides.restrict;
+    for (const key of ["maxLength", "keyboardType"]) if (Number(overrides[key])) defaults[key] ??= overrides[key];
+    template = nested;
+    const { root: inner } = await loadComponent(nested.path, revision);
+    title = namedTitle(inner);
+  }
+  defaults.title ??= title?.attrs.text;
+  defaults.titleColor ??= title?.attrs.color ?? common.textColor ?? "#000000";
+  defaults.titleFontSize ??= title?.attrs.fontSize ?? String(common.fontSize ?? 12);
+  for (const key of labelInputFields) if (title?.attrs[key] !== undefined) defaults[key] ??= title.attrs[key];
+  const input = title?.tag === "inputtext" || title?.tag === "text" && ["1", "true"].includes(title.attrs.input);
+  return { defaults, input, mode: metadata.mode ?? "Common" };
+}
+
+function flagInputPassword(value) {
+  return value === "true" || value === "1";
+}
+
+function compositeOverrideField(node, attribute, change, context, canEdit) {
+  const active = node.attrs[attribute] !== undefined;
+  const row = propertyInput(node, attribute, change, { ...context, extensionOverride: true, fieldEditable: active });
+  const check = element("input");
+  check.type = "checkbox";
+  check.checked = active;
+  check.disabled = !canEdit;
+  check.setAttribute("aria-label", t("Örnek değerini kullan · ", "Use instance value · ") + fieldLabels[attribute]);
+  check.addEventListener("change", () => {
+    change(attribute, check.checked ? context.extensionDefaults[attribute] ?? "" : null);
+    renderInspector();
+  });
+  row.append(check);
+  return row;
+}
+
+function buttonConnection(node, change, context, canEdit) {
+  const selectors = element("div", "tuple-fields");
+  const controller = options(sourceChoices(fieldChoices(node, "controller", context), node.attrs.controller ?? ""),
+    node.attrs.controller ?? "", fieldLabels.controller);
+  controller.disabled = !canEdit;
+  controller.addEventListener("change", () => { change("controller", controller.value || null); renderInspector(); });
+  const page = options(sourceChoices([["", t("Sayfa yok", "No page")], ...fieldChoices(node, "page", context)], node.attrs.page ?? ""),
+    node.attrs.page ?? "", fieldLabels.page);
+  page.disabled = !canEdit || !node.attrs.controller;
+  page.addEventListener("change", () => change("page", page.value || null));
+  selectors.append(controller, page);
+  return field(t("Bağlantı", "Connection"), selectors, null, controller);
+}
+
+function labelInputSettings(owner, key, change, context, canEdit) {
+  if (current !== owner) return;
+  const node = findNode(effectiveRoot(), key);
+  if (!node) return;
+  const metadata = node.tag === "Label" ? node : child(node, "Label") ?? { tag: "Label", attrs: {} };
+  const refreshFields = () => labelInputSettings(owner, key, change, context, canEdit);
+  const defaults = { maxLength: "0", keyboardType: "0", ...context.extensionDefaults };
+  const fields = labelInputFields.map((attribute) => attribute === "password"
+    ? compositeCheck(metadata, attribute, change, canEdit && !flagInputPassword(defaults.password), defaults.password ?? "false")
+    : propertyInput(metadata, attribute, change, { ...context, extensionDefaults: defaults, refreshFields }));
+  dialog(t("Giriş ayarları", "Input settings"), fields);
+}
+
 function renderInspector() {
   const target = $("inspector");
   finishNumberEdit(true);
@@ -2940,6 +4344,9 @@ function renderInspector() {
   const treeItem = treeItems?.find((entry) => entry.item === node);
   const type = node.tag === "item" && parent?.tag === "transition" ? "TransitionItem" :
     node.tag === "item" && parent?.tag === "ComboBox" ? "ComboBoxItem" : treeItem ? "GTreeItem" : typeOf(node);
+  const curveTween = type === "TransitionItem" && groupFlag(node.attrs.tween);
+  const motionFrame = curveTween && node.attrs.type === "XY";
+  const followsPath = motionFrame && Boolean(node.attrs.path);
   const nativeFields = Object.hasOwn(nativeExtensionFields, type) ? nativeExtensionFields[type] : null;
   const extensionPart = nativeFields ? (node.key === "0" || node.tag === type && parent?.key === "0" ? "definition" : "instance") : undefined;
   const canEdit = editable() && isCanvasEdit();
@@ -3008,24 +4415,56 @@ function renderInspector() {
   }
   const ownsItems = node.tag === "list" || node.tag === "tree";
   const list = ownsItems ? node : node.tag === "item" && (parent?.tag === "list" || parent?.tag === "tree") ? parent : null;
-  if (list) panels.push(section(t("Liste öğeleri", "List items"), [button(canEdit
+  const editItems = list && button(canEdit
     ? t("Liste öğelerini düzenle", "Edit list items") : t("Liste öğelerini görüntüle", "View list items"),
-  () => editListItems(list.key, ownsItems ? undefined : node.key), "list", "quiet")]));
+  () => editListItems(list.key, ownsItems ? undefined : node.key), "list", "quiet");
+  if (list && !ownsItems) panels.push(section(t("Liste öğeleri", "List items"), [editItems]));
   const editorState = editorObjects[node.attrs.id] || {};
-  const common = isDrawing ? ["name", "xy", "size", "scale", "skew", "pivot", "anchor", "alpha", "rotation", "visible", "touchable", "grayed"] : [];
+  const componentDefinition = node.key === "0" && node.tag === "component";
+  const common = !isDrawing ? [] : node.tag === "group"
+    ? ["advanced", "name", "xy", "size", ...(groupFlag(node.attrs.advanced) ? ["visible"] : [])]
+    : ["name", "xy", "size", "scale", "skew", "pivot", "anchor", "alpha", "rotation", "visible", "touchable", "grayed"];
   if (node.key === "0") common.splice(common.indexOf("xy"), 1);
-  if (node.key === "0" && node.tag === "component") common.push("overflow");
-  if (isDrawing && node.attrs.restrictSize !== undefined) common.push("restrictSize");
-  const sourceSizing = isDrawing && parent?.tag === "displayList" && intrinsicSizeTags.has(node.tag);
-  context.keepAspect = sourceSizing && ["true", "1"].includes(node.attrs.aspect);
+  if (componentDefinition) common.splice(0, common.length,
+    "size", "restrictSize", "pivot", "anchor", "initName", "overflow", "margin", "clipSoftness", "mask",
+    ...(node.attrs.mask ? ["reversedMask"] : []), "hitTest", "opaque", "extention", "bgColorEnabled",
+    ...(["true", "1"].includes(node.attrs.bgColorEnabled) ? ["bgColor"] : []));
+  else if (isDrawing && node.tag !== "group") common.splice(common.indexOf("size") + 1, 0, "restrictSize");
+  const aspectSizing = isDrawing && parent?.tag === "displayList" && node.tag !== "group";
+  const sourceSizing = aspectSizing && intrinsicSizeTags.has(node.tag);
+  const keepAspect = aspectSizing && ["true", "1"].includes(node.attrs.aspect);
+  if (keepAspect) {
+    const owner = current;
+    context.aspectRatio = (dimensions) => lockedInspectorAspect(owner, node.key, dimensions);
+    if (node.attrs.size !== undefined) context.aspectRatio(node.attrs.size.split(",").map(Number));
+  } else inspectorAspectRatios.get(current)?.delete(node.key);
   const apiMetadata = ["Button", "Label", "ProgressBar", "Slider", "ScrollBar", "ComboBox"].includes(type) && node.tag !== type;
   const ownMeta = apiMetadata ? child(node, type) : node;
   const valueNode = ownMeta || { tag: type, attrs: {} };
   const rangeEditor = extensionPart === "instance" && ["Slider", "ProgressBar"].includes(type)
     ? editRangeInstance(node, ownMeta, type) : undefined;
-  const updateNode = (attribute, value, baseline) => {
+  const updateNode = (attribute, value, baseline, basePreview) => {
     if (attribute === "pivot") return setInspectorPivot(node, context.pivotTemplate, value);
-    if (attribute === "size") return setInspectorSize(node, value, baseline);
+    if (attribute === "size") return setInspectorSize(node, value, baseline, basePreview);
+    if (node.tag === "group" && attribute === "colGap" && node.attrs.columnGap !== undefined) {
+      const before = draftState();
+      const gapChanged = prepareSet(node.key, "colGap", value, undefined, false);
+      const aliasCleared = prepareSet(node.key, "columnGap", null, undefined, false);
+      if (gapChanged || aliasCleared) recordDraft(before);
+      return gapChanged || aliasCleared;
+    }
+    if (followsPath && ["startValue", "endValue"].includes(attribute)) {
+      const before = draftState();
+      if (!prepareSet(node.key, attribute, value, undefined, false)) return false;
+      const frame = { ...node.attrs, [attribute]: value };
+      const previous = motionFrameOffset(motionFramePair(node.attrs.startValue), motionFramePair(node.attrs.endValue));
+      const offset = motionFrameOffset(motionFramePair(frame.startValue), motionFramePair(frame.endValue));
+      const path = syncMotionEnd(frame.path, offset, previous);
+      prepareSet(node.key, "path", path, undefined, false);
+      recordDraft(before);
+      renderInspector();
+      return true;
+    }
     if (treeItem && attribute === "level") {
       const before = draftState();
       let changed = false;
@@ -3042,21 +4481,38 @@ function renderInspector() {
     if (changed && ["treeView", "isFolder"].includes(attribute)) renderTree();
     return changed;
   };
-  context.numberPreview = (attribute, value, baseline) => {
-    if (attribute === "size") return inspectorSizeEdits(node, value, baseline);
+  context.numberPreview = (attribute, value, baseline, basePreview) => {
+    if (attribute === "size") return inspectorSizeEdits(node, value, baseline, basePreview);
     const operations = [{ key: node.key, attribute, value }];
     if (attribute === "pivot" && node.attrs.anchor === undefined && ["true", "1"].includes(context.pivotAnchor)) {
       operations.push({ key: node.key, attribute: "anchor", value: context.pivotAnchor });
     }
     return operations;
   };
-  const updateMeta = (attribute, value) => {
+  const writeMeta = (attribute, value, update = true) => {
     if (rangeEditor) return rangeEditor.write(attribute, value);
-    if (valueNode === node && (treeItem || attribute === "treeView")) return updateNode(attribute, value);
+    if (valueNode === node && (treeItem || node.tag === "group" || attribute === "treeView" ||
+      followsPath && ["startValue", "endValue"].includes(attribute))) return updateNode(attribute, value);
     if (apiMetadata && (!ownMeta || ownMeta.key.endsWith(":draft"))) {
-      return prepareSet(node.key, attribute, value, type);
+      return prepareSet(node.key, attribute, value, type, update);
     }
-    return prepareSet(valueNode.key, attribute, value);
+    return prepareSet(valueNode.key, attribute, value, undefined, update);
+  };
+  const updateMeta = (attribute, value) => {
+    if (type === "Loader3D" && ["animation", "skin"].includes(attribute) && valueNode.attrs[attribute + "Name"] !== undefined) {
+      const before = draftState();
+      const changed = writeMeta(attribute, value, false);
+      const resetAlias = writeMeta(attribute + "Name", null, false);
+      if (changed || resetAlias) recordDraft(before);
+      return changed || resetAlias;
+    }
+    if (type !== "Button" || extensionPart !== "instance" || attribute !== "controller") return writeMeta(attribute, value);
+    const before = draftState();
+    if (!writeMeta(attribute, value, false)) return false;
+    const next = { ...valueNode, attrs: { ...valueNode.attrs, controller: value } };
+    if (!fieldChoices(next, "page", context).some(([id]) => valueNode.attrs.page === id)) writeMeta("page", null, false);
+    recordDraft(before);
+    return true;
   };
   const metadataContext = { ...context, rangeEditor, numberPreview: (attribute, value) => {
     if (rangeEditor) return rangeEditor.edits(attribute, value);
@@ -3065,19 +4521,47 @@ function renderInspector() {
     }
     return [{ key: valueNode.key, attribute, value }];
   } };
+  if (type === "Loader3D") metadataContext.skeletonChoices = skeletonInspectorChoices(node);
   const instanceFields = owned?.kind === "component" ? exportedControllerSection(node, owned, canEdit) : null;
   if (instanceFields && playSession) panels.push(instanceFields);
   const geometry = common.flatMap((attribute) => {
+    if (attribute === "rotation" || (node.tag !== "group" && ["grayed", "touchable"].includes(attribute))) return [];
+    if (attribute === "alpha") {
+      const pair = element("div", "basic-field-pair");
+      pair.append(propertyInput(node, "alpha", updateNode, context), propertyInput(node, "rotation", updateNode, context));
+      return [pair];
+    }
+    if (attribute === "visible" && node.tag !== "group") {
+      const flags = element("div", "inspector-checks");
+      for (const [key, label, active] of [
+        ["visible", t("Görünmez", "Invisible"), "false"],
+        ["grayed", t("Pasif görünüm", "Grayed"), "true"],
+        ["touchable", t("Etkileşime kapalı", "Untouchable"), "false"],
+      ]) {
+        const checked = [active, active === "true" ? "1" : "0"].includes(node.attrs[key]);
+        flags.append(inspectorCheckbox(label, checked, canEdit, (next) => updateNode(key, next ? active : null)));
+      }
+      return [flags];
+    }
     const control = propertyInput(node, attribute, updateNode, context);
-    return attribute === "size" && sourceSizing ? [control, inspectorSizeOptions(node, canEdit, context.keepAspect)] : [control];
+    if (attribute === "size" && componentDefinition) {
+      const fit = button(t("İçeriğe göre boyutlandır", "Fit size to content"), () => void fitComponentContent(node), null, "quiet");
+      fit.disabled = !canEdit;
+      return [control, fit];
+    }
+    if (attribute === "restrictSize" && !componentDefinition) {
+      return [inspectorOptions(fieldLabels.restrictSize, [control])];
+    }
+    return attribute === "size" && aspectSizing ? [control, inspectorSizeOptions(node, canEdit, keepAspect, sourceSizing)] : [control];
   });
-  if (geometry.length) panels.push(section(t("Temel", "Basic"), geometry));
-  const templateFields = new Set(["mode", "downEffect", "downEffectValue"]);
+  if (geometry.length) panels.push(section(componentDefinition ? t("Bileşen", "Component") : t("Temel", "Basic"), geometry));
+  const designFields = componentDefinition ? ["designImage", "designImageOffsetX", "designImageOffsetY", "designImageAlpha", "designImageLayer", "designImageForTest"] : [];
   const repeats = Object.hasOwn(node.attrs, "playTimes") && !Object.hasOwn(node.attrs, "repeat") ? "playTimes" : "repeat";
   const typedCue = type === "TransitionItem" && typedTransitionValues.has(node.attrs.type);
-  const defined = type === "Action" && node.attrs.type === "play_transition"
+  const defined = ownsItems ? listPropertyFields(node.attrs) : node.tag === "group" ? groupPropertyFields(node.attrs) : type === "Action" && node.attrs.type === "play_transition"
     ? ["type", "fromPage", "toPage", "transition", repeats, "delay", "stopOnExit"]
-    : typedCue ? ["type", "target", "time", "value", "label"] : nativeFields?.[extensionPart] ?? propertyFields[type] ?? [];
+    : typedCue ? ["type", "target", "time", "value", "label"]
+      : type === "Graph" ? graphInspectorFields(node.attrs.type) : nativeFields?.[extensionPart] ?? propertyFields[type] ?? [];
   const fieldsToRead = type === "Transition" && Object.hasOwn(node.attrs, "autoPlayRepeat") ?
     defined.map((field) => field === "autoPlayTimes" ? "autoPlayRepeat" : field) : defined;
   const hasEffects = isDrawing && node.tag !== "group";
@@ -3088,28 +4572,69 @@ function renderInspector() {
     if (node.attrs.colorFilter !== undefined) effectFields.push("colorFilter");
     else if (["color", "1"].includes(node.attrs.filter)) effectFields.push("filterData");
   }
-  const extraFields = isDrawing ? ["tooltips", "customData"] : [];
+  const extraFields = isDrawing ? ["tooltips", "customData", ...(componentDefinition ? ["showSound", "hideSound"] : [])] : [];
   const known = fieldsToRead.filter((attribute) => !effectFields.includes(attribute) &&
-    (!owned || type !== "Button" || !templateFields.has(attribute) || valueNode.attrs[attribute] !== undefined));
-  if (known.length) {
-    const fields = known.flatMap((attribute) => typedCue && attribute === "value" ? transitionValueFields(node, root, parent, context) :
-      propertyInput(valueNode, attribute, updateMeta, metadataContext));
-    const properties = section(caption + t(" özellikleri", " properties") + (extensionPart === "instance" || type === "Button" && owned ? t(" · örnek", " · instance") : ""), fields);
-    if (owned && owned.kind === "component") {
-      if (type === "Button") {
-        const info = element("p", "template-info", t("Şablon · ", "Template · ") + owned.name.replace(/\.xml$/i, ""));
-        properties.append(info);
-        const revision = current.revision;
-        loadComponent(owned.path, revision).then((definition) => {
-          if (!info.isConnected) return;
-          const settings = child(definition.root, "Button")?.attrs || {};
-          const mode = settings.mode || "Common";
-          const rows = [owned.name.replace(/\.xml$/i, ""), mode];
-          if (settings.icon) rows.push(t("Normal ikon · ", "Normal icon · ") + (resourceFromUrl(settings.icon)?.name || settings.icon));
-          if (settings.selectedIcon) rows.push(t("Seçili ikon · ", "Selected icon · ") + (resourceFromUrl(settings.selectedIcon)?.name || settings.selectedIcon));
-          info.textContent = t("Şablon · ", "Template · ") + rows.join(" · ");
-        }).catch(() => {});
+    (attribute !== "path" || motionFrame) &&
+    (attribute !== "customEase" || curveTween && node.attrs.ease === "Custom") &&
+    (attribute !== "downEffectValue" || ["dark", "scale", "1", "2"].includes(valueNode.attrs.downEffect)));
+  const compositeHost = extensionPart === "instance" && node.tag === type ? parent : node;
+  const compositeTemplate = extensionPart === "instance" && (owned ?? referencedComponent(compositeHost));
+  if (ownsItems) {
+    panels.push(section(caption + t(" özellikleri", " properties"),
+      listInspectorFields(node, known, updateNode, context, canEdit, editItems)));
+  } else if (["Text", "RichText", "InputText"].includes(type)) {
+    panels.push(...textInspectorPanels(valueNode, type, caption, updateMeta, metadataContext, canEdit));
+  } else if (type === "Image") {
+    panels.push(imageInspectorPanel(valueNode, updateMeta, metadataContext, canEdit));
+  } else if (nativeFields && known.length) {
+    const stack = element("div", "property-stack");
+    const properties = section(caption + t(" özellikleri", " properties") +
+      (extensionPart === "instance" ? t(" · örnek", " · instance") : ""), [stack]);
+    const owner = current;
+    const projectDefaults = catalog.settings?.Common ?? {};
+    const inheritedDefaults = { titleColor: projectDefaults.textColor ?? "#000000", titleFontSize: String(projectDefaults.fontSize ?? 12) };
+    if (type === "Button") Object.assign(inheritedDefaults, { sound: projectDefaults.buttonClickSound ?? "", volume: "100" });
+    const display = ({ defaults = inheritedDefaults, input, mode } = {}) => {
+      const fields = { ...metadataContext, extensionDefaults: defaults };
+      const rows = [];
+      for (const attribute of known) {
+        if (type === "Button" && attribute === "page") continue;
+        if (type === "Button" && attribute === "controller") rows.push(buttonConnection(valueNode, updateMeta, fields, canEdit));
+        else if (compositeChecks.has(attribute)) rows.push(compositeCheck(valueNode, attribute, updateMeta,
+          canEdit && !(attribute === "checked" && mode === "Common"), nativeExtensionDefault(valueNode, attribute, extensionPart)));
+        else if (extensionPart === "instance" && (["titleColor", "titleFontSize"].includes(attribute) ||
+          type === "Button" && ["sound", "volume"].includes(attribute))) {
+          rows.push(compositeOverrideField(valueNode, attribute, updateMeta, fields, canEdit));
+        } else rows.push(propertyInput(valueNode, attribute, updateMeta, fields));
       }
+      if (type === "Label" && input) rows.push(button(t("Giriş ayarlarını aç", "Open input settings"),
+        () => labelInputSettings(owner, node.key, updateMeta, fields, canEdit), "settings", "quiet"));
+      if (type === "ComboBox" && extensionPart === "instance") rows.push(button(t("Liste öğelerini düzenle", "Edit list items"),
+        () => openComboBoxItems(compositeHost.key), null, "quiet"));
+      stack.replaceChildren(...rows);
+    };
+    display();
+    if (compositeTemplate?.kind === "component" && ["Button", "Label", "ComboBox"].includes(type)) {
+      compositeTemplateDefaults(compositeTemplate, owner.revision).then((result) => {
+        if (current === owner && stack.isConnected && !stack.contains(document.activeElement)) display(result);
+      }).catch(() => {});
+    }
+    if (compositeTemplate?.kind === "component") properties.append(templateButton(compositeHost.key));
+    panels.push(properties);
+  } else if (known.length) {
+    const fields = known.flatMap((attribute) => {
+      if (node.tag === "group" && attribute === "mainGridIndex") return groupMainChildField(node, updateNode, context, canEdit);
+      if (typedCue && attribute === "value") return transitionValueFields(node, root, parent, context);
+      if (type === "TransitionItem" && ["path", "customEase"].includes(attribute)) return transitionCurveField(node, attribute, canEdit);
+      if (attribute === "color" && ["Loader", "MovieClip"].includes(type)) return imageTintFields(valueNode, updateMeta, metadataContext, canEdit);
+      if (type === "Loader" && imageFillFields.includes(attribute)) {
+        return propertyInput(valueNode, attribute, updateMeta, { ...metadataContext, fieldEditable: imageFillFieldEnabled(valueNode.attrs.fillMethod, attribute) });
+      }
+      return propertyInput(valueNode, attribute, updateMeta, metadataContext);
+    });
+    if (type === "Graph" && isEditablePolygon(valueNode.attrs.type)) fields.push(...polygonInspector(valueNode, canEdit));
+    const properties = section(caption + t(" özellikleri", " properties"), fields);
+    if (owned && owned.kind === "component") {
       const actions = element("div", "property-actions");
       actions.append(templateButton(node.key));
       properties.append(actions);
@@ -3119,18 +4644,26 @@ function renderInspector() {
   if (!owned && (node.tag === "loader" || node.tag === "item" && list) && referenceResource(root, node)?.kind === "component") {
     panels.push(section(t("Bileşen şablonu", "Component template"), [templateButton(node.key)]));
   }
-  if (node.attrs.overflow === "scroll" && ["component", "list", "tree"].includes(node.tag)) {
-    const fields = node.tag === "component" ? ["scroll", "scrollBar", "margin", "clipSoftness"] : [];
-    fields.push("pageController", "scrollBarRes", "scrollBarMargin");
-    panels.push(section(t("Kaydırma ayarları", "Scroll settings"), fields.map((attribute) => propertyInput(node, attribute, updateNode, context))));
-    panels.push(section(t("Kaydırma hareketi", "Scroll behavior"), scrollMotionFields(node, updateNode, canEdit)));
+  const componentScroll = node.tag === "component" && node.attrs.overflow === "scroll";
+  if (componentScroll) {
+    const fields = componentDefinition ? ["scroll"] : ["scroll", "margin", "clipSoftness"];
+    if (Number(node.attrs.scrollBarFlags) & 8) fields.push("pageController");
+    panels.push(section(t("Kaydırma ayarları", "Scroll settings"), [
+      ...fields.map((attribute) => propertyInput(node, attribute, updateNode, context)),
+      ...scrollInspectorFields(node, updateNode, context, canEdit),
+    ]));
   }
-  if (type === "ComboBox" && extensionPart === "instance") panels.push(comboBoxItemSection(node, ownMeta, context, canEdit));
   if (instanceFields && !playSession) panels.push(instanceFields);
+  const customProperties = node.key === "0" ? customPropertyDefinitions(root, canEdit) :
+    owned?.kind === "component" ? customPropertyInstance(node, owned, canEdit) : null;
+  if (customProperties) panels.push(customProperties);
+  if (designFields.length) panels.push(section(t("Tasarım referansı", "Design reference"),
+    designFields.map((attribute) => propertyInput(node, attribute, updateNode, context))));
   const selectedGear = isControlGear(node.tag) ? node : null;
   const controlObject = selectedGear ? parent : node;
   const displayOwner = controlObject && findNode(root, controlObject.key.slice(0, controlObject.key.lastIndexOf(":")));
-  if (controlObject?.attrs.id && displayOwner?.tag === "displayList") {
+  if (controlObject?.attrs.id && displayOwner?.tag === "displayList" &&
+      (controlObject.tag !== "group" || groupFlag(controlObject.attrs.advanced) || selectedGear)) {
     const reference = selectedGear ? referencedComponent(controlObject) : owned;
     const revision = current.revision;
     const path = current.path;
@@ -3145,6 +4678,7 @@ function renderInspector() {
     const control = createControlPanel({
       node: controlObject, owner: root, controllers: context.controllers, identity: `${projectId}:${path}:${controlObject.attrs.id}`,
       preferredGear: selectedGear, canEdit, resolveOwner, defaults: catalog.settings?.Common,
+      skeletonChoices: skeletonInspectorChoices(controlObject),
       element, options, field, button,
       section: (title, items) => section(title === "Control" ? t("Kontrol", "Control") : title, items),
       pickIcon: (value, choose) => pickResource(t("İkon seç", "Choose icon"), "icon", value, choose),
@@ -3168,7 +4702,7 @@ function renderInspector() {
     });
     if (control) panels.push(control);
   }
-  const relations = relationsSection(node, root, canEdit);
+  const relations = relationsSection(node, root, canEdit && (node.tag !== "group" || groupFlag(node.attrs.advanced)));
   if (relations) panels.push(relations);
   if (hasEffects) panels.push(effectsSection(node, context, updateNode, canEdit, blend));
   if (extraFields.length) panels.push(section(t("Diğer", "Other"), extraFields.map((attribute) => propertyInput(node, attribute, updateNode, context))));
@@ -3190,8 +4724,18 @@ function renderInspector() {
     }
   }
 
+  const scrollAttributes = ["scroll", "scrollBar", "scrollBarRes", "scrollBarMargin", "scrollBarFlags", "ptrRes"];
+  const handledListAttributes = ownsItems ? [...listLayoutFields, "clipSoftness",
+    ...(node.attrs.autoItemSize === undefined ? ["autoResizeItem"] : []),
+    ...(isTreeList(node) ? treeSettingsFields : []), ...(node.attrs.overflow === "scroll" ? scrollAttributes : [])] : [];
+  const handledScrollAttributes = componentScroll ? [...scrollAttributes, "margin", "clipSoftness",
+    ...(Number(node.attrs.scrollBarFlags) & 8 ? ["pageController"] : [])] : [];
   const attrs = Object.keys(node.attrs).filter((key) => (!sourceSizing || key !== "aspect") &&
-    ![...common, ...effectFields, ...extraFields].includes(key) && (valueNode !== node || !known.includes(key)));
+    !(componentDefinition && key === "extension" && node.attrs.extention === undefined) &&
+    !(node.tag === "group" && known.includes("colGap") && key === "columnGap") &&
+    !(ownsItems && known.includes("colGap") && node.attrs.colGap === undefined && key === "columnGap") &&
+    ![...common, ...effectFields, ...extraFields, ...designFields, ...handledListAttributes, ...handledScrollAttributes].includes(key) &&
+    (valueNode !== node || !known.includes(key)));
   const details = element("details");
   details.append(element("summary", "", t("Kaynak nitelikleri", "Source attributes")));
   const stack = element("div", "property-stack");
@@ -3218,11 +4762,15 @@ function renderInspector() {
     const following = siblings?.[order + 1];
     const move = (before) => structural(branch ? branch.map(({ item }) => ({ type: "move", key: item.key, before })) :
       { type: "move", key: source.key, before });
-    const up = button(t("Yukarı taşı", "Move up"), () => move(previous?.item.key ?? parent.children[index - 1].key), "up", "icon");
-    const down = button(t("Aşağı taşı", "Move down"), () => move(following ?
+    const layer = parent?.tag === "displayList";
+    const higher = layer && canvasGroupOrderEdits(current.root, source.key, groupScope, 1);
+    const lower = layer && canvasGroupOrderEdits(current.root, source.key, groupScope, -1);
+    const up = button(layer ? t("Öne getir", "Bring forward") : t("Yukarı taşı", "Move up"), () => layer ? structural(higher) :
+      move(previous?.item.key ?? parent.children[index - 1].key), "up", "icon");
+    const down = button(layer ? t("Arkaya gönder", "Send backward") : t("Aşağı taşı", "Move down"), () => layer ? structural(lower) : move(following ?
       treeItems[following.order + treeBranch(treeItems, following).length]?.item.key ?? null : parent.children[index + 2]?.key ?? null), "down", "icon");
-    up.disabled = order <= 0 || source.tag === "displayList";
-    down.disabled = order < 0 || order >= (siblings ?? parent.children).length - 1 || source.tag === "displayList";
+    up.disabled = layer ? !higher.length : order <= 0 || source.tag === "displayList";
+    down.disabled = layer ? !lower.length : order < 0 || order >= (siblings ?? parent.children).length - 1 || source.tag === "displayList";
     actions.append(up, down);
     const removeLabel = branch?.length > 1 ? t("Dalı kaldır", "Remove branch") : t("Öğeyi kaldır", "Remove item");
     if (source.tag !== "displayList") actions.append(button(removeLabel, () => {
@@ -3231,7 +4779,8 @@ function renderInspector() {
       dialog(removeLabel, [element("p", "", message),
         button(t("Kaldır", "Remove"), () => {
           $("dialog").close();
-          structural(branch ? branch.map(({ item }) => ({ type: "remove", key: item.key })) : { type: "remove", key: source.key });
+          if (layer) removeSelectedLayers([source.key]);
+          else structural(branch ? branch.map(({ item }) => ({ type: "remove", key: item.key })) : { type: "remove", key: source.key });
         }, "delete", "primary")]);
     }, "delete"));
     if (treeItem) {
@@ -3250,11 +4799,18 @@ function editListItems(key, activeKey) {
   const owner = current;
   const list = findNode(effectiveRoot(), key);
   if (!list || !catalog || busy || opening) return;
-  openListItemsDialog({ list, activeKey, canEdit: editable() && isCanvasEdit(), common: catalog.settings?.Common,
+  const canEdit = editable() && isCanvasEdit();
+  const canChange = () => current === owner && editable() && isCanvasEdit() && !busy && !opening;
+  openListItemsDialog({ list, activeKey, canEdit,
     element, button, resourceFor: resourceFromUrl, thumbnail: (resource) => imageThumbnail(resource, owner.revision), pickResource,
     loadTemplate: ({ path }) => loadComponent(path, owner.revision),
+    library: canEdit ? { panel: $("packages-panel"), render: renderLibrary, resolve(path) {
+      if (!canChange() || path === owner.path) return "";
+      return nativeUrl(catalog.resources.find((item) => item.path === path && item.kind === "component" &&
+        (!item.branch || item.branch === $("branch").value)));
+    } } : undefined,
     async submit({ rows, defaultItem, autoClearItems, save: saveNow }) {
-      if (current !== owner || !editable() || !isCanvasEdit() || busy || opening) {
+      if (!canChange()) {
         throw new Error(t("Bu liste farklı bir bileşen görünümünde açıldı.", "This list was opened in a different component view."));
       }
       const visible = findNode(effectiveRoot(), key);
@@ -3284,19 +4840,23 @@ function editListItems(key, activeKey) {
 }
 
 function pickResource(title, attribute, value, select) {
+  const font = attribute === "font";
   const query = element("input", "field-input");
   query.type = "search";
   query.placeholder = t("Kaynak adı veya paket…", "Resource name or package…");
   query.setAttribute("aria-label", t("Kaynak ara", "Search resources"));
   const manual = element("input", "field-input");
   manual.value = value;
-  manual.setAttribute("aria-label", t("Kaynak adresi", "Resource address"));
-  manual.placeholder = "ui://";
+  manual.setAttribute("aria-label", font ? t("Yazı tipi adları veya kaynak adresi", "Font family names or resource address") : t("Kaynak adresi", "Resource address"));
+  manual.placeholder = font ? t("Arial, Segoe UI veya ui://…", "Arial, Segoe UI or ui://…") : "ui://";
   const list = element("div", "dialog-list");
   const branch = $("branch").value || currentResource()?.branch || "";
   const revision = catalog.revision ?? historicalRevision ?? workspace?.revision;
-  const kinds = attribute === "defaultItem" || attribute === "dropdown" ? ["component"] : attribute === "font" ? ["font"] : attribute === "sound" ? ["sound"] : ["image", "movieclip", "component"];
-  const eligible = catalog.resources.filter((resource) => kinds.includes(resource.kind) && (!resource.branch || resource.branch === branch));
+  const designImage = attribute === "designImage";
+  const kinds = attribute === "defaultItem" || attribute === "dropdown" ? ["component"] : font ? ["font"] :
+    soundFields.includes(attribute) ? ["sound"] : designImage ? ["image"] :
+      attribute === "skeletal" ? ["spine", "dragonbones"] : ["image", "movieclip", "component"];
+  const eligible = catalog.resources.filter((resource) => kinds.includes(resource.kind.toLowerCase()) && (!resource.branch || resource.branch === branch));
   function render() {
     const text = query.value.trim().toLocaleLowerCase("tr");
     const matches = eligible.filter((resource) => (resource.name + " " + resource.packageName + " " + resource.id).toLocaleLowerCase("tr").includes(text));
@@ -3315,9 +4875,13 @@ function pickResource(title, attribute, value, select) {
     list.replaceChildren(...rows);
   }
   query.addEventListener("input", render);
-  const actions = element("div", "dialog-actions");
-  actions.append(button(t("Adresi kullan", "Use address"), () => { $("dialog").close(); select(manual.value.trim()); }, "check", "primary"));
-  dialog(title, [query, list, manual, actions]);
+  if (designImage) dialog(title, [query, list]);
+  else {
+    const actions = element("div", "dialog-actions");
+    actions.append(button(font ? t("Yazı tipini kullan", "Use font") : t("Adresi kullan", "Use address"),
+      () => { $("dialog").close(); select(manual.value.trim()); }, "check", "primary"));
+    dialog(title, [query, list, manual, actions]);
+  }
   render();
   query.focus();
 }
@@ -3361,7 +4925,7 @@ function showUsages(usages) {
     const name = resource?.name || source.path.split("/").at(-1);
     const entry = button(name, async () => {
       $("dialog").close();
-      if (source.path === current?.path || await openComponent(source.path)) selectNode(source.key);
+      if (source.path === current?.path || await openComponent(source.path)) selectHierarchyNode(source.key);
     }, "component", "quiet");
     entry.title = source.path + " · " + source.attribute;
     entry.append(element("small", "", resource?.packageName || ""));
@@ -3378,26 +4942,39 @@ function captureComponentView() {
   const viewport = $("canvas-viewport");
   return {
     revision: current.revision, hash: current.hash, draft, inserts, draftUndo, draftRedo,
-    activeKey, selectedKeys, collapsed, parentComponents, testValues, previewFit, zoom, objectViews,
+    activeKey, selectedKeys, groupScope, collapsed, parentComponents, testValues, previewFit, zoom, objectViews,
     canvasOffset: canvasPan.offset(), canvasScroll: [viewport.scrollLeft, viewport.scrollTop],
     pages: playSession?.pages ?? pages, controllerView, mode: playSession?.mode ?? $("canvas-mode").value,
     controllerChanges: !playSession && controllerChangeOwner === current ? controllerChanges.slice() : [],
+    transitionView: !playSession && stripMode === "transition" ? transitionStrip.captureView() : undefined,
     device: $("device").value, branch: $("branch").value, search: $("node-search").value,
   };
 }
 
 function restoreComponentView(view) {
   ({ draft, inserts, draftUndo, draftRedo, activeKey, selectedKeys, collapsed, parentComponents, testValues, previewFit, zoom, pages, controllerView } = view);
+  groupScope = buildCanvasGroups(current.root, view.groupScope).group?.attrs.id;
   controllerChangeOwner = current;
   controllerChanges = view.controllerChanges?.slice() ?? [];
   objectViews = view.objectViews ?? new Map();
+  const transition = view.transitionView;
+  timeline = transition?.applied ? { name: transition.name, time: transition.time, ...(transition.reverse && { reverse: true }) } : undefined;
   $("node-search").value = view.search;
   for (const [id, value] of [["device", view.device], ["branch", view.branch], ["canvas-mode", view.mode]]) {
     if ([...$(id).options].some((option) => option.value === value)) $(id).value = value;
   }
 }
 
-function restoreCanvasView({ canvasOffset, canvasScroll }) {
+function restoreCanvasView({ canvasOffset, canvasScroll, transitionView }) {
+  if (transitionView) {
+    stripMode = "transition";
+    if (refreshTimeline(undefined, false, transitionView.name)) {
+      transitionStrip.restoreView(transitionView);
+      const strip = $("preview-strip");
+      strip.replaceChildren(transitionStrip.element);
+      strip.hidden = false;
+    }
+  }
   if (Array.isArray(canvasOffset) && canvasOffset.length === 2 && canvasOffset.every(Number.isFinite)) canvasPan.restoreOffset(canvasOffset);
   if (Array.isArray(canvasScroll) && canvasScroll.length === 2 && canvasScroll.every(Number.isFinite)) $("canvas-viewport").scrollTo(...canvasScroll);
   canvasNotes.position();
@@ -3424,10 +5001,16 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
   try {
     const metadataPath = catalog.resources.find((resource) => resource.path === path)?.editorMetaPath;
     const metadata = metadataPath ? json(apiPath("/file", { path: metadataPath, rev: revision })).then((meta) => meta.objectStatus || {}).catch(() => ({})) : {};
-    const [snapshot, objects] = await Promise.all([loadComponent(path, revision), metadata]);
+    const [snapshot, objects] = await Promise.all([loadComponent(path, revision, { direct: true }), metadata]);
     if (request !== openId) return false;
     if (oldPath !== path && current && openComponents.has(oldPath)) openComponents.set(oldPath, captureComponentView());
     const savedView = !preserve && saved?.hash === snapshot.hash ? saved : null;
+    if (preserve && current?.path === path && current.hash !== snapshot.hash) {
+      const remap = remapDisplayKeys(current.root, snapshot.root);
+      activeKey = remap(activeKey) ?? "0";
+      selectedKeys = new Set([...selectedKeys].map(remap).filter(Boolean));
+      collapsed = new Set([...collapsed].map(remap).filter(Boolean));
+    }
     current = snapshot;
     editorObjects = objects && typeof objects === "object" ? objects : {};
     if (!preserve) {
@@ -3452,6 +5035,7 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
       };
       visit(current.root);
       activeKey = "0";
+      groupScope = undefined;
       selectedKeys = new Set([activeKey]);
       previewFit = true;
       stripMode = "";
@@ -3465,6 +5049,7 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
       }
       if (savedView) restoreComponentView(savedView);
     }
+    if (groupScope && !buildCanvasGroups(current.root, groupScope).group) groupScope = undefined;
     if (!findNode(current.root, activeKey)) activeKey = "0";
     selectedKeys = new Set([...selectedKeys].filter((key) => findNode(current.root, key)));
     selectedKeys.add(activeKey);
@@ -3474,7 +5059,7 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
     $("transitions").disabled = !current.root.children.some((node) => node.tag === "transition");
     updateBackLink();
     updateDeviceArrows();
-    updateBoardLink();
+    updateWorkspaceLinks();
     renderLibrary();
     renderTree();
     renderInspector();
@@ -3500,8 +5085,8 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
   }
 }
 
-async function refreshCatalog(revision, stillCurrent) {
-  const next = await json(apiPath("/catalog", { rev: revision }));
+async function refreshCatalog(revision, stillCurrent, prefetched) {
+  const next = prefetched ?? await json(apiPath("/catalog", { rev: revision }));
   if (stillCurrent && !stillCurrent()) return false;
   catalog = next;
   workspace = { ...workspace, revision: catalog.revision ?? revision };
@@ -3532,7 +5117,7 @@ function readComponentView(view) {
 }
 
 function switchLanguage(next) {
-  if (busy || opening) { $("language").value = locale; return; }
+  if (busy || opening || youTrackProblem) { $("language").value = locale; return; }
   if (!workspace || !current) {
     reloadLanguage(next, { workspace: workspace?.id, path: null, rev: null, resume: null });
     return;
@@ -3540,7 +5125,7 @@ function switchLanguage(next) {
   const token = crypto.randomUUID();
   try {
     sessionStorage.setItem(languageResumeKey, JSON.stringify({
-      token, workspace: workspace.id, path: current.path, active: storeComponentView(captureComponentView()),
+      token, subject: youTrackSubject, workspace: workspace.id, path: current.path, active: storeComponentView(captureComponentView()),
       tabs: Array.from(openComponents, ([path, view]) => [path, view && storeComponentView(view)]), undo, redo, safeArea,
       libraryView: $("library-view").value, resourceKind: $("resource-kind").value, package: $("package-filter").value, libraryPane, objectPane,
       left: $("workspace").style.getPropertyValue("--library-width"),
@@ -3568,7 +5153,7 @@ function languageResume(project, path) {
   if (!token) return null;
   try {
     const view = JSON.parse(sessionStorage.getItem(languageResumeKey));
-    return view?.active && view.token === token && view.workspace === project.id && view.path === path ? view : null;
+    return view?.active && view.token === token && view.subject === youTrackSubject && view.workspace === project.id && view.path === path ? view : null;
   } catch { return null; }
 }
 
@@ -3603,7 +5188,7 @@ async function restoreLanguageView(view) {
   updatePanelToggles();
   updateBackLink();
   updateDeviceArrows();
-  updateBoardLink();
+  updateWorkspaceLinks();
   renderLibrary();
   renderTree();
   renderInspector();
@@ -3616,21 +5201,33 @@ async function restoreLanguageView(view) {
   history.replaceState(null, "", target);
 }
 
-function updateBoardLink() {
+function updateWorkspaceLinks() {
+  const address = new URL(location.href);
+  for (const [key, value] of Object.entries({ workspace: workspace?.id, path: current?.path, rev: workspace && historicalRevision })) {
+    if (value == null) {
+      if (address.searchParams.has(key)) address.searchParams.delete(key);
+    } else if (address.searchParams.get(key) !== String(value)) address.searchParams.set(key, value);
+  }
+  if (address.href !== location.href) history.replaceState(history.state, "", address);
   if (!workspace) return;
   const query = new URLSearchParams({ workspace: workspace.id });
   if (actors.has("lang")) query.set("lang", locale);
   if (historicalRevision !== null) query.set("rev", historicalRevision);
-  for (const [key, value] of Object.entries({ user: actor, role, package: currentResource()?.packageName, branch: $("branch").value })) {
+  if (!youTrackSession) {
+    if (actor) query.set("user", actor);
+    if (role) query.set("role", role);
+  }
+  for (const [key, value] of Object.entries({ package: currentResource()?.packageName, branch: $("branch").value })) {
     if (value) query.set(key, value);
   }
   $("screen-board").href = "fairy-board.html?" + query;
 }
 
-async function openWorkspace(project, requestedPath, requestedRevision) {
+async function openWorkspace(project, requestedPath, requestedRevision, pendingCatalog) {
   if (!permitLeave()) return;
   setBusy(true);
   try {
+    if (youTrackSession && project.role) role = project.role === "editor" ? "editor" : "viewer";
     workspace = project;
     current = undefined;
     openComponents.clear();
@@ -3643,23 +5240,24 @@ async function openWorkspace(project, requestedPath, requestedRevision) {
     updateBackLink();
     $("canvas-mode").value = role === "viewer" || historicalRevision !== null ? "preview" : "edit";
     retrySave = null;
-    componentCache.clear();
+    componentCache = new Map();
     clearDraft(); undo = []; redo = [];
     $("scene").replaceChildren();
     canvasPresence.refresh();
     $("project-name").textContent = project.name;
+    const candidate = await pendingCatalog;
+    const expectedRevision = historicalRevision ?? project.revision;
+    const prefetched = candidate?.value?.workspaceId === project.id && candidate.value.revision === expectedRevision &&
+      candidate.subject === (youTrackSubject ?? null) ? candidate.value : undefined;
     if (historicalRevision !== null) {
-      catalog = await json(apiPath("/catalog", { rev: historicalRevision }));
+      catalog = prefetched ?? await json(apiPath("/catalog", { rev: historicalRevision }));
       renderCatalogFilters();
-    } else await refreshCatalog(project.revision);
+    } else await refreshCatalog(project.revision, undefined, prefetched);
     $("landing").hidden = true;
     $("workspace").hidden = false;
     canvasPresence.refresh();
     for (const id of ["revision", "versions", "settings", "save", "download", "screen-board"]) $(id).hidden = false;
-    $("save").hidden = role === "viewer";
-    $("add-node").hidden = role === "viewer";
-    $("new-component").hidden = role === "viewer";
-    $("move-tool").hidden = role === "viewer";
+    showWorkspaceControls();
     const trunk = catalog.resources.filter((resource) => resource.kind === "component" && !resource.branch);
     const linked = catalog.resources.find((resource) => resource.kind === "component" && resource.path === requestedPath);
     if (linked?.branch) $("branch").value = linked.branch;
@@ -3670,7 +5268,7 @@ async function openWorkspace(project, requestedPath, requestedRevision) {
       internal: true,
       revision: savedDraft && entry.path === requestedPath ? languageView.active.revision : undefined,
     });
-    else { updateBoardLink(); renderComponentTabs(); }
+    else { updateWorkspaceLinks(); renderComponentTabs(); }
     status(t("Revizyon ", "Revision ") + (historicalRevision ?? workspace.revision) + t(" açıldı.", " opened."));
     await restoreLanguageView(languageView);
   } catch (error) { showStartError(error); }
@@ -3678,27 +5276,106 @@ async function openWorkspace(project, requestedPath, requestedRevision) {
 }
 
 function showStartError(error) {
+  if (error === youTrackProblem) return;
   $("start-error").textContent = error.message || String(error);
   $("start-error").hidden = false;
 }
 
-async function listWorkspaces(fromUrl = false) {
+function showWorkspaceControls() {
+  for (const id of ["save", "add-node", "new-component", "move-tool"]) $(id).hidden = role === "viewer";
+}
+
+function rememberYouTrackSession(session) {
+  youTrackSession = true;
+  youTrackSubject = session.subject;
+  role = session.role === "editor" ? "editor" : "viewer";
+  const address = new URL(location.href);
+  address.searchParams.delete("role");
+  address.searchParams.delete("user");
+  if (address.href !== location.href) history.replaceState(history.state, "", address);
+}
+
+const workspacesUrl = (id) => "/api/workspaces" + (id ? "?" + new URLSearchParams({ workspace: id }) : "");
+
+async function reconnectYouTrack() {
+  const button = $("youtrack-reconnect");
+  if (!youTrackProblem || button.disabled) return;
+  button.disabled = true;
+  const feedback = $("youtrack-session-status");
+  feedback.textContent = t("YouTrack oturumu doğrulanıyor…", "Checking your YouTrack session…");
+  feedback.hidden = false;
+  const id = workspace?.id ?? actors.get("workspace");
   try {
-    const data = await json("/api/workspaces");
+    const response = await api(workspacesUrl(id), { checkYouTrack: true, signal: AbortSignal.timeout(5000) });
+    const data = await response.json();
+    const { youTrack, workspaces } = data;
+    if (!youTrack?.subject || youTrackSubject && youTrack.subject !== youTrackSubject) {
+      throw new Error(t("Devam etmek için Atölye’yi önceki YouTrack hesabınızla açın.", "Open Atölye with your previous YouTrack account to continue."));
+    }
+    const project = workspaces.find((item) => item.id === id);
+    if (id && !project) throw new Error(t("Bu çalışma alanına erişilemiyor.", "This workspace is unavailable."));
+    const previousRole = role;
+    rememberYouTrackSession(youTrack);
+    youTrackProblem = undefined;
+    youTrackGeneration++;
+    $("youtrack-session-notice").hidden = true;
+    feedback.hidden = true;
+    $("start-error").hidden = true;
+    updateActions();
+    if (!current || $("workspace").hidden) {
+      await listWorkspaces(true, data);
+      return;
+    }
+    workspace.role = role;
+    if (role !== previousRole) {
+      showWorkspaceControls();
+      renderTree();
+      renderStates();
+      renderInspector();
+    }
+    canvasPresence.refresh();
+    queueLiveCanvas();
+    void canvasNotes.refresh();
+    void refreshTeamRevision(project.revision);
+    status(t("YouTrack oturumu yeniden bağlandı.", "YouTrack session reconnected."));
+  } catch (error) {
+    if (youTrackProblem) feedback.textContent = error.message || t("YouTrack oturumu doğrulanamadı.", "Could not verify your YouTrack session.");
+    else status(error.message, true);
+  } finally { button.disabled = false; }
+}
+
+async function listWorkspaces(fromUrl = false, recovered) {
+  try {
+    const requested = workspace?.id ?? (fromUrl ? actors.get("workspace") : undefined);
+    const workspaces = recovered ?? json(workspacesUrl(requested));
+    const revision = Number(actors.get("rev"));
+    const pendingCatalog = fromUrl && !recovered && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(requested ?? "") ?
+      api(`/api/workspaces/${requested}/catalog` + (Number.isSafeInteger(revision) && revision > 0 ? `?rev=${revision}` : ""),
+        { speculative: true }).then(async (response) => ({
+        value: await response.json(), subject: response.headers.get("X-Atolye-Subject"),
+      })).catch(() => undefined) : undefined;
+    const data = await workspaces;
+    if (data.youTrack) rememberYouTrackSession(data.youTrack);
+    const canImport = !youTrackSession && role !== "viewer";
+    $("import-folder").hidden = !canImport;
+    $("import-resource").hidden = !canImport;
     nativePublish = Boolean(data.nativePublish);
     nativeLua = Boolean(data.nativeLua);
+    nativeColorSpace = data.nativeColorSpace;
     const cards = data.workspaces.map((project) => projectCard(project.name, t("Revizyon ", "Revision ") + project.revision, () => openWorkspace(project)));
-    if (role !== "viewer" && data.preset && !data.preset.imported && !data.workspaces.some((project) => project.name === data.preset.name)) {
+    if (canImport && data.preset && !data.preset.imported && !data.workspaces.some((project) => project.name === data.preset.name)) {
       cards.unshift(projectCard(data.preset.name, t("FairyGUI kaynağını içe aktar", "Import FairyGUI source"), importPreset));
     }
-    if (!cards.length) cards.push(element("p", "empty-note", t("İlk proje için .fairy dosyasını içeren kaynak klasörünü seç.", "To open your first project, choose the source folder that contains the .fairy file.")));
+    if (!cards.length) cards.push(element("p", "empty-note", canImport
+      ? t("İlk proje için .fairy dosyasını içeren kaynak klasörünü seç.", "To open your first project, choose the source folder that contains the .fairy file.")
+      : t("Erişebildiğiniz bir FairyGUI çalışma alanı bulunamadı.", "No FairyGUI workspaces are available to your account.")));
     $("project-cards").replaceChildren(...cards);
     if (fromUrl) {
-      const linked = data.workspaces.find((project) => project.id === actors.get("workspace"));
-      if (linked) await openWorkspace(linked, actors.get("path"), Number(actors.get("rev")));
+      const linked = data.workspaces.find((project) => project.id === requested);
+      if (linked) await openWorkspace(linked, actors.get("path"), revision, pendingCatalog);
     }
     return data;
-  } catch (error) { showStartError(new Error(t("Yerel Atölye servisine ulaşılamadı. ", "Could not reach the local Studio service. ") + error.message)); }
+  } catch (error) { showStartError(error); }
 }
 
 function projectCard(title, note, action) {
@@ -3845,7 +5522,7 @@ function linkedDraftNotice(count) {
 }
 
 async function applyEdits(path, hash, operations, message, revision = current?.revision ?? workspace.revision, referenceChanges = []) {
-  if (!operations.length || busy || opening || !editable()) return false;
+  if (!operations.length || busy || opening || youTrackProblem || !editable()) return false;
   setBusy(true);
   try {
     const edited = { path, hash, operations };
@@ -3952,6 +5629,7 @@ async function controllerReplayBase(entry, redoing) {
 }
 
 async function replay(redoing) {
+  if (canvasNudge && !(await waitForCanvasNudge())) return;
   if (!workspace || busy || opening || !editable()) return;
   const finishingNumber = finishNumberEdit(true, false);
   if (finishingNumber?.then) await finishingNumber;
@@ -4010,7 +5688,7 @@ async function replay(redoing) {
 }
 
 async function save() {
-  if (!current || busy || opening) return;
+  if (!current || busy || opening || youTrackProblem) return;
   try {
     const owner = current;
     const finishingNumber = finishNumberEdit(true);
@@ -4048,12 +5726,13 @@ function canvasSelection(root) {
   });
 }
 
-function removeSelectedLayers() {
+function removeSelectedLayers(keys = selectedKeys) {
+  if (!current || busy || opening || !editable() || !isCanvasEdit()) return;
   const root = effectiveRoot();
   const display = child(root, "displayList");
   const layers = display?.children ?? [];
   const selected = new Set();
-  for (const key of selectedKeys) {
+  for (const key of keys) {
     const node = findNode(root, key);
     if (!node) continue;
     const parent = findNode(root, key.slice(0, key.lastIndexOf(":")));
@@ -4085,7 +5764,9 @@ function removeSelectedLayers() {
     }
     prepareSet(node.key, "group", visited.has(group) ? null : group ?? null, undefined, false);
   }
-  if (ids.has(root.attrs.mask)) prepareSet(root.key, "mask", null, undefined, false);
+  for (const attribute of ["mask", "hitTest"]) {
+    if (ids.has(root.attrs[attribute])) prepareSet(root.key, attribute, null, undefined, false);
+  }
   for (const parent of [root, ...layers, ...root.children.filter(({ tag }) => tag === "controller" || tag === "transition")]) {
     if (selected.has(parent)) continue;
     for (const ref of parent.children) {
@@ -4245,9 +5926,21 @@ async function changeCanvasGroup(command) {
   }
 }
 
-function canvasLayersAt(event, art) {
+function canvasGroupTarget(groups, key) {
+  const node = groups.pick(key);
+  if (node && !objectLocked(groups.drawableOf(key)?.attrs.id) && !objectLocked(node.attrs.id)) return node;
+}
+
+function canvasGroupLayer(art, layer, groups) {
+  const key = layer?.dataset.fairyKey;
+  const node = canvasGroupTarget(groups, key);
+  return node && (node.key === key ? layer : art.querySelector(`[data-fairy-key="${CSS.escape(node.key)}"]`));
+}
+
+function canvasLayersAt(event, art, groups) {
   const hits = document.elementsFromPoint(event.clientX, event.clientY);
-  return [...new Set(hits.map((hit) => hit.closest("[data-fairy-key]")).filter((group) => group && art.contains(group)))];
+  const layers = hits.map((hit) => hit.closest("[data-fairy-key]")).filter((layer) => layer && art.contains(layer));
+  return [...new Set(layers.map((layer) => canvasGroupLayer(art, layer, groups)).filter(Boolean))];
 }
 
 function toolPoint(event, layer) {
@@ -4294,13 +5987,23 @@ function renderResizeHandles(layer, matrix, extent, origin = [0, 0]) {
   const at = (x, y) => point(origin[0] + extent[0] * (x + 1) / 2, origin[1] + extent[1] * (y + 1) / 2);
   layer.firstElementChild.setAttribute("points", [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, y]) => at(x, y).join(",")).join(" "));
   const edge = 7 / zoom;
+  const art = layer.ownerSVGElement;
+  const view = art.viewBox.baseVal;
+  const clipped = !art.hasAttribute("data-editor-overflow");
+  const width = clipped ? Math.min(edge, view.width) : edge;
+  const height = clipped ? Math.min(edge, view.height) : edge;
+  const gripOrigin = (center, min, span, length) => {
+    const start = center - length / 2;
+    const end = min + span;
+    return clipped && center >= min && center <= end ? Math.max(min, Math.min(start, end - length)) : start;
+  };
   for (const grip of Array.from(layer.children).slice(1)) {
     const [x, y] = grip.dataset.fairyResizeHandle.split(",").map(Number);
     const [left, top] = at(x, y);
-    grip.setAttribute("x", left - edge / 2);
-    grip.setAttribute("y", top - edge / 2);
-    grip.setAttribute("width", edge);
-    grip.setAttribute("height", edge);
+    grip.setAttribute("x", gripOrigin(left, view.x, view.width, width));
+    grip.setAttribute("y", gripOrigin(top, view.y, view.height, height));
+    grip.setAttribute("width", width);
+    grip.setAttribute("height", height);
     const angle = Math.atan2(b * x + d * y, a * x + c * y);
     grip.style.cursor = ["ew", "nwse", "ns", "nesw"][(Math.round(angle * 4 / Math.PI) + 4) % 4] + "-resize";
   }
@@ -4313,7 +6016,7 @@ function paintResizeHandles() {
   const item = selectedKeys.size === 1 && previewResult?.elements.find(({ key }) => key === activeKey);
   const transform = item?.editTransform;
   const group = transform && art?.querySelector(`[data-fairy-key="${CSS.escape(activeKey)}"]`);
-  if (!group || !transform || transform.fixedSize || !moveTool || !isCanvasEdit() || !editable() || busy || opening || timeline ||
+  if (!group || !transform || polygonEdit?.key === activeKey || transform.fixedSize || !moveTool || !isCanvasEdit() || !editable() || busy || opening || timeline ||
       placementTool || handToolActive() || drag?.moved || objectLocked(item.id) || !(item.bounds.width > 0 && item.bounds.height > 0)) {
     previous?.remove();
     return;
@@ -4377,9 +6080,10 @@ async function projectResize(state, geometry) {
     preview.containerSize ?? preview.sourceSize, locked);
   if (!changes.length) return { geometry, root, changes };
   const baseSize = changes.findIndex(({ key, attribute }) => key === item.key && attribute === "size");
-  if (baseSize >= 0 && item.editTransform.pivot !== undefined) {
-    const node = findNode(root, item.key);
-    changes.splice(baseSize, 1, ...numericResizeEdits(node, changes[baseSize].value, undefined, { item, sourceSize: preview.sourceSize }));
+  const node = findNode(root, item.key);
+  if (baseSize >= 0 && item.editTransform.pivot !== undefined && node?.tag !== "group") {
+    const size = geometrySourceValue(node.tag, "size", changes[baseSize].value);
+    changes.splice(baseSize, 1, ...numericResizeEdits(node, size, undefined, { item, sourceSize: preview.sourceSize }));
   }
   const component = { ...owner, root: effectiveRoot(false, changes) };
   // Measure the resized pivot and relations before aligning the stationary handle.
@@ -4401,14 +6105,11 @@ function paintResizePreview(state, preview) {
   state.painted = true;
   const art = $("scene").querySelector(":scope > svg");
   const resized = preview.elements.find(({ key }) => key === state.item.key);
-  if (art) {
-    art.id = "atolye-active-canvas";
-    if (drag === state) {
-      art.append(state.layer);
-      if (resized?.editTransform && state.geometry === state.projection?.geometry) {
-        renderResizeHandles(state.layer, resized.editTransform.matrix, [resized.bounds.width, resized.bounds.height]);
-      } else renderResizeHandles(state.layer, state.item.editTransform.matrix, state.geometry.extent, state.geometry.origin);
-    }
+  if (art && drag === state) {
+    art.append(state.layer);
+    if (resized?.editTransform && state.geometry === state.projection?.geometry) {
+      renderResizeHandles(state.layer, resized.editTransform.matrix, [resized.bounds.width, resized.bounds.height]);
+    } else renderResizeHandles(state.layer, state.item.editTransform.matrix, state.geometry.extent, state.geometry.origin);
   }
   applyZoom();
   restoreCanvasOrigin(state.viewOrigin);
@@ -4466,35 +6167,20 @@ async function commitResize(state) {
   }
 }
 
-function startDrag(event) {
-  if (drag) return;
-  skipCanvasClick = false;
-  if (canvasTool !== "select" || placementTool || handToolActive() || !moveTool || !isCanvasEdit() || busy || opening ||
-      numberEdit || numberCommit || previewRendering || !editable() || !current || !previewResult?.committed || event.button !== 0) return;
-  const grip = event.target.closest?.("[data-fairy-resize-handle]");
-  if (grip && !event.altKey) { startResize(event, grip); return; }
-  if (event.shiftKey) return;
-  let group = event.target.closest?.("[data-fairy-key]");
-  if (activeKey !== "0" && !selectedKeys.has(group?.dataset.fairyKey)) {
-    const art = $("scene").querySelector(":scope > svg");
-    if (art?.contains(event.target)) {
-      group = canvasLayersAt(event, art).find((layer) => selectedKeys.has(layer.dataset.fairyKey)) ?? group;
-    }
-  }
-  const root = effectiveRoot();
-  const node = group ? findNode(root, group.dataset.fairyKey) : null;
-  if (!node) return;
-  const keys = selectedKeys.has(node.key) ? selectedKeys : new Set([node.key]);
-  const nodes = [...keys].map((key) => findNode(root, key)).filter(Boolean);
+function canMoveCanvasObjects() {
+  return !drag && !polygonEdit && canvasTool === "select" && !placementTool && !handToolActive() && moveTool && isCanvasEdit() &&
+    !busy && !opening && !numberEdit && !numberCommit && !previewRendering && editable() && current && previewResult?.committed;
+}
+
+function canvasMoveState(root, keys, group, warnLocked) {
+  const display = child(root, "displayList")?.children ?? [];
+  const nodes = display.filter(({ key }) => keys.has(key));
+  if (!nodes.length) return;
   const locked = (entry) => objectLocked(entry.attrs.id);
   if (nodes.some(locked)) {
-    if (!event.altKey) status(t("Seçimde kilitli öğe var.", "The selection includes a locked item."), true);
+    if (warnLocked) status(t("Seçimde kilitli öğe var.", "The selection includes a locked item."), true);
     return;
   }
-  const layer = group.parentElement;
-  const start = toolPoint(event, layer);
-  if (!start) return;
-  const display = child(root, "displayList")?.children ?? [];
   const movable = new Map();
   function addMover(entry) {
     if (movable.has(entry.key) || locked(entry)) return;
@@ -4504,58 +6190,149 @@ function startDrag(event) {
     }
   }
   for (const entry of nodes) addMover(entry);
+  return { group, root, movable, owner: current, project: workspace, preview: previewResult, frame: renderId };
+}
+
+function startDrag(event) {
+  if (drag) return;
+  skipCanvasClick = false;
+  if (!canMoveCanvasObjects() || event.button !== 0) return;
+  const grip = event.target.closest?.("[data-fairy-resize-handle]");
+  if (grip && !event.altKey) { startResize(event, grip); return; }
+  if (event.shiftKey) return;
+  const art = $("scene").querySelector(":scope > svg");
+  if (!art?.contains(event.target)) return;
+  const root = effectiveRoot();
+  const scope = buildCanvasGroups(root, groupScope);
+  let group = canvasGroupLayer(art, event.target.closest?.("[data-fairy-key]"), scope);
+  if (activeKey !== "0" && !selectedKeys.has(group?.dataset.fairyKey)) {
+    group = canvasLayersAt(event, art, scope).find((layer) => selectedKeys.has(layer.dataset.fairyKey)) ?? group;
+  }
+  const node = group && findNode(root, group.dataset.fairyKey);
+  if (!node) return;
+  const keys = selectedKeys.has(node.key) ? selectedKeys : new Set([node.key]);
+  const state = canvasMoveState(root, keys, group, !event.altKey);
+  if (!state) return;
+  const layer = group.parentElement;
+  const start = toolPoint(event, layer);
+  if (!start) return;
+  const { movable } = state;
   const groups = new Map([...layer.children].filter((entry) => movable.has(entry.dataset?.fairyKey))
     .map((entry) => [entry, entry.getAttribute("transform") || ""]));
   drag = {
-    id: event.pointerId, group, groups, layer, key: node.key, multiple: keys.size > 1, root, movable,
-    owner: current, project: workspace, preview: previewResult, frame: renderId,
+    ...state, id: event.pointerId, groups, layer, key: keys.size === 1 ? node.key : undefined,
     geometry: dragGeometry(groups, layer, previewResult.size), start,
     client: [event.clientX, event.clientY], offset: [0, 0], moved: false,
   };
 }
 
+const nudgeOffsets = new Map([
+  ["ArrowLeft", [-1, 0]], ["ArrowRight", [1, 0]],
+  ["ArrowUp", [0, -1]], ["ArrowDown", [0, 1]],
+]);
+let canvasNudge;
+
+async function waitForCanvasNudge() {
+  const move = canvasNudge;
+  await move.finished;
+  return move.owner === current && move.project === workspace && !document.querySelector("dialog[open]");
+}
+
+function nudgeCanvas(event, offset) {
+  if (canvasLiveView.followedCanvas()) return;
+  const target = event.target;
+  const viewport = $("canvas-viewport");
+  const canvasObject = target.matches?.("#scene [data-fairy-key]");
+  if (target !== document.body && target !== viewport && !canvasObject &&
+      !target.matches?.("#object-tree .row-main[aria-pressed=true]")) return;
+  const sameSelection = ({ owner, project, keys }) => owner === current && project === workspace &&
+    (keys === selectedKeys || (keys.size === selectedKeys.size && [...keys].every((key) => selectedKeys.has(key))));
+  if (canvasNudge && sameSelection(canvasNudge)) {
+    event.preventDefault();
+    canvasNudge.offset = canvasNudge.offset.map((value, axis) => value + offset[axis]);
+    return;
+  }
+  if (!canMoveCanvasObjects()) return;
+  const art = $("scene").querySelector(":scope > svg");
+  if (!art || !previewResult.elements.some(({ key }) => selectedKeys.has(key))) return;
+  event.preventDefault();
+  let state = canvasMoveState(effectiveRoot(), selectedKeys, art, true);
+  if (!state) return;
+  if (canvasObject) viewport.focus({ preventScroll: true });
+  const run = { owner: current, project: workspace, keys: selectedKeys, offset: [0, 0] };
+  canvasNudge = run;
+  run.finished = commitMove({ ...state, offset }).then(async () => {
+    while (run.offset.some(Boolean) && sameSelection(run) && canMoveCanvasObjects() &&
+        !canvasLiveView.followedCanvas() && !document.querySelector("dialog[open]")) {
+      const nextArt = $("scene").querySelector(":scope > svg");
+      if (!nextArt) break;
+      state = canvasMoveState(effectiveRoot(), run.keys, nextArt, true);
+      if (!state) break;
+      const nextOffset = run.offset;
+      run.offset = [0, 0];
+      await commitMove({ ...state, offset: nextOffset });
+    }
+  }).finally(() => {
+    if (canvasNudge === run) canvasNudge = undefined;
+  });
+}
+
 function moveDrag(event) {
   if (drag?.id !== event.pointerId || !drag.resize && !drag.group.isConnected) return;
-  if (!drag.moved && Math.hypot(event.clientX - drag.client[0], event.clientY - drag.client[1]) < 4) return;
-  if (drag.resize) {
-    const { item, layer, start, inverse, direction } = drag;
+  if (!drag.moved && !drag.pendingMove && Math.hypot(event.clientX - drag.client[0], event.clientY - drag.client[1]) < 4) return;
+  const state = drag;
+  state.pendingMove = event;
+  if (state.moveFrame) return;
+  state.moveFrame = requestAnimationFrame(() => {
+    state.moveFrame = 0;
+    if (drag === state) applyDragMove(state);
+  });
+}
+
+function applyDragMove(state, finishing = false) {
+  const event = state.pendingMove;
+  state.pendingMove = null;
+  if (!event || !state.resize && !state.group.isConnected) return;
+  if (state.resize) {
+    const { item, layer, start, inverse, direction } = state;
     const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(inverse);
     const { bounds, editTransform } = item;
     const pivot = editTransform.pivot?.split(",").map(Number);
-    const geometry = resizeFromHandle([bounds.width, bounds.height], direction, [point.x - start.x, point.y - start.y],
+    const resize = item.tag === "group" ? groupResizeFromHandle : resizeFromHandle;
+    const geometry = resize([bounds.width, bounds.height], direction, [point.x - start.x, point.y - start.y],
       !editTransform.fixedHeight && (event.shiftKey || editTransform.aspect), pivot?.length === 2 && pivot.every(Number.isFinite) ? pivot : undefined);
-    if (geometry.extent.every((size, axis) => size === drag.geometry?.extent[axis])) return;
-    drag.geometry = geometry;
-    drag.moved = true;
+    if (geometry.extent.every((size, axis) => size === state.geometry?.extent[axis])) return;
+    state.geometry = geometry;
+    state.moved = true;
     $("canvas-viewport").classList.add("is-resizing-object");
-    renderResizeHandles(layer, editTransform.matrix, drag.geometry.extent, drag.geometry.origin);
-    queueResizePreview(drag);
+    renderResizeHandles(layer, editTransform.matrix, geometry.extent, geometry.origin);
+    if (!finishing) queueResizePreview(state);
     return;
   }
-  if (!drag.moved) {
-    drag.moved = true;
+  if (!state.moved) {
+    state.moved = true;
     skipCanvasClick = true;
     paintResizeHandles();
-    $("canvas-viewport").setPointerCapture(event.pointerId);
-    drag.guideLayer = document.createElementNS(drag.group.namespaceURI, "g");
-    drag.guideLayer.setAttribute("class", "fairy-alignment-guides");
-    drag.guideLayer.setAttribute("aria-hidden", "true");
-    drag.layer.append(drag.guideLayer);
+    if (!finishing) $("canvas-viewport").setPointerCapture(event.pointerId);
+    state.guideLayer = document.createElementNS(state.group.namespaceURI, "g");
+    state.guideLayer.setAttribute("class", "fairy-alignment-guides");
+    state.guideLayer.setAttribute("aria-hidden", "true");
+    state.layer.append(state.guideLayer);
   }
-  const point = toolPoint(event, drag.layer);
+  const point = toolPoint(event, state.layer);
   if (!point) return;
-  const offset = [point.x - drag.start.x, point.y - drag.start.y];
-  const enabled = drag.geometry && !event.altKey && $("alignment-guides").getAttribute("aria-pressed") === "true";
-  const aligned = enabled ? alignmentGuides(drag.geometry.bounds, offset, drag.geometry.targets, 6 / zoom) : { offset, lines: [] };
-  drag.offset = aligned.offset;
-  drag.guideLayer.replaceChildren(...aligned.lines.map((coordinates) => {
-    const line = document.createElementNS(drag.group.namespaceURI, "line");
+  const offset = [point.x - state.start.x, point.y - state.start.y];
+  const enabled = state.geometry && !event.altKey && $("alignment-guides").getAttribute("aria-pressed") === "true";
+  const aligned = enabled ? alignmentGuides(state.geometry.bounds, offset, state.geometry.targets, 6 / zoom) : { offset, lines: [] };
+  state.offset = aligned.offset;
+  state.guideLayer.replaceChildren(...aligned.lines.map((coordinates) => {
+    const line = document.createElementNS(state.group.namespaceURI, "line");
     for (const [index, attribute] of ["x1", "y1", "x2", "y2"].entries()) line.setAttribute(attribute, coordinates[index]);
     line.setAttribute("vector-effect", "non-scaling-stroke");
     return line;
   }));
-  for (const [group, transform] of drag.groups) group.setAttribute("transform", "translate(" + drag.offset.join(" ") + ") " + transform);
-  shareGesture({ keys: [...drag.groups.keys()].map(({ dataset }) => dataset.fairyKey), offset: drag.offset });
+  for (const [group, transform] of state.groups) group.setAttribute("transform", "translate(" + state.offset.join(" ") + ") " + transform);
+  shareGesture({ keys: [...state.groups.keys()].map(({ dataset }) => dataset.fairyKey), offset: state.offset });
 }
 
 function restoreMovedLayers(state) {
@@ -4613,7 +6390,7 @@ async function commitMove(state) {
     const previousRedo = draftRedo;
     let changed = false;
     for (const { key, attribute, value } of changes) changed = prepareSet(key, attribute, value, undefined, false) || changed;
-    if (!state.multiple) selectNode(state.key); else renderInspector();
+    if (state.key) selectNode(state.key); else renderInspector();
     if (changed) {
       const redraw = renderId + 1;
       const drawn = await recordDraft(before);
@@ -4627,12 +6404,12 @@ async function commitMove(state) {
       }
     }
     if (current === owner && (error > .03 || !changes.length)) {
-      status(t("Bağlı öğelerin konumu bıraktığınız noktaya tam taşınamadı.", "Linked items could not be placed exactly at the drop point."), true);
+      status(t("Bağlı öğeler hedef konuma tam taşınamadı.", "Linked items could not be moved to the exact target position."), true);
     }
   } catch (error) {
     if (current === owner) status(error.message, true);
   } finally {
-    restoreMovedLayers(state);
+    if (state.groups) restoreMovedLayers(state);
     if (!drag?.moved && current === owner) shareGesture(null);
   }
 }
@@ -4640,6 +6417,8 @@ async function commitMove(state) {
 function finishDrag(event, cancel = false, redraw = true) {
   if (!drag || event && drag.id !== event.pointerId) return;
   const state = drag;
+  if (state.moveFrame) cancelAnimationFrame(state.moveFrame);
+  if (!cancel && state.pendingMove) applyDragMove(state, true);
   drag = null;
   if (state.resize) {
     cancelAnimationFrame(state.frame);
@@ -4739,6 +6518,7 @@ function showAdd(initialType = "instance", at = null) {
   if (!current || busy || opening || !editable() || !isCanvasEdit()) return;
   const selected = findNode(current.root, activeKey) || current.root;
   const displayList = child(current.root, "displayList");
+  const scope = buildCanvasGroups(current.root, groupScope).group;
   const selectedType = typeOf(selected);
   const sourceParent = selected.tag === "item" && findNode(current.root, selected.key.slice(0, selected.key.lastIndexOf(":")));
   const treeItems = isTreeList(sourceParent) ? treeRows(sourceParent.children.filter((entry) => entry.tag === "item")) : null;
@@ -4764,28 +6544,43 @@ function showAdd(initialType = "instance", at = null) {
   const name = element("input", "field-input");
   name.placeholder = t("Öğe adı", "Item name");
   name.setAttribute("aria-label", t("Öğe adı", "Item name"));
-  if (at) name.value = definitions.find(([key]) => key === initial)?.[1] ?? "";
+  if (at && initial !== "instance") name.value = definitions.find(([key]) => key === initial)?.[1] ?? "";
   const issue = element("p", "error");
   const submit = button(t("Ekle", "Add"), () => {
     const label = name.value.trim();
-    if (!label && !["item", "treeSibling", "treeChild", "action", "transitionItem", "relation"].includes(type.value)) { issue.textContent = t("Öğe için bir ad gir.", "Enter a name for the item."); return; }
+    if (!label && !["instance", "item", "treeSibling", "treeChild", "action", "transitionItem", "relation"].includes(type.value)) { issue.textContent = t("Öğe için bir ad gir.", "Enter a name for the item."); return; }
     const id = newNodeId();
     const add = (container, xml, before) => { $("dialog").close(); structural({ type: "insert", key: container.key, xml, ...(before && { before }) }); };
-    const addDisplay = (xml) => displayList ? add(displayList, xml) : add(current.root, xmlTag("displayList", {}, xml));
-    const common = { id, name: label, xy: at ? at.map((value) => Number(value.toFixed(2))).join(",") : "0,0" };
+    const addDisplay = (xml) => displayList ? add(displayList, xml, scope?.key) : add(current.root, xmlTag("displayList", {}, xml));
+    const common = { id, name: label, xy: at ? at.map((value) => Number(value.toFixed(2))).join(",") : "0,0",
+      ...(scope && { group: scope.attrs.id }) };
     switch (type.value) {
       case "instance":
-      case "image":
-        pickResource(type.value === "instance" ? t("Bileşen şablonu seç", "Choose a component template") : t("Görsel seç", "Choose image"), type.value === "instance" ? "defaultItem" : "icon", "", (address) => {
+      case "image": {
+        const owner = current;
+        const component = type.value === "instance";
+        pickResource(component ? t("Bileşen şablonu seç", "Choose a component template") : t("Görsel seç", "Choose image"), component ? "defaultItem" : "icon", "", async (address) => {
           const resource = resourceFromUrl(address);
-          if (!resource || type.value === "image" && resource.kind !== "image") {
+          if (!resource || resource.kind !== (component ? "component" : "image")) {
             status(t("Paket kütüphanesinden geçerli bir kaynak seç.", "Choose a valid resource from the package library."), true); return;
           }
+          let instanceName = label;
+          if (component && !instanceName) {
+            try {
+              const definition = await loadComponent(resource.path, owner.revision);
+              instanceName = definition.root.attrs.initName?.trim() || resource.name.replace(/\.xml$/i, "");
+            } catch (error) {
+              if (current === owner) status(error.message, true);
+              return;
+            }
+          }
+          if (current !== owner || $("dialog").open || !isCanvasEdit()) return;
           const pkg = catalog.packages.find((item) => item.id === resource.packageId && item.branch === resource.branch) || catalog.packages.find((item) => item.id === resource.packageId);
           const fileName = pkg ? resource.path.slice(pkg.path.lastIndexOf("/") + 1) : resource.name;
-          addDisplay(xmlTag(resource.kind === "component" ? "component" : "image", { ...common, src: resource.id, pkg: resource.packageId, fileName }));
+          addDisplay(xmlTag(resource.kind === "component" ? "component" : "image", { ...common, name: instanceName, src: resource.id, pkg: resource.packageId, fileName }));
         });
         break;
+      }
       case "text":
       case "richtext":
         addDisplay(xmlTag(type.value, { ...common, size: "140,28", fontSize: "20", text: label }));
@@ -4800,11 +6595,12 @@ function showAdd(initialType = "instance", at = null) {
         addDisplay(xmlTag("loader", { ...common, size: "96,96", align: "center", vAlign: "middle", fill: "scale" }));
         break;
       case "loader3d":
-        addDisplay(xmlTag("loader3d", { ...common, size: "160,120", align: "center", vAlign: "middle", fill: "scale" }));
+        addDisplay(xmlTag("loader3D", { ...common, size: "160,120", align: "center", vAlign: "middle", fill: "scale", loop: "true" }));
         break;
       case "list":
       case "tree":
         addDisplay(xmlTag("list", { ...common, size: "260,180", overflow: "scroll", lineGap: "6",
+          ...(catalog.settings?.Common?.listClearOnPublish === true && { autoClearItems: "true" }),
           ...(type.value === "tree" && { treeView: "true" }) }));
         break;
       case "controller":
@@ -5042,7 +6838,7 @@ function renderStates(root = current && effectiveRoot()) {
     previewInteractions.clear();
     if (playSession) {
       stopPreviewSounds();
-      playSession = { ...playSession, token: Symbol(), events: [] };
+      playSession = { ...playSession, token: crypto.randomUUID(), events: [], controllerView: undefined };
     }
     void drawPreview();
   }, "undo", "quiet"));
@@ -5050,9 +6846,10 @@ function renderStates(root = current && effectiveRoot()) {
   restoreFocus?.focus({ preventScroll: true });
 }
 
-function showStrip(kind, refresh = false, transitionName) {
+function showStrip(kind, { refresh = false, transitionName, viewCenter } = {}) {
   if (!current) return;
   const strip = $("preview-strip");
+  if (kind === "safe" && !refresh) viewCenter ??= preserveCanvasZoom();
   const closing = !refresh && stripMode === kind;
   const leavingTimeline = stripMode === "transition" && (closing || kind !== "transition");
   const restoreScene = leavingTimeline && Boolean(timeline);
@@ -5063,9 +6860,11 @@ function showStrip(kind, refresh = false, transitionName) {
     if (restoreScene) drawPreview();
     return;
   }
+  const previousMeasure = kind === "safe" && refresh ? $("safe-area-measure")?.textContent : undefined;
   stripMode = kind;
   strip.replaceChildren();
   if (kind === "safe") {
+    const redraw = () => drawPreview({ viewCenter: preserveCanvasZoom() });
     const mode = options([["device", t("Cihazın güvenli alanı", "Device safe area")], ["off", t("Tam çerçeve", "Full frame")], ["manual", t("Özel kenar payı", "Custom insets")]], safeArea.mode, t("Güvenli alan kaynağı", "Safe area source"));
     const device = $("device").value;
     const supported = catalog.deviceProfiles?.find(({ name }) => name === device)?.orientations?.map(({ orientation }) => orientation) ?? [];
@@ -5093,17 +6892,20 @@ function showStrip(kind, refresh = false, transitionName) {
       input.addEventListener("change", () => {
         safeArea.insets[index] = Math.max(0, Math.min(8192, Number(input.value) || 0));
         input.value = safeArea.insets[index];
-        drawPreview();
+        redraw();
       });
       bounds.append(label);
     }
-    const measure = element("output", "muted");
+    const measure = element("output", "muted", previousMeasure);
     measure.id = "safe-area-measure";
-    mode.addEventListener("change", () => { safeArea.mode = mode.value; bounds.hidden = mode.value !== "manual"; drawPreview(); });
-    orientation.addEventListener("change", () => { safeArea.orientation = orientation.value; drawPreview(); });
-    show.addEventListener("change", () => { safeArea.show = show.checked; drawPreview(); });
+    mode.addEventListener("change", () => { safeArea.mode = mode.value; redraw(); bounds.hidden = mode.value !== "manual"; });
+    orientation.addEventListener("change", () => {
+      safeArea.orientation = orientation.value;
+      redraw();
+    });
+    show.addEventListener("change", () => { safeArea.show = show.checked; redraw(); });
     strip.append(mode, orientation, overlay, bounds, measure);
-    drawPreview();
+    drawPreview({ viewCenter });
   } else if (refreshTimeline(undefined, !refresh || transitionName !== undefined, transitionName)) strip.append(transitionStrip.element);
   strip.hidden = !strip.childElementCount;
 }
@@ -5155,8 +6957,16 @@ async function viewRevision(revision = null) {
 
 async function showSettings() {
   if (!workspace || busy || opening) return;
+  const defaultSpace = nativeColorSpace === "linear" ? "Linear" : "Gamma";
+  const colorSpace = options([["", t("Otomatik", "Automatic") + " · " + defaultSpace], ["gamma", "Gamma"], ["linear", "Linear"]], previewColorSpace ?? "");
+  colorSpace.addEventListener("change", () => {
+    previewColorSpace = colorSpace.value;
+    try { localStorage.setItem(previewColorSpaceKey, previewColorSpace); } catch {}
+    void drawPreview();
+  });
+  const previewField = field(t("Önizleme renk uzayı", "Preview color space"), colorSpace);
   const settings = Object.keys(catalog.settings || {}).filter((name) => catalog.settings[name] && /^[-\w]+$/.test(name));
-  if (!settings.length) { dialog(t("Proje ayarları", "Project settings"), [element("p", "", t("Bu projede içe aktarılan ayar dosyası yok.", "This project has no imported settings files."))]); return; }
+  if (!settings.length) { dialog(t("Proje ayarları", "Project settings"), [previewField]); return; }
   const select = options(settings.map((name) => [name, name + ".json"]), settings[0], t("Ayar dosyası", "Settings file"));
   const code = element("textarea", "code-input");
   code.spellcheck = false;
@@ -5229,7 +7039,7 @@ async function showSettings() {
   select.addEventListener("pointerdown", (event) => {
     if (code.value !== original && !window.confirm(t("Bu dosyada kaydedilmemiş değişiklik var. Başka bir ayar dosyasına geçilsin mi?", "This file has unsaved changes. Switch to another settings file?"))) event.preventDefault();
   });
-  dialog(t("FairyGUI proje ayarları", "FairyGUI project settings"), [select, fontField, code, errorText, commit]);
+  dialog(t("FairyGUI proje ayarları", "FairyGUI project settings"), [previewField, select, fontField, code, errorText, commit]);
   await read();
 }
 
@@ -5311,6 +7121,7 @@ $("projects").addEventListener("click", () => {
   stopPlay();
   pauseTimeline({ clearPreview: true, reset: true });
   workspace = undefined; current = undefined; clearDraft(); openComponents.clear(); ++openId; ++renderId;
+  updateWorkspaceLinks();
   renderComponentTabs();
   renderStates();
   $("workspace").hidden = true;
@@ -5351,11 +7162,13 @@ $("library-view").addEventListener("change", () => {
 });
 $("device").addEventListener("change", () => {
   updateDeviceArrows();
-  if (stripMode === "safe") showStrip("safe", true); else drawPreview();
+  const viewCenter = preserveCanvasZoom();
+  if (stripMode === "safe") showStrip("safe", { refresh: true, viewCenter });
+  else drawPreview({ viewCenter });
 });
 $("device-prev").addEventListener("click", () => stepDevice(-1));
 $("device-next").addEventListener("click", () => stepDevice(1));
-$("branch").addEventListener("change", () => { updateBoardLink(); renderLibrary(); drawPreview(); });
+$("branch").addEventListener("change", () => { updateWorkspaceLinks(); renderLibrary(); drawPreview(); });
 $("save").addEventListener("click", save);
 $("settings").addEventListener("click", showSettings);
 $("versions").addEventListener("click", showHistory);
@@ -5396,7 +7209,11 @@ $("canvas-rail").addEventListener("keydown", (event) => {
     : (index + (["ArrowUp", "ArrowLeft"].includes(event.key) ? -1 : 1) + controls.length) % controls.length;
   controls[next].focus();
 });
+// The first click can select the upper layer before double-click opens the target.
+let doubleClickSelection;
 $("canvas-viewport").addEventListener("click", (event) => {
+  if (event.detail < 2) doubleClickSelection = undefined;
+  if (event.target.closest(".canvas-note-marker")) return;
   if (skipCanvasClick && event.detail) {
     skipCanvasClick = false;
     event.preventDefault();
@@ -5406,8 +7223,18 @@ $("canvas-viewport").addEventListener("click", (event) => {
   if (busy || opening || !current || !isCanvasEdit() || handToolActive() || event.button !== 0) return;
   const art = $("scene").querySelector(":scope > svg");
   if (!placementTool) {
-    if (!event.altKey || canvasTool !== "select" || !art?.contains(event.target)) return;
-    const keys = canvasLayersAt(event, art).map((layer) => layer.dataset.fairyKey);
+    if (canvasTool !== "select" || !art?.contains(event.target)) return;
+    const groups = buildCanvasGroups(canvasGroupRoot(), groupScope);
+    if (!event.altKey) {
+      const top = event.target.closest("[data-fairy-key]");
+      if (event.detail === 1 && !event.shiftKey && activeKey !== "0" && selectedKeys.size === 1 &&
+          top && groups.pick(top.dataset.fairyKey)?.key !== activeKey) {
+        const selected = canvasLayersAt(event, art, groups).find((layer) => layer.dataset.fairyKey === activeKey);
+        if (selected) doubleClickSelection = { top, selected };
+      }
+      return;
+    }
+    const keys = canvasLayersAt(event, art, groups).map((layer) => layer.dataset.fairyKey);
     if (!keys.length) return;
     const index = keys.indexOf(activeKey);
     const next = keys[index < 0 ? Math.min(1, keys.length - 1) : (index + 1) % keys.length];
@@ -5426,18 +7253,65 @@ $("canvas-viewport").addEventListener("click", (event) => {
   updateActions();
   showAdd(tool, [point.x, point.y]);
 }, true);
+$("canvas-viewport").addEventListener("dblclick", (event) => {
+  const pair = doubleClickSelection;
+  doubleClickSelection = undefined;
+  if (busy || opening || !current || !isCanvasEdit() || canvasTool !== "select" ||
+      placementTool || handToolActive() || event.altKey || event.shiftKey || event.button !== 0 ||
+      event.target.closest(".canvas-note-marker, [data-fairy-resize-handle], .fairy-live-stage")) return;
+  const root = canvasGroupRoot();
+  const groups = buildCanvasGroups(root, groupScope);
+  const top = event.target.closest("[data-fairy-key]");
+  if (polygonEdit || top && openPolygonEditor(findNode(root, top.dataset.fairyKey))) {
+    if (polygonEdit && !top && !event.target.closest("[data-polygon-vertex]")) closePolygonEditor();
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
+  if (pair && top === pair.top && canvasLayersAt(event, top.ownerSVGElement, groups).includes(pair.selected)) {
+    const key = pair.selected.dataset.fairyKey;
+    const node = findNode(root, key);
+    const resource = node && referenceResource(root, node);
+    if (node?.tag === "group" || resource?.kind === "image" || resource?.kind === "component" && resource.path !== current.path) {
+      event.preventDefault();
+      event.stopPropagation();
+      selectNode(key);
+      void openReference(key);
+      return;
+    }
+  }
+  if (groupScope && !groups.pick(top?.dataset.fairyKey) && leaveGroup()) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
 const sharedViewHasFocus = (event) => canvasLiveView.followedCanvas() &&
   event.target?.closest?.("[data-fairy-live-panel], .fairy-live-stage, .fairy-live-select-popup");
 window.addEventListener("keydown", (event) => {
   if (sharedViewHasFocus(event) || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey ||
-      !current || busy || opening || document.querySelector("dialog[open]") ||
+      !current || opening || document.querySelector("dialog[open]") ||
       event.target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
+  if (polygonEdit && ["Escape", "Delete"].includes(event.key)) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.repeat) return;
+    if (event.key === "Escape") closePolygonEditor();
+    else polygonOperation({ type: "remove" });
+    return;
+  }
+  const offset = nudgeOffsets.get(event.key);
+  if (offset) {
+    if (isCanvasEdit() && !playSession) nudgeCanvas(event, event.shiftKey ? offset.map((axis) => axis * 10) : offset);
+    return;
+  }
   const key = event.key.toLowerCase();
   if (key === "q" || key === "e") {
+    if (busy && !canvasNudge) return;
     event.preventDefault();
     stepDevice(key === "q" ? -1 : 1);
     return;
   }
+  if (busy) return;
   const guide = $("shortcut-guide");
   if (key === '"' || (key === "escape" && !guide.hidden)) {
     if (event.repeat) return;
@@ -5445,13 +7319,24 @@ window.addEventListener("keydown", (event) => {
     $("workspace").toggleAttribute("data-shortcut-hints", !guide.hidden);
     return;
   }
-  if (!isCanvasEdit() || playSession || event.repeat) return;
-  if (key === "delete" && editable()) {
+  if (!isCanvasEdit() || playSession) return;
+  if (event.repeat) return;
+  if (key === "escape" && !placementTool && !drag && leaveGroup()) {
+    event.preventDefault();
+  } else if (key === "delete" && editable()) {
     event.preventDefault();
     removeSelectedLayers();
   } else if (key === "enter" && activeKey !== "0" && selectedKeys.size === 1) {
     const control = event.target?.closest?.("button, a[href], [role=button]");
-    if (control && (control.dataset.key ?? control.dataset.fairyKey) !== activeKey) return;
+    if (control && control.dataset.key !== activeKey && control.dataset.fairyKey !== activeKey) {
+      if (!control.dataset.fairyKey) return;
+      const root = canvasGroupRoot();
+      const groups = buildCanvasGroups(root, groupScope);
+      const layer = groups.pick(control.dataset.fairyKey);
+      const focusedRow = layer && (layer.tag === "list" || isTreeList(layer)) &&
+        findNode(root, activeKey)?.tag === "item" && groups.drawableOf(activeKey) === layer;
+      if (layer?.key !== activeKey && !focusedRow) return;
+    }
     event.preventDefault();
     event.stopPropagation();
     void openReference(activeKey);
@@ -5481,13 +7366,14 @@ $("revision").addEventListener("click", () => viewRevision());
 $("undo").addEventListener("click", () => replay(false));
 $("redo").addEventListener("click", () => replay(true));
 $("fit").addEventListener("click", fitCanvas);
+$("group-scope-back").addEventListener("click", leaveGroup);
 $("component-back").addEventListener("click", async () => {
   const parents = parentComponents.slice();
   const parent = parents.pop();
   if (!parent || !await openComponent(parent.path)) return;
   parentComponents = parents;
   updateBackLink();
-  selectNode(parent.key);
+  selectHierarchyNode(parent.key);
 });
 $("canvas-mode").addEventListener("change", () => {
   finishNumberEdit(false, false);
@@ -5503,16 +7389,28 @@ $("canvas-mode").addEventListener("change", () => {
   drawPreview();
 });
 $("play-mode").addEventListener("click", async () => {
-  if (!current || busy || opening) return;
+  if (!current || busy || opening || playStartRequest === openId) return;
   pauseTimeline({ clearPreview: true });
   if (playSession) stopPlay();
   else {
     const owner = current;
-    const finishingNumber = finishNumberEdit(true, false);
-    if (finishingNumber?.then) await finishingNumber;
-    if (owner !== current || busy || opening || playSession) return;
-    finishDrag(null, true);
-    playSession = { mode: $("canvas-mode").value, pages, token: Symbol(), events: [], sounds: new Set() };
+    const request = openId;
+    const canStart = () => owner === current && request === openId && !busy && !opening && !playSession;
+    playStartRequest = request;
+    try {
+      const finishingNumber = finishNumberEdit(true, false);
+      if (finishingNumber?.then) await finishingNumber;
+      if (!canStart()) return;
+      finishDrag(null, true);
+      // Resolve queued page actions in Edit before creating a separate Play session.
+      while (controllerChangeOwner === owner && controllerChanges.length) {
+        const painted = await drawPreview();
+        if (!canStart() || (!painted && !previewRendering && controllerChanges.length)) return;
+      }
+      playSession = { mode: $("canvas-mode").value, pages, controllerView, token: crypto.randomUUID(), events: [], sounds: new Set() };
+    } finally {
+      if (playStartRequest === request) playStartRequest = undefined;
+    }
     previewInteractions.clear();
     $("canvas-mode").value = "preview";
     paintPlay();
@@ -5524,7 +7422,7 @@ $("play-mode").addEventListener("click", async () => {
 $("scene").addEventListener("pointerdown", (event) => {
   if (!playSession || event.button !== 0 || event.isPrimary === false) return;
   const target = event.target.closest?.("[data-fairy-play-key], [data-fairy-scroll-draggable]");
-  if (target) playGestures.set(event.pointerId, !target.hasAttribute("data-fairy-button-template"));
+  if (target || event.target.closest?.(previewSoundTarget)) playGestures.set(event.pointerId, !target?.hasAttribute("data-fairy-button-template"));
 }, true);
 for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, (event) => {
   if (playGestures.delete(event.pointerId)) queuePlaybackFrame();
@@ -5538,7 +7436,8 @@ window.addEventListener("keyup", (event) => {
   if (playGestures.delete(event.key)) queuePlaybackFrame();
 });
 window.addEventListener("blur", () => {
-  for (const origin of livePlayPresses.keys()) releaseLivePlayPress(origin, true);
+  dismissPreviewTooltip($("scene"));
+  for (const [origin, press] of livePlayPresses) if (!press.suppressClick) releaseLivePlayPress(origin, true);
   if (playGestures.size) { playGestures.clear(); queuePlaybackFrame(); }
 });
 $("move-tool").addEventListener("click", () => {
@@ -5553,6 +7452,19 @@ $("alignment-guides").addEventListener("click", (event) => {
 for (const [type, action] of [["pointerdown", startDrag], ["pointermove", moveDrag], ["pointerup", finishDrag], ["pointercancel", (event) => finishDrag(event, true)], ["lostpointercapture", (event) => finishDrag(event, true)]]) {
   $("canvas-viewport").addEventListener(type, action);
 }
+$("canvas-viewport").addEventListener("pointerdown", startPolygonDrag, true);
+$("canvas-viewport").addEventListener("pointermove", movePolygonDrag, true);
+$("canvas-viewport").addEventListener("pointerup", finishPolygonDrag, true);
+for (const event of ["pointercancel", "lostpointercapture"]) {
+  $("canvas-viewport").addEventListener(event, (pointer) => finishPolygonDrag(pointer, true), true);
+}
+$("canvas-viewport").addEventListener("contextmenu", polygonContextMenu, true);
+$("canvas-viewport").addEventListener("click", (event) => {
+  if (polygonEdit && !placementTool && !handToolActive() && !event.target.closest(".canvas-note-marker")) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
 $("canvas-viewport").addEventListener("click", (event) => {
   if (event.button !== 0 || event.defaultPrevented || !current || !isCanvasEdit() || canvasTool !== "select" || activeKey === "0") return;
   if (!event.target.closest("[data-fairy-key], .canvas-note-marker, [data-fairy-resize-handle]")) selectNode("0");
@@ -5678,7 +7590,13 @@ window.addEventListener("atolye:open-component", (event) => {
 window.addEventListener("beforeunload", (event) => {
   if (hasOpenDrafts() && !languageSwitching) { event.preventDefault(); event.returnValue = ""; }
 });
-window.addEventListener("pointerdown", () => $("canvas-viewport").removeAttribute("data-keyboard-focus"), true);
+window.addEventListener("pointerdown", (event) => {
+  $("canvas-viewport").removeAttribute("data-keyboard-focus");
+  if (playSession && event.button === 0 && event.isPrimary !== false && !canvasLiveView.followedCanvas()) {
+    const stage = $("scene").firstElementChild;
+    if (stage && !stage.contains(event.target)) dismissPreviewPopup(stage);
+  }
+}, true);
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || !numberEdit) return;
   event.preventDefault();
@@ -5704,15 +7622,16 @@ window.addEventListener("keydown", (event) => {
   replay(key === "y" || event.shiftKey);
 });
 new ResizeObserver(() => {
-  if (previewFit && current) fitCanvas();
+  if (previewFit && current && !drag?.resize) fitCanvas();
   else {
+    refreshPreviewClips($("scene").firstElementChild);
     canvasNotes.position();
     canvasPresence.position();
   }
 }).observe($("canvas-viewport"));
 let refreshingTeamRevision = false;
 let teamRevisionNotice;
-const canRefreshTeam = () => workspace && !document.hidden && !busy && !opening && !drag && !numberEdit && !numberCommit &&
+const canRefreshTeam = () => !youTrackProblem && workspace && !document.hidden && !busy && !opening && !drag && !numberEdit && !numberCommit &&
   !playGestures.size && historicalRevision === null;
 const teamDraftOpen = () => hasOpenDrafts() || document.querySelector("dialog[open]");
 
@@ -5736,19 +7655,24 @@ async function refreshTeamRevision(revision) {
     canvasPresence.refresh();
     status(t("Ekip revizyonu · R", "Team revision · R") + workspace.revision);
   } catch {
-    if (workspace?.id === owner.id) status(t("Ekip revizyonu açılamadı.", "Could not open the team revision."), true);
+    if (!youTrackProblem && workspace?.id === owner.id) status(t("Ekip revizyonu açılamadı.", "Could not open the team revision."), true);
   } finally { refreshingTeamRevision = false; }
 }
 
 window.setInterval(async () => {
   if (!canRefreshTeam()) return;
   const id = workspace.id;
-  if (!document.querySelector("dialog[open]")) void canvasNotes.refresh();
+  if (!document.querySelector("dialog[open]")) {
+    void canvasNotes.refresh();
+    if (canvasLiveView.followedCanvas()) void canvasLiveView.refreshNotes();
+  }
   try {
-    const { workspaces } = await json("/api/workspaces");
+    const { workspaces } = await json(workspacesUrl(id));
     if (workspace?.id === id) void refreshTeamRevision(workspaces.find((item) => item.id === id)?.revision);
-  } catch { if (workspace?.id === id) status(t("Ortak servis şu anda yanıt vermiyor.", "The shared service is not responding."), true); }
+  } catch { if (!youTrackProblem && workspace?.id === id) status(t("Ortak servis şu anda yanıt vermiyor.", "The shared service is not responding."), true); }
 }, 4500);
 
+$("youtrack-reconnect").addEventListener("click", reconnectYouTrack);
+window.addEventListener("focus", reconnectYouTrack);
 initLanguage(switchLanguage);
 listWorkspaces(true);

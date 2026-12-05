@@ -112,11 +112,13 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
   let blob;
   let previewUrl;
   let replacement;
+  let trimmedSlice;
   let retry;
   let closed = false;
   let busy = false;
   let loading = true;
   let zoom = "fit";
+  let guideDrag;
   const initialRequest = new AbortController();
 
   const dialog = element("dialog", "fairy-image-dialog");
@@ -136,6 +138,14 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
   const guides = element("span", "fairy-image-guides");
   guides.hidden = true;
   guides.setAttribute("aria-hidden", "true");
+  const guideLines = ["left", "top", "right", "bottom"].map((edge, index) => {
+    const line = element("span", "fairy-image-guide");
+    line.dataset.axis = index % 2 === 0 ? "x" : "y";
+    line.dataset.edge = edge;
+    line.addEventListener("pointerdown", (event) => startGuideDrag(event, index));
+    return line;
+  });
+  guides.append(...guideLines);
   art.append(guides);
   const notice = element("p", "fairy-image-notice", t("Görsel yükleniyor…", "Loading image…"));
   content.append(art, notice);
@@ -258,11 +268,54 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     return mode.inputs.find((field) => field.checked)?.value ?? "none";
   }
 
+  function setSliceFields(grid) {
+    sliceFields.forEach((field, index) => { field.value = grid?.[index] ?? ""; });
+  }
+
+  function sliceGrid() {
+    return sliceFields.map((field) => field.valueAsNumber);
+  }
+
+  function guidePosition(event, axis) {
+    const box = art.getBoundingClientRect();
+    return axis === 0 ? (event.clientX - box.left) * image.width / box.width
+      : (event.clientY - box.top) * image.height / box.height;
+  }
+
+  function startGuideDrag(event, edge) {
+    if (event.button !== 0 || guideDrag || form.disabled || guides.hidden) return;
+    const [x, y, w, h] = sliceGrid();
+    const bounds = [x, y, x + w, y + h];
+    const offset = bounds[edge] - guidePosition(event, edge % 2);
+    if (!Number.isFinite(offset)) return;
+    event.preventDefault();
+    art.setPointerCapture(event.pointerId);
+    guideDrag = { pointerId: event.pointerId, edge, bounds, offset };
+  }
+
+  art.addEventListener("pointermove", (event) => {
+    if (guideDrag?.pointerId !== event.pointerId || form.disabled || guides.hidden) return;
+    const { edge, bounds, offset } = guideDrag;
+    const axis = edge % 2;
+    const coordinate = Math.round(guidePosition(event, axis) + offset);
+    if (!Number.isFinite(coordinate)) return;
+    const limit = axis === 0 ? image.width : image.height;
+    const next = bounds.slice();
+    next[edge] = edge < 2 ? Math.max(0, Math.min(bounds[edge + 2] - 1, coordinate))
+      : Math.max(bounds[edge - 2] + 1, Math.min(limit, coordinate));
+    setSliceFields([next[0], next[1], next[2] - next[0], next[3] - next[1]]);
+    update();
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) art.addEventListener(type, ({ pointerId }) => {
+    if (guideDrag?.pointerId === pointerId) guideDrag = undefined;
+  });
+
   function settings() {
     const scaling = scale();
     return {
       scale: scaling,
-      grid: scaling === "9grid" ? sliceFields.map((field) => field.valueAsNumber) : null,
+      grid: scaling === "9grid" ? sliceGrid() : null,
+      trimmedSlice: scaling === "9grid" ? undefined : trimmedSlice,
       gridTile: scaling === "9grid" ? tileFields.reduce((mask, { bit, input }) => input.checked ? mask | bit : mask, 0) : 0,
       smoothing: smoothing.checked, qualityOption: qualityOption.value,
       quality: qualityOption.value === "custom" ? quality.valueAsNumber : 80,
@@ -288,20 +341,21 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     art.style.width = Math.round(image.width * ratio) + "px";
     art.style.height = Math.round(image.height * ratio) + "px";
     image.node.style.imageRendering = smoothing.checked ? "auto" : "pixelated";
-    const [x, y, w, h] = sliceFields.map((field) => field.valueAsNumber);
-    const shown = scale() === "9grid" && [x, y, w, h].every(Number.isFinite) &&
+    const [x, y, w, h] = sliceGrid();
+    const shown = scale() === "9grid" && [x, y, w, h].every(Number.isInteger) &&
       x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= image.width && y + h <= image.height;
     guides.hidden = !shown;
     if (shown) {
-      guides.style.left = (x / image.width * 100) + "%";
-      guides.style.top = (y / image.height * 100) + "%";
-      guides.style.width = (w / image.width * 100) + "%";
-      guides.style.height = (h / image.height * 100) + "%";
+      guideLines[0].style.left = (x / image.width * 100) + "%";
+      guideLines[1].style.top = (y / image.height * 100) + "%";
+      guideLines[2].style.left = ((x + w) / image.width * 100) + "%";
+      guideLines[3].style.top = ((y + h) / image.height * 100) + "%";
     }
   }
 
   function update() {
     form.disabled = !info || readOnly || busy || loading;
+    guides.classList.toggle("editable", !form.disabled);
     importing.disabled = !info?.file.mime || readOnly || busy || loading;
     cut.disabled = info?.file.mime !== "image/png" || !image || !blob || readOnly || busy || loading;
     save.disabled = apply.disabled = busy || loading || !dirty();
@@ -321,9 +375,10 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
 
   function syncFields(metadata) {
     info = metadata;
+    trimmedSlice = undefined;
     const state = info.settings;
     for (const field of mode.inputs) field.checked = field.value === state.scale;
-    sliceFields.forEach((field, index) => { field.value = state.grid?.[index] ?? ""; });
+    setSliceFields(state.grid);
     for (const { bit, input } of tileFields) input.checked = Boolean(state.gridTile & bit);
     smoothing.checked = state.smoothing;
     const qualitySelect = select(qualityChoices, state.qualityOption);
@@ -381,9 +436,10 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
       ));
     }
     if (!withinImagePreviewLimit(...dimensions)) throw new Error(t("Yeni görsel önizleme boyutu sınırını aşıyor.", "The replacement image exceeds the preview size limit."));
-    if (!await loadPreview(data.type === info.file.mime ? data : data.slice(0, data.size, info.file.mime))) return;
+    if (!await loadPreview(data.type === info.file.mime ? data : data.slice(0, data.size, info.file.mime))) return false;
     replacement = blob;
     say(t("Görsel kaydedilmeye hazır.", "The image is ready to save."));
+    return true;
   }
 
   async function crop() {
@@ -414,12 +470,14 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
       next.getContext("2d").drawImage(canvas, ...bounds, 0, 0, bounds[2], bounds[3]);
       const data = await new Promise((resolve) => next.toBlob(resolve, "image/png"));
       if (!data) throw new Error(t("Kırpılan PNG oluşturulamadı.", "Could not create the trimmed PNG."));
-      const grid = scale() === "9grid" ? settings().grid : null;
-      await stage(data);
-      if (grid) {
-        const nextGrid = adjustedSlice(grid, bounds);
-        sliceFields.forEach((field, index) => { field.value = nextGrid?.[index] ?? ""; });
-        if (!nextGrid) say(t("Kırpılan görsel için dilim alanını yeniden girin.", "Enter a new slice rectangle for the trimmed image."));
+      const grid = sliceGrid();
+      if (!await stage(data)) return;
+      if (grid.every(Number.isSafeInteger)) {
+        trimmedSlice = adjustedSlice(grid, bounds);
+        setSliceFields(trimmedSlice);
+        if (!trimmedSlice && scale() === "9grid") {
+          say(t("Kırpılan görsel için dilim alanını yeniden girin.", "Enter a new slice rectangle for the trimmed image."));
+        }
       }
     } catch (error) {
       say(error.message, true);
@@ -498,7 +556,12 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     if (!file || importing.disabled) return;
     busy = true;
     update();
-    try { await stage(file); } catch (error) { say(error.message, true); }
+    try {
+      if (await stage(file)) {
+        if (trimmedSlice !== undefined && scale() !== "9grid") setSliceFields(info.settings.grid);
+        trimmedSlice = undefined;
+      }
+    } catch (error) { say(error.message, true); }
     finally { busy = false; update(); }
   });
   form.addEventListener("input", update);

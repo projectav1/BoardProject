@@ -1,6 +1,40 @@
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const returnTime = 300;
-const scrollCommandTime = 300;
+// FairyGUI Editor Test uses a half-second tween for programmatic scrolling.
+const scrollCommandTime = .5;
+const f32 = Math.fround;
+
+export function scrollScreenScale(node) {
+  const matrix = node.getScreenCTM();
+  return [matrix && Math.hypot(matrix.a, matrix.b) || 1, matrix && Math.hypot(matrix.c, matrix.d) || 1];
+}
+
+export function encodeScrollWheel(svg, event) {
+  if (event.ctrlKey || event.metaKey) return;
+  const mode = event.deltaMode;
+  const delta = [event.deltaX, event.deltaY];
+  if (!delta.every(Number.isFinite) || !delta.some(Boolean)) return;
+  const page = mode === 2;
+  const scale = scrollScreenScale(svg);
+  return {
+    delta: delta.map((value, axis) => clamp(page ? value : value * (mode === 1 ? 16 : 1) / scale[axis], -4096, 4096)),
+    page,
+    shift: Boolean(event.shiftKey),
+  };
+}
+
+export function dispatchScrollWheel(svg, key, { delta, page, shift }) {
+  if (!svg) return;
+  const { CSS, WheelEvent } = svg.ownerDocument.defaultView;
+  const pane = svg.querySelector(`[data-fairy-scroll-key="${CSS.escape(key)}"]`);
+  if (!pane?.getClientRects().length) return;
+  const scale = scrollScreenScale(svg);
+  pane.dispatchEvent(new WheelEvent("wheel", {
+    deltaX: page ? delta[0] : delta[0] * scale[0],
+    deltaY: page ? delta[1] : delta[1] * scale[1],
+    deltaMode: page ? 2 : 0, shiftKey: shift, bubbles: true, cancelable: true,
+  }));
+}
 
 export function scrollMotionOptions(flags, settings = {}) {
   const effect = (on, off, fallback) => Boolean(flags & on) ||
@@ -11,6 +45,11 @@ export function scrollMotionOptions(flags, settings = {}) {
     inertia: !(flags & 256),
     pageMode: Boolean(flags & 8),
     snap: Boolean(flags & 2),
+    displayInDemand: Boolean(flags & 4),
+    floating: Boolean(flags & 1024),
+    barOnLeft: Boolean(flags & 1),
+    maskDisabled: Boolean(flags & 512),
+    dontClipMargin: Boolean(flags & 2048),
   };
 }
 
@@ -23,7 +62,7 @@ export function alignScrollPage(target, extent, limit, threshold, start, release
   if (target > limit) page = Math.ceil(limit / extent);
   else if (target - page * extent > available * fraction) page++;
   const initialPage = Math.floor(start / extent);
-  if (Math.abs(Math.floor(released / extent) - initialPage) <= 1) {
+  if (released !== undefined && Math.abs(Math.floor(released / extent) - initialPage) <= 1) {
     page = clamp(page, initialPage - 1, initialPage + 1);
   }
   return clamp(page * extent, 0, limit);
@@ -67,45 +106,74 @@ export function listItemScrollPosition(position, viewport, limit, rect, pageMode
   return target;
 }
 
-function motionTracks(pane, from, hold, time, cancelled) {
-  const elapsedFrames = Math.max(0, (time - hold.lastTime) * .06 - 1);
+export function scrollRefreshGeometry(axis, position, extent, length, limit) {
+  const before = -position[axis];
+  const after = position[axis] - limit[axis];
+  const start = limit[axis] > 0 ? length[axis] - position[axis] :
+    Math.max(extent[axis] - position[axis], extent[axis] - length[axis]);
+  return [
+    before > 0 ? { start: 0, size: before } : null,
+    after > 0 ? { start, size: limit[axis] > 0 ? after : extent[axis] - start } : null,
+  ];
+}
+
+function motionTracks(pane, from, drag, time, cancelled, start) {
+  const elapsedFrames = Math.max(0, (time - drag.lastTime) * .06 - 1);
   const outside = from.some((value, axis) => value < 0 || value > pane.limit[axis]);
   const durations = [returnTime, returnTime];
   let target = from.map((value, axis) => {
     if (outside) return clamp(value, 0, pane.limit[axis]);
     if (cancelled || !pane.inertia || !pane.axes[axis]) return value;
-    const velocity = hold.velocity[axis] * (elapsedFrames > 1 ? .833 ** elapsedFrames : 1);
-    const scale = hold.scale[axis] * (hold.touch ? pane.touchStageScale() : 1);
+    const velocity = drag.velocity[axis] * (elapsedFrames > 1 ? .833 ** elapsedFrames : 1);
+    const scale = drag.scale[axis] * (drag.touch ? pane.touchStageScale() : 1);
     const speed = Math.abs(velocity * scale);
-    const threshold = pane.pageMode || !hold.touch ? 500 : 1000;
+    const threshold = pane.pageMode || !drag.touch ? 500 : 1000;
     const gain = clamp((speed - threshold) / threshold, 0, 1) ** 2;
     if (!gain) return value;
     const seconds = Math.log(60 / (speed * gain)) / Math.log(pane.deceleration) / 60;
     durations[axis] = Math.max(returnTime, seconds * 1000);
     return value + Math.trunc(velocity * gain * seconds * .4);
   });
-  if (!outside) target = pane.align(target, hold.initial, from);
+  if (!outside) target = pane.align(target, drag.initial, from);
   return target.map((value, axis) => {
     const to = pane.bounce ? value : clamp(value, 0, pane.limit[axis]);
-    return { from: from[axis], to, start: time, duration: durations[axis] };
+    return { from: from[axis], to, start, duration: durations[axis] };
   });
 }
 
-export function createScrollPlayback(mount) {
+export function createScrollPlayback(mount, unity = false) {
   const window = mount.ownerDocument.defaultView;
   let panes = new Map();
+  let bars = new Map();
   const motions = new Map();
-  let hold;
+  let hold, remote, localBar;
   let frame = 0;
   let cancelClick;
 
-  function stopMotion(key) {
-    const stopped = motions.delete(key);
-    if (stopped && !motions.size && frame) {
+  function stopMotion(key, finishCommand = false) {
+    const motion = motions.get(key);
+    if (!motion) return false;
+    motions.delete(key);
+    if (finishCommand && motion.destination) panes.get(key)?.move(motion.destination, false);
+    if (!motions.size && frame) {
       window.cancelAnimationFrame(frame);
       frame = 0;
     }
-    return stopped;
+    return true;
+  }
+
+  function animateTo(key, position) {
+    const pane = panes.get(key);
+    if (!pane || !window?.requestAnimationFrame) return false;
+    const destination = position.map((value, axis) => Math.trunc(clamp(value, 0, pane.limit[axis])));
+    if (destination.every((value, axis) => value === pane.position[axis])) {
+      stopMotion(key);
+      return true;
+    }
+    motions.set(key, { origin: pane.position.slice(), destination, at: window.performance.now(), elapsed: 0 });
+    pane.move(pane.position, false);
+    if (!frame) frame = window.requestAnimationFrame(drawMotion);
+    return true;
   }
 
   function blockClick() {
@@ -125,10 +193,25 @@ export function createScrollPlayback(mount) {
 
   function drawMotion(time) {
     frame = 0;
-    for (const [key, tracks] of motions) {
+    for (const [key, motion] of motions) {
       const pane = panes.get(key);
       if (!pane?.viewport.isConnected) { motions.delete(key); continue; }
-      const position = tracks.map((track, axis) => {
+      if (motion.destination) {
+        motion.elapsed = f32(motion.elapsed + f32(Math.max(0, time - motion.at) / 1000));
+        motion.at = time;
+        const done = motion.elapsed >= scrollCommandTime;
+        const shifted = f32(f32(motion.elapsed / scrollCommandTime) - 1);
+        const eased = f32(f32(f32(shifted * shifted) * shifted) + 1);
+        const position = done ? motion.destination : motion.origin.map((from, axis) => {
+          const delta = f32(motion.destination[axis] - from);
+          return clamp(f32(from + Math.trunc(f32(delta * eased))), 0, pane.limit[axis]);
+        });
+        if (done) motions.delete(key);
+        pane.move(position, false);
+        if (done) pane.idle();
+        continue;
+      }
+      const position = motion.tracks.map((track, axis) => {
         if (track.from === track.to) return track.to;
         const phase = clamp((time - track.start) / track.duration, 0, 1);
         let value = phase === 1 ? track.to : track.from + Math.trunc((track.to - track.from) * (1 - (1 - phase) ** 3));
@@ -142,7 +225,7 @@ export function createScrollPlayback(mount) {
         } else if (phase === 1) track.from = track.to;
         return value;
       });
-      const done = tracks.every((track) => track.from === track.to);
+      const done = motion.tracks.every((track) => track.from === track.to);
       if (done) motions.delete(key);
       pane.move(position);
       if (done) pane.idle();
@@ -152,42 +235,57 @@ export function createScrollPlayback(mount) {
 
   function release(event, cancelled = false, discard = false) {
     if (!hold || (event && event.pointerId !== hold.id)) return;
+    const screen = event && [event.clientX, event.clientY];
+    finishHold(event?.timeStamp ?? window.performance.now(), cancelled, discard, screen?.every(Number.isFinite) ? screen : null);
+  }
+
+  function finishHold(time, cancelled, discard, screen) {
     const ended = hold;
     hold = undefined;
-    ended.listeners.abort();
-    const pane = panes.get(ended.key);
-    pane?.viewport.removeAttribute("data-fairy-scroll-dragging");
-    if (mount.hasPointerCapture?.(ended.id)) mount.releasePointerCapture(ended.id);
-    if (!pane || discard) return;
-    const now = event?.timeStamp ?? window.performance.now();
-    const tracks = motionTracks(pane, pane.position, ended, now, cancelled);
-    if (tracks.some(({ from, to }) => from !== to)) {
-      motions.set(ended.key, tracks);
-      if (!frame) frame = window.requestAnimationFrame(drawMotion);
-    } else pane.idle();
+    ended.listeners?.abort();
+    const order = new Set();
+    // FairyGUI releases the hit ancestry before the remaining captured panes.
+    const hit = !discard && screen && mount.ownerDocument.elementFromPoint?.(...screen);
+    for (let node = hit && mount.contains(hit) ? hit : null; node && node !== mount; node = node.parentNode) {
+      const key = node.getAttribute?.("data-fairy-scroll-gesture");
+      if (ended.drags.has(key)) order.add(key);
+    }
+    for (const key of ended.drags.keys()) order.add(key);
+    if (ended.captured && mount.hasPointerCapture?.(ended.id)) mount.releasePointerCapture(ended.id);
+    const start = ended.listeners ? time : window.performance.now();
+    for (const key of order) {
+      const pane = panes.get(key);
+      if (!pane) continue;
+      pane.viewport.removeAttribute("data-fairy-scroll-dragging");
+      const drag = ended.drags.get(key);
+      if (discard || !drag.dragging && !drag.interrupted) continue;
+      const tracks = motionTracks(pane, pane.position, drag, time, cancelled, start);
+      if (tracks.some(({ from, to }) => from !== to)) {
+        motions.set(key, { tracks });
+        if (!frame) frame = window.requestAnimationFrame(drawMotion);
+      } else pane.idle();
+    }
   }
 
   function local(viewport, x, y) {
     const matrix = viewport.getScreenCTM();
     if (!matrix) return null;
     const m = matrix.inverse();
-    const point = [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f];
+    const point = [f32(m.a * x + m.c * y + m.e), f32(m.b * x + m.d * y + m.f)];
     return point.every(Number.isFinite) ? { point, scale: [Math.hypot(matrix.a, matrix.b), Math.hypot(matrix.c, matrix.d)] } : null;
   }
 
   function begin(pane, event) {
-    if (panes.get(pane.key) !== pane || event.defaultPrevented || event.button !== 0 || event.isPrimary === false ||
+    if (panes.get(pane.key) !== pane || localBar || event.isTrusted === false || event.defaultPrevented || event.button !== 0 || event.isPrimary === false ||
         event.target.closest?.("input, textarea, select, [contenteditable], [role=slider], [data-fairy-scrollbar]")) return;
+    cancelRemote();
     if (!hold) {
       const listeners = new AbortController();
-      hold = {
-        id: event.pointerId, touch: event.pointerType === "touch", listeners, candidates: [],
-        screenStart: [event.clientX, event.clientY], lastTime: event.timeStamp, velocity: [0, 0],
-      };
+      startHold(event.pointerId, event.pointerType === "touch", [event.clientX, event.clientY], event.timeStamp, listeners);
       const options = { capture: true, signal: listeners.signal };
       window.addEventListener("pointermove", move, options);
       window.addEventListener("pointerup", release, options);
-      window.addEventListener("pointercancel", (pointer) => release(pointer, true), options);
+      window.addEventListener("pointercancel", release, options);
       window.addEventListener("blur", (blur) => {
         if (blur.target === window) release(null, true);
       }, options);
@@ -195,66 +293,160 @@ export function createScrollPlayback(mount) {
         if (pointer.target === mount) release(pointer, true);
       }, options);
     }
-    if (hold.id !== event.pointerId) return;
-    hold.candidates.push(pane.key);
-    if (hold.key === undefined && stopMotion(pane.key)) {
-      pin(pane, hold.screenStart);
-      blockClick();
+    if (hold.id === event.pointerId) addCandidate(pane);
+  }
+
+  function startHold(id, touch, screenStart, time, listeners) {
+    hold = { id, touch, listeners, screenStart, time, drags: new Map(), axisFlags: 0 };
+  }
+
+  function addCandidate(pane) {
+    if (hold.drags.has(pane.key)) return;
+    const coords = local(pane.viewport, ...hold.screenStart);
+    if (!coords) return;
+    const interrupted = stopMotion(pane.key, true);
+    hold.drags.set(pane.key, {
+      origin: coords.point, last: coords.point, scale: coords.scale, initial: pane.position.slice(),
+      velocity: [0, 0], lastTime: hold.time, touch: hold.touch, interrupted,
+    });
+    if (interrupted && !hold.consumed) {
+      hold.consumed = true;
+      if (hold.listeners) blockClick();
     }
   }
 
-  function pin(pane, point) {
-    const coords = local(pane.viewport, ...point);
-    if (!coords) return false;
-    hold.key = pane.key;
-    hold.initial = pane.position.slice();
-    hold.origin = hold.last = coords.point;
-    hold.scale = coords.scale;
-    return true;
+  function crossedThreshold(gesture, pane, drag, point) {
+    const [x, y] = point.map((value, axis) => Math.abs(f32(value - drag.origin[axis])));
+    const threshold = drag.touch ? pane.touchSensitivity : 8;
+    const [horizontal, vertical] = pane.axes;
+    const flags = (horizontal ? 1 : 0) | (vertical ? 2 : 0);
+    gesture.axisFlags |= flags;
+    if (horizontal && vertical) return Math.max(x, y) >= threshold;
+    return horizontal ? x >= threshold && (!(gesture.axisFlags & 2) || x >= y)
+      : y >= threshold && (!(gesture.axisFlags & 1) || y >= x);
   }
 
   function move(event) {
-    if (event.pointerId !== hold?.id) return;
-    if (!hold.dragging) {
-      const candidates = hold.candidates.map((key) => panes.get(key)).filter((pane) => pane?.viewport.isConnected);
-      const competing = [0, 1].map((axis) => candidates.some((pane) => pane.axes[axis]));
-      const chosen = candidates.find((pane) => {
-        const start = local(pane.viewport, ...hold.screenStart);
-        const now = local(pane.viewport, event.clientX, event.clientY);
-        if (!start || !now) return false;
-        const distances = now.point.map((point, axis) => Math.abs(point - start.point[axis]));
-        const threshold = hold.touch ? pane.touchSensitivity : 8;
-        return pane.axes.some((eligible, axis) => eligible && distances[axis] >= threshold &&
-          (pane.axes[1 - axis] || !competing[1 - axis] || distances[axis] >= distances[1 - axis]));
-      });
-      if (!chosen || !pin(chosen, hold.screenStart)) return;
-      stopMotion(chosen.key);
-      try { mount.setPointerCapture(event.pointerId); }
-      catch { release(null, true); return; }
-      hold.dragging = true;
-      chosen.viewport.setAttribute("data-fairy-scroll-dragging", "");
-      blockClick();
+    if (event.pointerId === hold?.id && moveHold([event.clientX, event.clientY], event.timeStamp)) event.preventDefault();
+  }
+
+  function moveHold(screen, time) {
+    const gesture = hold;
+    let moved = false;
+    for (const [key, drag] of gesture.drags) {
+      if (hold !== gesture) break;
+      if (gesture.owner !== undefined && gesture.owner !== key) continue;
+      const pane = panes.get(key);
+      const coords = pane?.viewport.isConnected && local(pane.viewport, ...screen);
+      if (!coords) continue;
+      if (!drag.dragging) {
+        if (!crossedThreshold(gesture, pane, drag, coords.point)) continue;
+        stopMotion(key);
+        if (gesture.listeners && !gesture.captured) {
+          try { mount.setPointerCapture(gesture.id); }
+          catch { release(null, true); return moved; }
+          gesture.captured = true;
+        }
+        if (!gesture.consumed && gesture.listeners) blockClick();
+        if (unity) gesture.owner = key;
+        drag.dragging = gesture.consumed = true;
+        pane.viewport.setAttribute("data-fairy-scroll-dragging", "");
+      }
+      movePane(pane, drag, coords, time);
+      moved = true;
     }
-    const pane = panes.get(hold.key);
-    const coords = pane && local(pane.viewport, event.clientX, event.clientY);
-    if (!coords) return;
-    event.preventDefault();
-    const step = Math.max(1 / 60, (event.timeStamp - hold.lastTime) / 1000);
+    return moved;
+  }
+
+  function movePane(pane, drag, coords, time) {
+    const step = Math.max(1 / 60, (time - drag.lastTime) / 1000);
     const frames = step * 60 - 1;
     const blend = Math.min(1, step * 10);
     const position = coords.point.map((point, axis) => {
       if (!pane.axes[axis]) return pane.position[axis];
       const decay = frames > 1 ? .833 ** frames : 1;
-      hold.velocity[axis] = hold.velocity[axis] * decay * (1 - blend) - (point - hold.last[axis]) / step * blend;
-      const moved = Math.trunc(hold.initial[axis] + hold.origin[axis] - point);
+      drag.velocity[axis] = drag.velocity[axis] * decay * (1 - blend) - (point - drag.last[axis]) / step * blend;
+      const travel = -f32(f32(point - f32(drag.initial[axis])) - drag.origin[axis]);
+      const moved = unity ? Math.trunc(travel) : travel;
       const edge = clamp(moved, 0, pane.limit[axis]);
       if (!pane.bounce) return edge;
-      return edge + Math.trunc(clamp((moved - edge) / 2, -pane.extent[axis] / 2, pane.extent[axis] / 2));
+      if (pane.pullLimits) {
+        const [header, footer] = pane.pullLimits;
+        return f32(edge + Math.trunc(clamp(f32(moved - edge) / 2, -footer[axis], header[axis])));
+      }
+      const overshoot = clamp(f32(moved - edge), -pane.extent[axis], pane.extent[axis]);
+      return f32(edge + Math.trunc(overshoot / 2));
     });
-    hold.scale = coords.scale;
-    hold.last = coords.point;
-    hold.lastTime = event.timeStamp;
+    drag.scale = coords.scale;
+    drag.last = coords.point;
+    drag.lastTime = time;
     pane.move(position);
+  }
+
+  function scrollPoint([x, y]) {
+    const m = mount.firstElementChild?.getScreenCTM();
+    const point = m && [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f];
+    return point?.every(Number.isFinite) ? point : null;
+  }
+
+  function closeRemote(cancelled, discard = false) {
+    if (!remote) return false;
+    const ended = remote;
+    remote = undefined;
+    window.clearTimeout(ended.timeout);
+    const content = hold?.id === ended;
+    const consumed = !content || Boolean(hold.consumed);
+    if (content) finishHold(ended.elapsed, cancelled, discard, !cancelled && scrollPoint(ended.point));
+    return consumed;
+  }
+
+  function cancelRemote(discard = false) {
+    return closeRemote(true, discard);
+  }
+
+  function relay(key, origin, { id, phase, samples, touch }) {
+    if (phase === "start") {
+      if (remote || hold || localBar) return false;
+      const point = scrollPoint(samples[0]);
+      if (!point) return false;
+      const bar = bars.get(key);
+      const pane = panes.get(key);
+      const next = { id, key, origin, elapsed: 0, point: samples[0] };
+      if (bar?.node.isConnected) {
+        const grab = bar.grab(point);
+        if (!Number.isFinite(grab)) return false;
+        next.grab = grab;
+      } else if (pane?.viewport.isConnected && pane.viewport.hasAttribute("data-fairy-scroll-gesture")) {
+        startHold(next, touch, point, 0);
+        for (let node = pane.viewport; node && node !== mount; node = node.parentNode) {
+          const candidate = panes.get(node.getAttribute?.("data-fairy-scroll-gesture"));
+          if (candidate?.viewport === node) addCandidate(candidate);
+        }
+        if (!hold.drags.size) { hold = undefined; return false; }
+      } else return false;
+      remote = next;
+    } else {
+      if (remote?.id !== id || remote.origin !== origin || remote.key !== key) return false;
+      if (phase === "cancel") return cancelRemote();
+      const bar = bars.get(key);
+      for (const [index, [x, y, time]] of samples.entries()) {
+        if (time < remote.elapsed) continue;
+        const moved = x !== remote.point[0] || y !== remote.point[1];
+        const terminal = phase === "end" && index === samples.length - 1;
+        if (moved || !terminal) {
+          const point = scrollPoint([x, y]);
+          if (!point) return cancelRemote();
+          if (hold?.id === remote) moveHold(point, time);
+          else bar?.move?.(point, remote.grab);
+          remote.point = [x, y];
+        }
+        remote.elapsed = time;
+      }
+      if (phase === "end") return closeRemote(false);
+    }
+    window.clearTimeout(remote.timeout);
+    remote.timeout = window.setTimeout(cancelRemote, 3000);
+    return hold?.id === remote ? Boolean(hold.consumed) : true;
   }
 
   return {
@@ -263,35 +455,63 @@ export function createScrollPlayback(mount) {
       pane.viewport.addEventListener("pointerdown", (event) => begin(pane, event));
     },
     stopMotion,
-    animateTo(key, position) {
-      const pane = panes.get(key);
-      if (!pane || !window?.requestAnimationFrame) return false;
-      const start = window.performance.now();
-      motions.set(key, position.map((to, axis) => ({ from: pane.position[axis], to, start, duration: scrollCommandTime })));
-      if (!frame) frame = window.requestAnimationFrame(drawMotion);
-      return true;
+    animateTo,
+    destination: (key) => motions.get(key)?.destination,
+    moving(key) {
+      const drag = hold?.drags.get(key);
+      return drag?.dragging || drag?.interrupted || motions.has(key);
     },
-    moving: (key) => hold?.key === key || motions.has(key),
-    commit(next) {
+    relay, cancelRemote,
+    claimBar(node) { cancelRemote(); localBar = node; },
+    releaseBar(node) { if (localBar === node) localBar = undefined; },
+    commit(next, nextBars = new Map()) {
       const before = panes;
       panes = next;
-      for (const key of new Set([hold?.key, ...motions.keys()])) {
-        if (key === undefined) continue;
-        const pane = panes.get(key);
-        if (pane && before.has(key)) {
-          pane.move(before.get(key).position, false);
-          if (hold?.key === key && hold.dragging) pane.viewport.setAttribute("data-fairy-scroll-dragging", "");
-        } else {
-          stopMotion(key);
-          if (hold?.key === key) release(null, true, true);
+      bars = nextBars;
+      if (!localBar?.isConnected) localBar = undefined;
+      for (const key of before.keys()) if (!panes.has(key)) stopMotion(key);
+      if (hold) {
+        for (const key of hold.drags.keys()) {
+          if (panes.get(key)?.viewport.hasAttribute("data-fairy-scroll-gesture")) continue;
+          before.get(key)?.viewport.removeAttribute("data-fairy-scroll-dragging");
+          hold.drags.delete(key);
+          if (hold.owner === key) hold.owner = undefined;
         }
+        if (!hold.drags.size) {
+          if (hold.id === remote) cancelRemote(true);
+          else release(null, true, true);
+        }
+      }
+      if (remote && !hold && !bars.has(remote.key)) cancelRemote(true);
+      for (const [key, pane] of panes) {
+        const previous = before.get(key);
+        const binding = pane.pageBinding;
+        const older = previous?.pageBinding;
+        const sameBinding = binding && older?.controller === binding.controller && older.axis === binding.axis;
+        const dragging = hold?.drags.get(key)?.dragging;
+        const newPage = sameBinding && binding.id !== older.id;
+        const resized = sameBinding && (previous.extent[binding.axis] !== pane.extent[binding.axis] ||
+          previous.limit[binding.axis] !== pane.limit[binding.axis]);
+        if (newPage && !dragging && window?.requestAnimationFrame) {
+          const target = pane.position.slice();
+          pane.move(previous.position.map((value, axis) => clamp(value, 0, pane.limit[axis])), false);
+          animateTo(key, target);
+        } else if (newPage || resized || ((binding || older) && !sameBinding)) {
+          stopMotion(key);
+        } else if (previous && (sameBinding || hold?.drags.has(key) || motions.has(key))) {
+          pane.move(previous.position, false);
+        }
+        if (dragging) pane.viewport.setAttribute("data-fairy-scroll-dragging", "");
+        if (binding) pane.observe();
       }
     },
     dispose() {
-      release(null, true, true);
+      cancelRemote(true);
+      if (hold) release(null, true, true);
       cancelClick?.abort();
       for (const key of motions.keys()) stopMotion(key);
       panes.clear();
+      bars.clear();
     },
   };
 }

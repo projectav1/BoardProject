@@ -1,0 +1,287 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { applyXmlOperations, parseXml } from "../lib/fairy-project.mjs";
+import { geometrySourceValue } from "../widgets/studio/fairy-fields.mjs";
+import { movePositions, solveCanvasMove } from "../widgets/studio/fairy-positions.mjs";
+import { isTreeList } from "../widgets/studio/fairy-tree.mjs";
+
+const source = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+const inspectorRemovalCode = section("    const removeLabel = branch?.length > 1 ?", "    if (treeItem) {");
+const keyboardCode = [
+  section("const child = (node, name)", "function prepareSet("),
+  section("function prepareSet(", "function clearDraft("),
+  section("function escapeXml(", "function assetUrl("),
+  section("async function stepDevice(", "function renderCatalogFilters("),
+  section("function removeSelectedLayers(", "function selectedCanvasLayout("),
+  section("function canMoveCanvasObjects(", "function moveDrag("),
+  section("function restoreMovedLayers(", "const newNodeId"),
+  section("async function replay(", "async function save("),
+  section("const sharedViewHasFocus =", '$("new-component").addEventListener('),
+  section('window.addEventListener("keydown", (event) => {\n  if (sharedViewHasFocus(event)) return;', 'new ResizeObserver(() => {\n  if (previewFit'),
+  `function inspectorRemoval(source, branch, layer) {
+    const actions = { append: (action) => action.click() };
+    ${inspectorRemovalCode}
+  }`,
+].join("\n");
+
+function keyboardFixture() {
+  const base = `<component size="100,100" mask="group" hitTest="group"><displayList>
+    <group id="group" xy="5,5"/>
+    <graph id="member" group="group" xy="20,30" pivot=".5,.5" anchor="true">
+      <gearXY controller="mode" pages="0,1" values="20,30|40,50"/>
+      <relation target="group" sidePair="left-left"/>
+    </graph>
+    <graph id="locked" group="group" xy="60,60"/>
+    <graph id="sibling" xy="70,80"/>
+  </displayList>
+  <relation target="group" sidePair="width-width"/>
+  <controller name="mode" pages="0,First,1,Second"><action type="change_page" objectId="group"/></controller>
+  <transition name="fade"><item target="group" type="Alpha" value="0"/></transition>
+  </component>`;
+  const root = parseXml(base);
+  const entries = (tree) => tree.children[0].children;
+  const [group, member, locked, sibling] = entries(root);
+  const controllers = [{ name: "mode", selected: "1" }];
+  const positions = (tree) => entries(tree).map((node) => {
+    const gear = node.children.find(({ tag }) => tag === "gearXY");
+    const [x, y] = (gear?.attrs.values.split("|")[1] ?? node.attrs.xy).split(",").map(Number);
+    return { key: node.key, bounds: { x, y } };
+  });
+  const body = {}, focusCalls = [];
+  const viewport = { focus: (options) => focusCalls.push(options) };
+  const art = { isConnected: true };
+  const listeners = [], deviceSteps = [];
+  const device = { options: [0, 1, 2], selectedIndex: 1, dispatchEvent: () => deviceSteps.push(device.selectedIndex - 1) };
+  const state = {
+    current: { root }, workspace: {}, previewFit: true, renderId: 0, moveTool: true, canvasTool: "select",
+    drag: null, busy: false, opening: false, numberEdit: undefined, numberCommit: undefined, previewRendering: false,
+    playSession: false, placementTool: undefined, polygonEdit: undefined, dialogOpen: false, editing: true, following: false, activeKey: group.key,
+    draft: new Map(), inserts: new Map(), draftUndo: [], draftRedo: [], selectedKeys: new Set([group.key, sibling.key]),
+    previewResult: { committed: true, elements: positions(root), size: [100, 100], sourceSize: [100, 100], controllers },
+    window: { addEventListener: (type, listener) => { if (type === "keydown") listeners.push(listener); } },
+    document: { body, querySelector: () => state.dialogOpen },
+    $: (id) => ({ device, "canvas-viewport": viewport, scene: { querySelector: () => art }, "shortcut-guide": { hidden: true }, dialog: { close() {} } })[id],
+    canvasLiveView: { followedCanvas: () => state.following },
+    t: (_tr, en) => en, status: () => {}, editable: () => true, isCanvasEdit: () => state.editing,
+    handToolActive: () => state.canvasTool === "hand", objectLocked: (id) => id === locked.attrs.id,
+    Event, geometrySourceValue, movePositions, solveCanvasMove, element: () => ({}),
+    setBusy: (busy) => { state.busy = busy; },
+    structuredClone, isTreeList, refreshControllerTree: () => {}, paintResizeHandles: () => {},
+    button: (_label, click) => ({ click }), dialog: (_label, [, confirm]) => confirm.click(),
+    titleOf: (node) => node.attrs.id,
+    renderPreview: async ({ component }) => ({ elements: positions(component.root) }),
+    catalog: {}, assetUrl: () => {}, canvasLayoutOptions: () => ({}), shareGesture: () => {}, renderInspector: () => {},
+    finishNumberEdit: () => {},
+    updateDraft: async () => {
+      state.renderId++;
+      state.previewResult.elements = positions(state.effectiveRoot());
+      return true;
+    },
+  };
+  runInNewContext(keyboardCode, state);
+
+  async function keypress(key, target = viewport, flags = {}) {
+    const event = { key, target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...flags };
+    for (const listener of listeners) listener(event);
+    await new Promise(setImmediate);
+    return event.defaultPrevented;
+  }
+  async function releaseDrag(offset) {
+    const move = state.canvasMoveState(state.effectiveRoot(), state.selectedKeys, art, true);
+    state.drag = { ...move, id: 1, moved: true, groups: new Map(), offset };
+    state.finishDrag({ pointerId: 1 });
+    await new Promise(setImmediate);
+  }
+  const xml = () => entries(state.effectiveRoot());
+  const savedXml = () => applyXmlOperations(base, state.pendingOperations());
+  return { state, keypress, releaseDrag, group, member, locked, sibling, deviceSteps, focusCalls, base, xml, savedXml };
+}
+
+test("canvas arrows move the selected group and sibling in one undoable step", async () => {
+  const { state, keypress, member, xml, savedXml } = keyboardFixture();
+  const pointer = keyboardFixture();
+  assert.equal(await keypress("ArrowRight"), true);
+  await pointer.releaseDrag([1, 0]);
+  assert.equal(savedXml(), pointer.savedXml());
+  const [group, moved, locked, sibling] = xml();
+  assert.equal(group.attrs.xy, "6,5");
+  assert.equal(sibling.attrs.xy, "71,80");
+  assert.deepEqual(moved.attrs, member.attrs);
+  assert.equal(moved.children[0].attrs.values, "20,30|41,50");
+  assert.equal(locked.attrs.xy, "60,60");
+  assert.equal(state.draftUndo.length, 1);
+
+  assert.equal(await keypress("z", undefined, { ctrlKey: true }), true);
+  assert.equal(state.draft.size, 0);
+  assert.equal(await keypress("z", undefined, { ctrlKey: true, shiftKey: true }), true);
+  assert.equal(xml()[1].children[0].attrs.values, "20,30|41,50");
+});
+
+test("arrow shortcuts leave text entry, toolbar focus, and device navigation available", async () => {
+  const { state, keypress, locked, deviceSteps, xml } = keyboardFixture();
+  const input = { closest: (selector) => selector.includes("input") };
+  assert.equal(await keypress("ArrowUp", input), false);
+  assert.equal(await keypress("ArrowDown", { matches: () => false }), false);
+  assert.equal(await keypress("ArrowUp", undefined, { altKey: true }), true);
+  assert.deepEqual(deviceSteps, [-1]);
+  for (const mode of ["playSession", "following", "dialogOpen"]) {
+    state[mode] = true;
+    assert.equal(await keypress("ArrowLeft"), false);
+    state[mode] = false;
+  }
+  state.selectedKeys.add(locked.key);
+  assert.equal(await keypress("ArrowDown"), true);
+  assert.equal(state.draft.size, 0);
+  state.selectedKeys.delete(locked.key);
+  const row = { matches: (selector) => selector === "#object-tree .row-main[aria-pressed=true]" };
+  assert.equal(await keypress("ArrowDown", row), true);
+  assert.equal(xml()[0].attrs.xy, "5,6");
+  assert.equal(await keypress("ArrowUp", row, { shiftKey: true }), true);
+  assert.equal(xml()[0].attrs.xy, "5,-4");
+});
+
+test("canvas arrows keep focus and preserve input during move measurement and redraw", async () => {
+  const { state, keypress, focusCalls, xml } = keyboardFixture();
+  const measurement = Promise.withResolvers();
+  const redraw = Promise.withResolvers();
+  const render = state.renderPreview;
+  const update = state.updateDraft;
+  state.renderPreview = async (options) => {
+    await measurement.promise;
+    return render(options);
+  };
+  state.updateDraft = async () => {
+    state.previewRendering = true;
+    await redraw.promise;
+    state.previewRendering = false;
+    return update();
+  };
+
+  const canvasObject = { matches: (selector) => selector === "#scene [data-fairy-key]" };
+  assert.equal(await keypress("ArrowRight", canvasObject), true);
+  assert.equal(focusCalls.length, 1);
+  assert.equal(focusCalls[0].preventScroll, true);
+  assert.equal(state.busy, true);
+  assert.equal(await keypress("ArrowRight", undefined, { repeat: true }), true);
+  assert.equal(await keypress("ArrowDown"), true);
+  measurement.resolve();
+  await new Promise(setImmediate);
+  assert.equal(state.previewRendering, true);
+  state.selectedKeys = new Set(state.selectedKeys);
+  assert.equal(await keypress("ArrowLeft"), true);
+  assert.equal(await keypress("ArrowDown"), true);
+  redraw.resolve();
+  await new Promise(setImmediate);
+
+  assert.deepEqual(xml().map(({ attrs }) => attrs.xy), ["6,7", "20,30", "60,60", "71,82"]);
+  assert.equal(xml()[1].children[0].attrs.values, "20,30|41,52");
+  assert.equal(state.draftUndo.length, 2);
+});
+
+test("queued canvas arrows stay with their original selection", async () => {
+  const { state, keypress, group, xml } = keyboardFixture();
+  const redraw = Promise.withResolvers();
+  const update = state.updateDraft;
+  state.updateDraft = async () => {
+    state.previewRendering = true;
+    await redraw.promise;
+    state.previewRendering = false;
+    return update();
+  };
+
+  assert.equal(await keypress("ArrowRight"), true);
+  assert.equal(await keypress("ArrowDown"), true);
+  state.selectedKeys = new Set([group.key]);
+  redraw.resolve();
+  await new Promise(setImmediate);
+
+  assert.equal(xml()[0].attrs.xy, "6,5");
+  assert.equal(xml()[3].attrs.xy, "71,80");
+  assert.equal(state.draftUndo.length, 1);
+});
+
+test("canvas arrows finish updating the draft before the keyboard switches devices", async () => {
+  const { state, keypress, deviceSteps, xml } = keyboardFixture();
+  const redraw = Promise.withResolvers();
+  const update = state.updateDraft;
+  state.updateDraft = async () => {
+    state.previewRendering = true;
+    await redraw.promise;
+    state.previewRendering = false;
+    return update();
+  };
+
+  assert.equal(await keypress("ArrowRight"), true);
+  assert.equal(await keypress("ArrowDown"), true);
+  assert.equal(await keypress("q"), true);
+  assert.deepEqual(deviceSteps, []);
+  redraw.resolve();
+  await new Promise(setImmediate);
+
+  assert.equal(xml()[0].attrs.xy, "6,6");
+  assert.deepEqual(deviceSteps, [-1]);
+});
+
+test("undo pressed during canvas move measurement undoes the pending move", async () => {
+  const { state, keypress, xml } = keyboardFixture();
+  const measurement = Promise.withResolvers();
+  const render = state.renderPreview;
+  state.renderPreview = async (options) => {
+    await measurement.promise;
+    return render(options);
+  };
+
+  assert.equal(await keypress("ArrowRight"), true);
+  assert.equal(state.busy, true);
+  assert.equal(await keypress("z", undefined, { ctrlKey: true }), true);
+  measurement.resolve();
+  await new Promise(setImmediate);
+
+  assert.equal(xml()[0].attrs.xy, "5,5");
+  assert.equal(state.draftUndo.length, 0);
+  assert.equal(state.draftRedo.length, 1);
+});
+
+test("a one-axis move preserves the other axis in both xy and GearXY", () => {
+  const root = parseXml(`<component size="100,100"><displayList>
+    <graph xy="15,20.1234"/>
+    <graph xy="10,20"><gearXY controller="mode" pages="0,1" values="10,20|15,20.1234"/></graph>
+  </displayList></component>`);
+  const [base, geared] = root.children[0].children;
+  const controllers = [{ name: "mode", selected: "1" }];
+  assert.equal(movePositions(root, base, [1, 0], controllers, [100, 100])[0].value, "16,20.1234");
+  assert.equal(movePositions(root, geared, [1, 0], controllers, [100, 100])[0].value, "10,20|16,20.1234");
+});
+
+test("inspector and keyboard layer deletion save the same references as one undoable edit", async () => {
+  const inspector = keyboardFixture();
+  const keyboard = keyboardFixture();
+  const saveXml = ({ base, state }) => applyXmlOperations(base, state.pendingOperations());
+  inspector.state.inspectorRemoval(inspector.group, null, true);
+  keyboard.state.selectedKeys = new Set([keyboard.group.key]);
+  assert.equal(await keyboard.keypress("Delete"), true);
+
+  const saved = saveXml(inspector);
+  assert.equal(saved, saveXml(keyboard));
+  const root = parseXml(saved);
+  assert.equal(root.attrs.mask, undefined);
+  assert.equal(root.attrs.hitTest, undefined);
+  assert.equal(root.children.some(({ tag }) => tag === "relation"), false);
+  const [display, controller, transition] = root.children;
+  assert.deepEqual(display.children.map(({ attrs }) => attrs.id), ["member", "locked", "sibling"]);
+  assert.equal(display.children.every(({ attrs }) => attrs.group === undefined), true);
+  assert.deepEqual(display.children[0].children.map(({ tag }) => tag), ["gearXY"]);
+  assert.equal(controller.children.length, 0);
+  assert.equal(transition.children.length, 0);
+
+  for (const fixture of [inspector, keyboard]) {
+    assert.equal(fixture.state.draftUndo.length, 1);
+    assert.equal(await fixture.keypress("z", undefined, { ctrlKey: true }), true);
+    assert.equal(saveXml(fixture), fixture.base);
+    assert.equal(await fixture.keypress("z", undefined, { ctrlKey: true, shiftKey: true }), true);
+    assert.equal(saveXml(fixture), saved);
+  }
+});

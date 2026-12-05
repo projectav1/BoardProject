@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#1c1c1e">
   <meta name="description" content="Atölye shared design canvas" data-tr-content="Atölye ortak tasarım tuvali">
   <title>Atölye</title>
+  <link rel="modulepreload" href="./fairy-i18n.mjs">
   <style>
 :root {
   color-scheme: dark;
@@ -288,6 +289,7 @@ dialog::backdrop { background: #0009; }
     <div class="top-actions">
       <select class="language-select" id="language" aria-label="Language" data-tr-aria-label="Dil"><option value="en" lang="en" selected>English</option><option value="tr" lang="tr">Türkçe</option></select>
       <a class="button button-quiet" id="fairy-launcher" href="fairy.html" aria-label="FairyGUI projects" data-tr-aria-label="FairyGUI projeleri" hidden><span data-icon="panels" aria-hidden="true"></span><span>FairyGUI</span></a>
+      <button type="button" class="button button-quiet" id="youtrack-fairy-launcher" aria-label="FairyGUI projects" data-tr-aria-label="FairyGUI projeleri" hidden><span data-icon="panels" aria-hidden="true"></span><span>FairyGUI</span></button>
       <button type="button" class="button button-quiet issue-button" id="issue-button" aria-label="YouTrack issue" data-tr-aria-label="YouTrack görevi" data-tip="YouTrack issue" data-tr-data-tip="YouTrack görevi"><span data-icon="link" aria-hidden="true"></span><span id="issue-label">YouTrack</span></button>
       <button type="button" class="button button-secondary" id="export-button" aria-label="Export" data-tr-aria-label="Dışa aktar" aria-haspopup="true" aria-expanded="false" data-tip="Export" data-tr-data-tip="Dışa aktar"><span data-icon="download" aria-hidden="true"></span><span data-tr="Dışa aktar">Export</span></button>
       <span class="top-divider action-divider" aria-hidden="true"></span>
@@ -357,8 +359,20 @@ dialog::backdrop { background: #0009; }
   <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp" hidden>
   <input type="file" id="document-input" accept=".json,application/json" hidden>
   <script type="module">
-import { initLanguage, locale, t } from "./fairy-i18n.mjs";
-initLanguage();
+import { initLanguage, initYouTrackLanguage, locale, t } from "./fairy-i18n.mjs";
+var widget = document.body.dataset.transport === "youtrack";
+var standalone = widget && window.parent === window && !window.YTApp;
+var host = null;
+var project = "";
+if (widget && !standalone) {
+  try {
+    host = await window.YTApp.register();
+    project = window.YTApp.entity?.id || "project";
+  } catch {}
+  await initYouTrackLanguage(host, window.YTApp);
+} else {
+  initLanguage();
+}
 
 // public/editor/model.mjs
 var LAYER_TYPES = {
@@ -858,18 +872,25 @@ function storageSet(store, key, value) {
 }
 var stateByMode = { site: "shared", youtrack: "youtrack", local: "local" };
 var DesignSync = class {
-  constructor({ room: room2, sample, host: host2, onDocument, onStatus, onParticipants }) {
+  constructor({ room: room2, sample, host: host2, youTrackUser, onDocument, onStatus, onParticipants }) {
     this.id = makeId();
     this.host = host2;
     this.room = room2;
     this.seed = sample;
     this.mode = host2 ? "youtrack" : location.pathname.startsWith("/editor/") && location.protocol !== "file:" ? "site" : "local";
     this.key = "atolye-v1:" + room2;
-    this.cached = normalizeDocument(storageGet("localStorage", this.key + ":document")?.document);
-    this.name = storageGet("localStorage", "atolye-display-name") || t("Tasar\u0131mc\u0131", "Designer");
+    this.cached = this.host ? null : normalizeDocument(storageGet("localStorage", this.key + ":document")?.document);
+    this.name = (this.host ? (youTrackUser?.name || youTrackUser?.login)?.trim().slice(0, 35) :
+      storageGet("localStorage", "atolye-display-name")) || t("Tasar\u0131mc\u0131", "Designer");
+    this.nameKey = this.host && typeof youTrackUser?.id === "string" && youTrackUser.id
+      ? "atolye-v1:display-name:" + youTrackUser.id : null;
     this.base = this.cached ?? this.seed;
     this.revision = 0;
-    this.pending = storageGet("sessionStorage", this.key + ":pending") ?? [];
+    this.pending = this.host ? [] : storageGet("sessionStorage", this.key + ":pending") ?? [];
+    this.confirmLeaving = (event) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
     this.document = this.pending.reduce((document2, item) => applyPatch(document2, item.patch), this.base);
     this.onDocument = onDocument;
     this.onStatus = onStatus;
@@ -897,13 +918,14 @@ var DesignSync = class {
   }
   get state() {
     if (this.sizeLimited) return "limit";
-    if (this.failures) return "offline";
+    if (this.failures) return this.host && this.pending.length ? "unsaved" : "offline";
     if (this.pending.length) return "saving";
     if (!this.savedLocally) return "memory";
     return this.connected ? stateByMode[this.mode] : "connecting";
   }
   start() {
     this.onStatus(this.state);
+    if (this.nameKey) void this.restoreHostName();
     void this.tick();
     window.addEventListener("online", () => void this.tick());
     window.addEventListener("visibilitychange", () => {
@@ -913,9 +935,20 @@ var DesignSync = class {
       if (this.mode === "local" && event.key === this.key + ":document") this.syncLocal();
     });
   }
+  async restoreHostName() {
+    try {
+      const name = await this.host.storage.getItem(this.nameKey);
+      if (!this.nameWrite && typeof name === "string" && name.trim()) this.name = name.trim().slice(0, 35);
+    } catch {
+    }
+  }
   changeName(name) {
     this.name = name.trim().slice(0, 35) || t("Tasar\u0131mc\u0131", "Designer");
-    storageSet("localStorage", "atolye-display-name", this.name);
+    if (this.nameKey) {
+      const preference = this.name;
+      this.nameWrite = (this.nameWrite ?? Promise.resolve())
+        .then(() => this.host.storage.setItem(this.nameKey, preference)).catch(() => {});
+    } else if (!this.host) storageSet("localStorage", "atolye-display-name", this.name);
     void this.tick();
   }
   updateCursor(position) {
@@ -924,10 +957,19 @@ var DesignSync = class {
   enqueue(patch) {
     this.pending.push({ patch, id: makeId() });
     this.sizeLimited = false;
-    storageSet("sessionStorage", this.key + ":pending", this.pending);
+    this.updatePendingStorage();
     this.document = applyPatch(this.document, patch);
     this.onStatus("saving");
     void this.tick();
+  }
+  updatePendingStorage() {
+    if (!this.host) {
+      storageSet("sessionStorage", this.key + ":pending", this.pending);
+    } else if (this.pending.length) {
+      window.addEventListener("beforeunload", this.confirmLeaving);
+    } else {
+      window.removeEventListener("beforeunload", this.confirmLeaving);
+    }
   }
   receiveLocal(packet) {
     if (!packet || packet.id === this.id) return;
@@ -1021,7 +1063,7 @@ var DesignSync = class {
       if (raw && !remote) throw new Error(t("Belge okunamad\u0131", "Unable to read the document"));
       if (sending && response.accepted) {
         this.pending.splice(0, sending.length);
-        storageSet("sessionStorage", this.key + ":pending", this.pending);
+        this.updatePendingStorage();
       }
       this.batch = null;
       if (remote || this.revision !== response.revision || !this.connected) {
@@ -1037,7 +1079,7 @@ var DesignSync = class {
       this.onStatus(this.state);
     } catch {
       this.failures++;
-      this.onStatus("offline");
+      this.onStatus(this.host && this.pending.length ? "unsaved" : "offline");
     } finally {
       this.busy = false;
       const short = this.queued || !this.sizeLimited && !this.failures && this.pending.length && this.connected;
@@ -1462,21 +1504,50 @@ var ui = {
   status: $("save-status")
 };
 mountIcons();
-var widget = document.body.dataset.transport === "youtrack";
-var standalone = widget && window.parent === window && !window.YTApp;
-var host = null;
-var project = "";
-if (widget && !standalone) {
-  try {
-    host = await window.YTApp.register();
-    project = window.YTApp.entity?.id || "project";
-  } catch {
-    $("toast").textContent = t("YouTrack proje ba\u011Flant\u0131s\u0131 a\xE7\u0131lamad\u0131.", "Unable to connect to the YouTrack project.");
-    $("toast").hidden = false;
-  }
+if (widget && !standalone && !host) {
+  $("toast").textContent = t("YouTrack proje ba\u011Flant\u0131s\u0131 a\xE7\u0131lamad\u0131.", "Unable to connect to the YouTrack project.");
+  $("toast").hidden = false;
 }
 var url = new URL(location.href);
 var localStudio = url.protocol === "file:" || ["127.0.0.1", "localhost"].includes(url.hostname);
+if (host) {
+  const launcher = $("youtrack-fairy-launcher");
+  launcher.hidden = false;
+  launcher.addEventListener("click", async () => {
+    launcher.disabled = true;
+    const content = el("div", "dialog-form");
+    const message = el("p", "dialog-note", t("Proje bağlantısı hazırlanıyor…", "Preparing the project connection…"));
+    message.setAttribute("role", "status");
+    content.append(message);
+    showDialog("FairyGUI", content);
+    const errors = {
+      fairy_not_configured: t("Atölye bağlantısı uygulama ayarlarında henüz yapılandırılmamış.", "The Atölye connection is missing from the app settings."),
+      fairy_not_mapped: t("Bu YouTrack projesi bir FairyGUI çalışma alanıyla eşleştirilmemiş.", "This YouTrack project has no linked FairyGUI workspace."),
+      fairy_forbidden: t("Bu FairyGUI çalışma alanına erişim izniniz yok.", "You do not have access to this FairyGUI workspace."),
+      fairy_unavailable: t("Atölye bağlantısı şu anda kullanılamıyor. Tekrar deneyin.", "The Atölye connection is unavailable. Try again.")
+    };
+    try {
+      const session = await host.fetchApp("backend/fairySession", { scope: true, method: "POST" });
+      const target = typeof session?.url === "string" && URL.parse(session.url);
+      if (!target || target.protocol !== "https:" || target.username || target.password || target.search ||
+          target.pathname !== "/fairy/connect" || !/^#[A-Za-z0-9_-]{43}$/.test(target.hash)) {
+        message.textContent = Object.hasOwn(errors, session?.error) ? errors[session.error] : errors.fairy_unavailable;
+        return;
+      }
+      message.textContent = t("FairyGUI çalışma alanı bu sekmede açılır.", "The FairyGUI workspace opens in this tab.");
+      target.searchParams.set("lang", locale);
+      const link = el("a", "button button-primary", t("FairyGUI’yi aç", "Open FairyGUI"));
+      Object.assign(link, { href: target.href, target: "_top", rel: "noreferrer" });
+      const actions = el("div", "dialog-actions");
+      actions.append(link);
+      content.append(actions);
+    } catch {
+      message.textContent = errors.fairy_unavailable;
+    } finally {
+      launcher.disabled = false;
+    }
+  });
+}
 if (standalone && localStudio) {
   const launcher = $("fairy-launcher");
   const target = new URL(url.protocol === "file:" ? "http://127.0.0.1:4173/widgets/studio/fairy.html" : launcher.href);
@@ -1504,6 +1575,7 @@ var statusNames = {
   youtrack: t("YouTrack\u2019e kaydedildi", "Saved to YouTrack"),
   local: t("Yerel kay\u0131t", "Saved locally"),
   offline: t("Ba\u011Flant\u0131 kesildi", "Disconnected"),
+  unsaved: t("YouTrack bağlantısı kesildi. Değişiklikler bu sekmede bekliyor.", "YouTrack is disconnected. Unsaved changes are waiting in this tab."),
   memory: t("Yaln\u0131zca bu oturumda", "This session only"),
   limit: t("Belge boyutu s\u0131n\u0131rda", "Document is nearing the size limit")
 };
@@ -1534,6 +1606,7 @@ var sync = new DesignSync({
   room,
   sample: seedDocument(room === "kesit" || widget),
   host,
+  youTrackUser: host ? window.YTApp.me : null,
   onDocument(next) {
     model = next;
     const layerIds = new Set(model.layers.map((layer) => layer.id));
@@ -1544,10 +1617,10 @@ var sync = new DesignSync({
     const connectionMissing = widget && !host && !standalone;
     const display = connectionMissing ? t("YouTrack ba\u011Flant\u0131s\u0131 yok", "YouTrack is disconnected") : statusNames[state];
     if (ui.status.title === display) return;
-    ui.status.dataset.state = connectionMissing || ["offline", "limit", "memory"].includes(state) ? "error" : "ok";
+    ui.status.dataset.state = connectionMissing || ["offline", "unsaved", "limit", "memory"].includes(state) ? "error" : "ok";
     const label = el("span", "status-label", display);
     ui.status.title = display;
-    ui.status.innerHTML = iconMarkup(["offline", "limit"].includes(state) || connectionMissing ? "offline" : "cloud");
+    ui.status.innerHTML = iconMarkup(["offline", "unsaved", "limit"].includes(state) || connectionMissing ? "offline" : "cloud");
     ui.status.append(label);
   },
   onParticipants: renderPointers
@@ -2517,6 +2590,7 @@ function issueDialog() {
   submit.type = "submit";
   actions.append(submit);
   form.append(label, error, actions);
+  const isCurrent = () => form.isConnected && ui.dialog.open;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     let issue;
@@ -2528,10 +2602,12 @@ function issueDialog() {
       } else {
         issue = normalizeIssue({ url: input.value.trim() });
       }
+      if (!isCurrent()) return;
       if (!issue) throw new Error(t("G\xF6rev bulunamad\u0131", "Issue not found"));
       commit({ ...model, issue });
       ui.dialog.close();
     } catch {
+      if (!isCurrent()) return;
       error.textContent = host ? t("Bu projede eri\u015Febildi\u011Finiz bir g\xF6rev numaras\u0131 girin.", "Enter the ID of an issue you can access in this project.") : t("YouTrack\u2019te /issue/ i\xE7eren bir g\xF6rev ba\u011Flant\u0131s\u0131 girin.", "Enter a YouTrack issue link containing /issue/.");
     } finally {
       submit.disabled = false;
@@ -2807,6 +2883,7 @@ ui.title.addEventListener("keydown", (event) => {
 });
 bindMenu("add-layer", () => tools.slice(2, -1).map((item) => [item.label, item.icon, () => setTool(item.id), item.key]));
 bindMenu("file-menu", () => [
+  ...host ? [[t("FairyGUI projeleri", "FairyGUI projects"), "panels", () => $("youtrack-fairy-launcher").click()], null] : [],
   ...standalone && localStudio ? [[t("FairyGUI projeleri", "FairyGUI projects"), "panels", () => location.assign($("fairy-launcher").href)], null] : [],
   ...!widget ? [
     [t("Yeni belge", "New document"), "file", () => openRoom(makeId())],

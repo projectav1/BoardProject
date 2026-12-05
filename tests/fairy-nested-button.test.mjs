@@ -1,0 +1,765 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { parseXml } from "../lib/fairy-project.mjs";
+import { controllerKey, dismissPreviewPopup, previewObservation, previewPopupDismissKey, previewSoundTarget, renderPreview, stopPreviewStageSounds } from "../widgets/studio/fairy-preview.mjs";
+
+const playKey = "[data-fairy-play-key]";
+const dataName = (name) => name.slice(5).replace(/-([a-z])/g, (_, char) => char.toUpperCase());
+const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, inverse() { return this; } };
+
+function element(tag) {
+  const attrs = new Map();
+  const events = new Map();
+  const node = {
+    tag, children: [], dataset: {}, style: { setProperty(name, value) { this[name] = value; } },
+    get parentElement() { return this.parentNode; },
+    get id() { return attrs.get("id"); },
+    get firstElementChild() { return this.children[0]; },
+    get childElementCount() { return this.children.length; },
+    get isConnected() { return this.parentNode?.isConnected ?? false; },
+    setAttribute(name, value) {
+      if (name.startsWith("data-")) this.dataset[dataName(name)] = String(value);
+      else attrs.set(name, String(value));
+    },
+    getAttribute(name) { return (name.startsWith("data-") ? this.dataset[dataName(name)] : attrs.get(name)) ?? null; },
+    hasAttribute(name) { return this.getAttribute(name) !== null; },
+    removeAttribute(name) {
+      if (name.startsWith("data-")) delete this.dataset[dataName(name)];
+      else attrs.delete(name);
+    },
+    toggleAttribute(name, enabled) { if (enabled) this.setAttribute(name, ""); else this.removeAttribute(name); },
+    append(...children) {
+      for (const child of children) {
+        child.remove();
+        child.parentNode = this;
+        this.children.push(child);
+      }
+    },
+    prepend(child) {
+      this.append(child);
+      this.children.unshift(this.children.pop());
+    },
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+      this.parentNode = null;
+    },
+    replaceChildren(...children) {
+      for (const child of [...this.children]) child.remove();
+      this.append(...children);
+    },
+    contains(candidate) { return this === candidate || this.children.some((child) => child.contains(candidate)); },
+    matches(selector) {
+      return selector.split(", ").some((part) => {
+        const checks = [...part.matchAll(/\[([^=\]]+)(?:="?([^"\]]*)"?)?\]/g)];
+        return checks.length > 0 && checks.map(([match]) => match).join("") === part && checks.every(([, name, value]) =>
+          this.hasAttribute(name) && (value === undefined || this.getAttribute(name) === value));
+      });
+    },
+    closest(selector) { return this.matches(selector) ? this : this.parentNode?.closest(selector); },
+    querySelectorAll(selector) { return [...descendants(this)].filter((child) => child.matches(selector)); },
+    querySelector(selector) { return this.querySelectorAll(selector)[0]; },
+    addEventListener(name, listener, options) {
+      if (!events.has(name)) events.set(name, []);
+      events.get(name).push({ listener, capture: options === true || options?.capture, signal: options?.signal });
+    },
+    emit(event, capture) {
+      for (const binding of events.get(event.type) ?? []) {
+        if (Boolean(binding.capture) === capture && !binding.signal?.aborted) binding.listener(event);
+        if (event.immediate) break;
+      }
+    },
+    dispatchEvent(event) { return dispatch(this, event.type, event); },
+    getScreenCTM() { return this.hasAttribute("data-fairy-scroll-gesture") ? identity : null; },
+    getClientRects() { return this.isConnected ? [{}] : []; },
+  };
+  return node;
+}
+
+function* descendants(node) {
+  for (const child of node.children) {
+    yield child;
+    yield* descendants(child);
+  }
+}
+
+class SyntheticEvent {
+  constructor(type, options) { Object.assign(this, { type }, options); }
+}
+
+function dispatch(target, type, values = {}, view) {
+  const event = { target, type, button: 0, pointerId: 1, pointerType: "mouse", isPrimary: true, timeStamp: 0,
+    preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; },
+    stopImmediatePropagation() { this.stopped = true; this.immediate = true; }, ...values };
+  const path = [];
+  for (let node = target; node; node = node.parentNode) path.push(node);
+  if (view && target !== view) path.push(view);
+  for (const node of [...path].reverse()) {
+    node.emit(event, true);
+    if (event.stopped) return event;
+  }
+  for (const node of path) {
+    node.emit(event, false);
+    if (event.stopped) break;
+  }
+  return event;
+}
+
+// The fixture only uses translated, unclipped rectangles as SVG hit surfaces.
+function hitAt(node, x, y) {
+  if (node.tag === "defs" || node.getAttribute("display") === "none") return;
+  for (const [, tx, ty] of (node.getAttribute("transform") ?? "").matchAll(/translate\(([-\d.]+) ([-\d.]+)\)/g)) {
+    x -= Number(tx);
+    y -= Number(ty);
+  }
+  for (const child of [...node.children].reverse()) {
+    const hit = hitAt(child, x, y);
+    if (hit) return hit;
+  }
+  if (node.tag !== "rect" || node.getAttribute("pointer-events") !== "all") return;
+  x -= Number(node.getAttribute("x"));
+  y -= Number(node.getAttribute("y"));
+  if (0 <= x && x < Number(node.getAttribute("width")) && 0 <= y && y < Number(node.getAttribute("height"))) return node;
+}
+
+function fakeStage() {
+  const mount = element("div");
+  const view = Object.assign(element("window"), { performance: { now: () => 0 }, setTimeout, clearTimeout,
+    MouseEvent: SyntheticEvent, MutationObserver: class { observe() {} }, requestAnimationFrame() { return 1; }, cancelAnimationFrame() {} });
+  Object.defineProperty(mount, "isConnected", { value: true });
+  mount.setPointerCapture = (pointerId) => { mount.pointerCapture = pointerId; };
+  mount.hasPointerCapture = (pointerId) => mount.pointerCapture === pointerId;
+  mount.releasePointerCapture = () => { mount.pointerCapture = undefined; };
+  const document = mount.ownerDocument = {
+    defaultView: view,
+    createElement: () => ({ getContext: () => null }),
+    createElementNS: (_namespace, tag) => Object.assign(element(tag), { focus() { document.activeElement = this; } }),
+    elementFromPoint: (x, y) => hitAt(mount, x, y),
+  };
+  return { mount, view, send: (target, type, options) => dispatch(target, type, options, view) };
+}
+
+const template = (name, xml) => ({ path: `assets/Test/${name}.xml`, root: parseXml(xml) });
+
+async function fixture({ list = true, rowMode = "Common", promoteAttrs = "", selectionMode = "single", scrolling = false,
+  observation, onObservationChange, hoverMotion = false } = {}) {
+  const actions = [];
+  const interactions = new Map();
+  const stage = fakeStage();
+  const { mount } = stage;
+  const row = template("Member", `<component size="100,20" extention="Button">
+    <controller name="button" pages="0,up,1,over,2,down"/>
+    <controller name="action" pages="0,None,1,Promote,2,Kick"/>
+    <controller name="rank" pages="0,Officer,1,Member"/>
+    <displayList>
+      <graph id="pressed-row" type="rect" size="2,2" touchable="false" fillColor="#010203" lineSize="0">
+        <gearDisplay controller="button" pages="2"/>
+      </graph>
+      <component id="promote" name="Promote" src="command" xy="50,0" ${promoteAttrs}>
+        <gearDisplay controller="rank" pages="0"/><Button controller="action" page="1"/>
+      </component>
+      <component id="kick" name="Kick" src="command" xy="75,0"><Button controller="action" page="2"/></component>
+    </displayList><Button mode="${rowMode}"/>
+  </component>`);
+  const command = template("Command", `<component size="20,20" extention="Button">
+    <controller name="button" pages="0,up,1,over,2,down,3,disabled">${hoverMotion ? `
+      <action type="play_transition" fromPage="0" toPage="1" transition="HoverIn"/>
+      <action type="play_transition" fromPage="1" toPage="0" transition="HoverOut"/>` : ""}</controller>
+    <displayList><graph id="pressed-command" type="rect" size="2,2" touchable="false" fillColor="#040506" lineSize="0">
+      <gearDisplay controller="button" pages="2"/>
+    </graph><graph id="hovered-command" type="rect" size="2,2" touchable="false" fillColor="#070809" lineSize="0">
+      <gearDisplay controller="button" pages="1"/>
+    </graph></displayList><Button/>
+  </component>`);
+  const owner = template("Owner", `<component size="120,80"><displayList>${list
+    ? `<list id="members" size="100,20" autoItemSize="false" selectionMode="${selectionMode}" defaultItem="ui://listtestmember"
+       ${scrolling ? 'overflow="scroll" scroll="vertical" scrollBarFlags="384"' : ""}>${scrolling ? "<item/>".repeat(3) : "<item/>"}</list>`
+    : '<component id="member" name="Member" src="member"/>'}</displayList></component>`);
+  const resources = [["member", "Member.xml", row], ["command", "Command.xml", command]].map(([id, name, contents]) => ({
+    id, name, path: contents.path, packageId: "listtest", packageName: "Test", kind: "component",
+  }));
+  const contents = new Map([row, command].map((component) => [component.path, component]));
+  const playSession = Symbol();
+  async function redraw(snapshot = observation) {
+    const result = await renderPreview({ mount, component: owner, catalog: { resources }, loadComponent: (path) => contents.get(path),
+      options: { playSession, observation: snapshot, interactions, onObservationChange, onInteraction: (action) => actions.push(action) } });
+    assert.equal(result.committed, true);
+    assert.deepEqual(result.diagnostics, []);
+  }
+  await redraw();
+  const listKey = "root/" + owner.root.children[0].children[0].key;
+  return { ...stage, actions, listKey, redraw, interactions,
+    rowKey: list ? listKey + "/0" : listKey,
+    button: (label) => mount.querySelector(`[aria-label="${label}"]`),
+    hit: (x) => hitAt(mount, x, 10),
+  };
+}
+
+function relayedPlay(scene) {
+  const source = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8");
+  const replay = source.slice(source.indexOf("function livePlayTarget("), source.indexOf("function deliverLiveInteraction("));
+  return runInNewContext(replay + "\napplyLivePlay;", {
+    $: () => scene.mount, CSS: { escape: (value) => value }, nextLivePointer: 10, livePlayPresses: new Map(),
+    PointerEvent: SyntheticEvent, MouseEvent: SyntheticEvent, setTimeout, clearTimeout,
+    window: { dispatchEvent: (event) => scene.view.emit({ target: scene.view, ...event }, true) },
+  });
+}
+
+test("Play resolves instance Label and ProgressBar sound through native hit and click paths", async () => {
+  const stage = fakeStage();
+  stage.mount.ownerDocument.baseURI = "http://fixture.test/";
+  stage.mount.ownerDocument.location = { origin: "http://fixture.test" };
+  const sounds = [];
+  const label = template("Label", '<component size="80,20" extention="Label"><Label sound="ui://listtesttone"/></component>');
+  const button = template("Button", `<component size="80,20" extention="Button"><Button sound="ui://listtesttone" volume="40"/>
+    <displayList><component id="inside" src="label" size="40,20"><Label sound="ui://listtesttone" volume="25"/></component></displayList></component>`);
+  const progress = template("Progress", `<component size="80,20" extention="ProgressBar"><ProgressBar/>
+    <displayList><component id="button" src="button" xy="10,0" size="60,20"/></displayList></component>`);
+  const owner = template("Owner", `<component size="100,125"><displayList>
+    <component id="plain" src="label"><Label sound="ui://listtesttone"/></component>
+    <component id="range" src="progress" xy="0,20"><ProgressBar value="57" max="100" sound="ui://listtesttone" volume="70"/></component>
+    <component id="mute" src="label" xy="0,40"><Label sound="ui://listtesttone" volume="0"/></component>
+    <component id="off" src="label" xy="0,60" touchable="false"><Label sound="ui://listtesttone"/></component>
+    <component id="template-default" src="label" xy="0,80"/>
+  </displayList></component>`);
+  const templates = { label, progress, button };
+  const resources = Object.entries(templates).map(([id, { path }]) => ({
+    id, path, name: path.split("/").at(-1), packageId: "listtest", packageName: "Test", kind: "component",
+  }));
+  resources.push({ id: "tone", path: "assets/Test/Tone.wav", name: "Tone.wav", packageId: "listtest", packageName: "Test", kind: "sound" });
+  const draw = (component, playing) => renderPreview({ mount: stage.mount, component, catalog: { resources },
+    loadComponent: (path) => Object.values(templates).find((source) => source.path === path),
+    assetUrl: (path) => "/" + path,
+    options: { onSound: (sound) => sounds.push(sound.volume), onInteraction: playing ? () => {} : undefined },
+  });
+  const press = (x, y) => ({ clientX: x, clientY: y, isTrusted: true });
+  const click = (x, y) => {
+    const hit = hitAt(stage.mount, x, y);
+    const point = press(x, y);
+    stage.send(hit, "pointerdown", point);
+    stage.send(hit, "pointerup", point);
+    stage.send(hit, "click", { ...point, detail: 1 });
+  };
+
+  await draw(owner, false);
+  assert.equal(stage.mount.querySelector(previewSoundTarget), undefined);
+  await draw(owner, true);
+  assert.equal(stage.mount.querySelector('[role="progressbar"]').getAttribute("aria-valuenow"), "57");
+  click(3, 8);
+  click(5, 28);
+  click(15, 28);
+  click(3, 48);
+  click(3, 68);
+  click(3, 88);
+  assert.deepEqual(sounds, [1, .7, .25, .4, .7]);
+
+  const hit = hitAt(stage.mount, 3, 8);
+  stage.send(hit, "pointerdown", press(3, 8));
+  stage.send(hit, "pointermove", press(70, 8));
+  stage.send(hit, "pointerup", press(3, 8));
+  stage.send(hit, "click", { ...press(3, 8), detail: 1 });
+  stage.send(hit, "auxclick", { ...press(3, 8), button: 2 });
+  assert.equal(sounds.length, 5);
+
+  const inside = hitAt(stage.mount, 3, 17);
+  const outside = hitAt(stage.mount, 3, 22);
+  stage.send(inside, "pointerdown", press(3, 17));
+  stage.send(outside, "pointerup", press(3, 22));
+  assert.deepEqual(sounds.slice(5), [1]);
+
+  const key = hit.closest(previewSoundTarget).dataset.fairyPlaySound;
+  const play = relayedPlay(stage);
+  play({ kind: "play-press", key, origin: "guest" });
+  play({ kind: "play-release", key, origin: "guest", value: "click" });
+  assert.deepEqual(sounds.slice(5), [1, 1]);
+
+  await draw(label, true);
+  click(3, 8);
+  assert.equal(sounds.length, 7);
+});
+
+test("stage sounds follow attachment through controller changes, invisible parents and hover artwork", async () => {
+  const { mount, send } = fakeStage();
+  const origin = "http://fixture.test";
+  mount.ownerDocument.baseURI = origin + "/";
+  mount.ownerDocument.location = { origin };
+  const sounds = [];
+  const volume = 1;
+  const leaf = template("Leaf", `<component size="20,10" showSound="ui://listtestleafin" hideSound="ui://listtestleafout"/>`);
+  const outer = template("Outer", `<component size="60,30"><displayList><component id="leaf" src="leaf"/></displayList></component>`);
+  const owner = template("Owner", `<component size="100,60" showSound="ui://listtestrootin" hideSound="ui://listtestrootout">
+    <controller name="open" pages="shown,Shown,hidden,Hidden"/>
+    <displayList><component id="outer" src="outer" visible="false" showSound="ui://listtestrootin">
+      <gearDisplay controller="open" pages="shown"/>
+    </component></displayList>
+  </component>`);
+  const hover = template("Hover", `<component size="100,60" extention="Button"><controller name="button" pages="0,up,1,over"/>
+    <displayList><component id="leaf" src="leaf"><gearDisplay controller="button" pages="1"/></component></displayList><Button/>
+  </component>`);
+  const fixture = { packageId: "listtest", packageName: "Test" };
+  const resources = [
+    ...[["outer", outer], ["leaf", leaf]].map(([id, { path }]) => ({ ...fixture, id, path, kind: "component", hasStageSound: id === "leaf" })),
+    ...["rootin", "rootout", "leafin", "leafout"].map((id) => ({ ...fixture, id, name: id, path: `assets/Test/${id}.wav`, kind: "sound" })),
+  ];
+  const catalog = { resources, references: [outer, hover].map(({ path }) => ({ path, target: leaf.path })) };
+  const playSession = Symbol();
+  const draw = (page, playing = true, component = owner) => renderPreview({ mount, component, catalog,
+    assetUrl: (path) => "/" + path,
+    loadComponent: (path) => path === leaf.path ? leaf : outer,
+    options: { playSession, pages: new Map([["open", page]]), onInteraction: playing ? () => {} : undefined,
+      onSound(sound) { assert.equal(sound.volume, volume); sounds.push(sound.name); } },
+  });
+  await draw("shown", false);
+  assert.deepEqual(sounds, []);
+  await draw("shown");
+  await draw("shown");
+  assert.deepEqual(sounds, ["rootin", "leafin"]);
+  await draw("hidden");
+  await draw("hidden");
+  assert.deepEqual(sounds, ["rootin", "leafin", "leafout"]);
+  await draw("shown");
+  stopPreviewStageSounds(mount);
+  stopPreviewStageSounds(mount);
+  assert.deepEqual(sounds, ["rootin", "leafin", "leafout", "leafin", "rootout", "leafout"]);
+
+  sounds.length = 0;
+  await draw(null, true, hover);
+  const hit = hitAt(mount, 70, 20);
+  send(hit, "pointerover", { clientX: 70, clientY: 20 });
+  await new Promise(setImmediate);
+  assert.deepEqual(sounds, ["leafin"]);
+  send(hit, "pointermove", { clientX: 71, clientY: 21 });
+  send(mount, "pointerleave", { clientX: 110, clientY: 80 });
+  await new Promise(setImmediate);
+  assert.deepEqual(sounds, ["leafin", "leafout"]);
+});
+
+async function comboFixture() {
+  const stage = fakeStage();
+  const { mount } = stage;
+  const interactions = new Map(), actions = [];
+  const trigger = template("Combo", `<component size="100,20" extention="ComboBox">
+    <controller name="button" pages="0,up,1,down"/>
+    <displayList><graph id="down" size="100,20" type="rect" fillColor="#efbb2f" lineSize="0"><gearDisplay controller="button" pages="1"/></graph></displayList>
+    <ComboBox dropdown="ui://listtestpopup"/>
+  </component>`);
+  const dropdown = template("Popup", `<component size="150,200"><displayList>
+    <list name="list" id="options" size="150,200" overflow="scroll" scrollBar="hidden" defaultItem="ui://listtestoption"/>
+  </displayList></component>`);
+  const choice = template("Option", `<component size="100,20" extention="Button"><Button mode="Radio"/><displayList/></component>`);
+  const titles = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"];
+  const component = template("Owner", `<component size="320,240"><displayList>
+    <component id="combo" src="trigger" xy="48,205" size="137,20">
+      <ComboBox visibleItemCount="3">${titles.map((title) => `<item title="${title}" value="${title[0].toLowerCase()}"/>`).join("")}</ComboBox>
+    </component>
+  </displayList></component>`);
+  const contents = new Map([trigger, dropdown, choice].map((entry) => [entry.path, entry]));
+  const resources = [["trigger", trigger], ["popup", dropdown], ["option", choice]].map(([id, entry]) => ({
+    id, name: entry.path.split("/").at(-1), path: entry.path, packageId: "listtest", packageName: "Test", kind: "component",
+  }));
+  const doc = mount.ownerDocument;
+  const createElementNS = doc.createElementNS;
+  doc.createElementNS = (ns, tag) => {
+    const node = createElementNS(ns, tag);
+    const getScreenCTM = node.getScreenCTM;
+    node.getScreenCTM = () => tag === "svg" ? { ...identity, multiply: (matrix) => matrix } : node.hasAttribute("data-fairy-combo-trigger")
+      ? { ...identity, e: 48, f: 205 } : getScreenCTM.call(node);
+    return node;
+  };
+  const playSession = Symbol();
+  const redraw = async () => {
+    const result = await renderPreview({ mount, component, catalog: { resources }, loadComponent: (path) => contents.get(path), options: {
+      playSession, interactions, onInteraction(action) { interactions.set(action.key, action.value); actions.push(action); },
+    } });
+    assert.equal(result.committed, true);
+    assert.deepEqual(result.diagnostics, []);
+  };
+  await redraw();
+  return { ...stage, redraw, interactions, actions,
+    trigger: () => mount.querySelector("[data-fairy-combo-trigger]"),
+    popup: () => mount.querySelector("[data-fairy-combo-popup]"),
+  };
+}
+
+test("ComboBox Play initializes the trigger icon from the Editor's first-item fallback", async () => {
+  const { mount } = fakeStage();
+  mount.ownerDocument.baseURI = "http://fixture.test/";
+  mount.ownerDocument.location = { origin: "http://fixture.test" };
+  const create = mount.ownerDocument.createElement;
+  mount.ownerDocument.createElement = (tag) => tag === "img" ? { naturalWidth: 12, naturalHeight: 12, decode: async () => {} } : create(tag);
+  const trigger = template("Combo", `<component size="100,20" extention="ComboBox">
+    <displayList><loader name="icon" id="icon" size="12,12" url="ui://listtestblue"/></displayList>
+    <ComboBox/>
+  </component>`);
+  const resource = (id, kind, path) => ({ id, kind, path, name: path.split("/").at(-1), packageId: "listtest", packageName: "Test" });
+  const catalog = { engine: "Unity", resources: [resource("combo", "component", trigger.path),
+    ...["blue", "red", "green"].map((id) => resource(id, "image", `assets/Test/${id}.png`))] };
+  const red = '<item title="Red" icon="ui://listtestred"/>';
+  const blank = '<item title="Blank"/>';
+  for (const [variant, fields, edit, play] of [
+    ["no instance settings", "", "blue", "blue"],
+    ["no rows", "<ComboBox/>", "blue", "blue"],
+    ["unlabeled first icon", `<ComboBox>${red}${blank}</ComboBox>`, "blue", "red"],
+    ["unlabeled first empty icon", `<ComboBox>${blank}${red}</ComboBox>`, "blue", undefined],
+    ["explicit matching title", `<ComboBox title="Red">${red}</ComboBox>`, "blue", undefined],
+    ["explicit icon", `<ComboBox icon="ui://listtestgreen">${red}</ComboBox>`, "green", "green"],
+    ["explicit empty icon", `<ComboBox icon="">${red}</ComboBox>`, undefined, undefined],
+  ]) {
+    const component = template("Host", `<component size="100,20"><displayList>
+      <component id="combo" src="combo">${fields}</component>
+    </displayList></component>`);
+    for (const [mode, expected] of [["Edit", edit], ["Play", play]]) {
+      const result = await renderPreview({ mount, component, catalog, loadComponent: (path) => path === trigger.path ? trigger : null,
+        assetUrl: (path) => "/" + path, options: mode === "Play" ? { onInteraction() {} } : {} });
+      assert.equal(result.committed, true);
+      assert.deepEqual(result.diagnostics, []);
+      const icon = [...descendants(mount)].find((node) => node.tag === "image");
+      assert.equal(icon?.getAttribute("href"), expected === undefined ? undefined : `http://fixture.test/assets/Test/${expected}.png`, `${mode}: ${variant}`);
+    }
+  }
+});
+
+test("Play opens ComboBox on press, fits it above, and clears popup row selection", async () => {
+  const scene = await comboFixture();
+  const point = { clientX: 50, clientY: 210, isTrusted: true };
+  assert.equal(scene.trigger().getAttribute("aria-expanded"), "false");
+  scene.send(scene.trigger(), "pointerdown", point);
+  assert.equal(scene.actions.length, 1);
+  await scene.redraw();
+  const popup = scene.popup();
+  assert.equal(scene.trigger().getAttribute("aria-expanded"), "true");
+  assert.ok(scene.trigger().querySelector('[fill="rgba(239,187,47,1)"]'));
+  assert.equal(popup.getAttribute("transform"), "translate(48 144)");
+  const rows = popup.querySelectorAll('[role="option"]');
+  assert.equal(rows.length, 6);
+  assert.equal(rows[2].getAttribute("transform"), "translate(0 40)");
+  assert.ok(rows.every((row) => row.getAttribute("aria-selected") === "false"));
+  scene.send(scene.trigger(), "pointerup", point);
+  scene.send(scene.trigger(), "click", { ...point, detail: 1 });
+  assert.equal(scene.actions.length, 1);
+
+  const beta = { clientX: 50, clientY: 166, isTrusted: true };
+  scene.send(rows[1], "pointerdown", beta);
+  scene.send(rows[1], "pointerup", beta);
+  await scene.redraw();
+  assert.equal(scene.popup(), undefined);
+  assert.equal(scene.trigger().getAttribute("aria-label"), "Beta");
+  assert.equal(scene.actions.at(-1).value.value, "b");
+
+  scene.send(scene.trigger(), "pointerdown", point);
+  scene.send(scene.trigger(), "pointerup", point);
+  await scene.redraw();
+  assert.equal(scene.popup().querySelectorAll('[aria-selected="false"]').length, 6);
+  const backdrop = scene.mount.querySelector(`[data-fairy-play-key="${previewPopupDismissKey}"]`);
+  scene.send(backdrop, "pointerdown", point);
+  await scene.redraw();
+  assert.equal(scene.popup(), undefined);
+  assert.equal(scene.trigger().getAttribute("aria-label"), "Beta");
+});
+
+test("team ComboBox press survives a redraw and release without toggling twice", async () => {
+  const scene = await comboFixture();
+  const live = relayedPlay(scene);
+  const key = scene.trigger().getAttribute("data-fairy-play-key");
+  const press = { kind: "play-press", origin: "viewer", key };
+  const release = { ...press, kind: "play-release", value: "click" };
+  live(press);
+  await scene.redraw();
+  assert.ok(scene.popup());
+  live(press);
+  live(release);
+  assert.equal(scene.actions.length, 1);
+  live(press);
+  await scene.redraw();
+  assert.equal(scene.popup(), undefined);
+  live(release);
+  assert.equal(scene.actions.length, 2);
+  live({ ...press, kind: "play" });
+  await scene.redraw();
+  assert.equal(dismissPreviewPopup(scene.mount.firstElementChild), true);
+  assert.equal(dismissPreviewPopup(scene.mount.firstElementChild), false);
+  await scene.redraw();
+  assert.equal(scene.popup(), undefined);
+  live({ ...press, kind: "play" });
+  await scene.redraw();
+  live({ ...press, key: previewPopupDismissKey, kind: "play" });
+  await scene.redraw();
+  assert.equal(scene.popup(), undefined);
+});
+
+test("a followed scrollbar arrow forwards one press across redraw and release", () => {
+  const stage = fakeStage();
+  const input = [];
+  const key = "root:component:bar:0/arrow";
+  function redraw() {
+    const arrow = element("g");
+    arrow.setAttribute("role", "button");
+    arrow.setAttribute("data-fairy-play-key", key);
+    arrow.setAttribute("data-fairy-scrollbar-arrow", "arrow2");
+    arrow.addEventListener("pointerdown", () => input.push("down"));
+    arrow.addEventListener("click", (event) => input.push(event.detail));
+    stage.mount.replaceChildren(arrow);
+  }
+  redraw();
+  const live = relayedPlay(stage);
+  const press = { kind: "play-press", key, origin: "viewer" };
+  live(press);
+  redraw();
+  live(press);
+  assert.deepEqual(input, ["down"]);
+  live({ ...press, kind: "play-release", value: "click" });
+  assert.deepEqual(input, ["down", 1]);
+  live({ ...press, kind: "play" });
+  assert.deepEqual(input, ["down", 1, 0]);
+});
+
+test("Play keeps Guild row commands reachable after the containing button shows its hover artwork", async () => {
+  const scene = await fixture();
+  assert.equal(scene.hit(55)?.closest(playKey), scene.button("Promote"));
+  assert.equal(scene.hit(80)?.closest(playKey), scene.button("Kick"));
+  scene.button("Promote").focus();
+  scene.send(scene.hit(10), "pointerover", { clientX: 10, clientY: 10 });
+  await new Promise(setImmediate);
+
+  const row = scene.mount.querySelector(`[data-fairy-play-key="${scene.rowKey}"]`);
+  assert.equal(row?.dataset.fairyButtonState, "over");
+  const promote = scene.button("Promote");
+  const kick = scene.button("Kick");
+  assert.ok(promote?.isConnected, "Promote remains a live control under the row's hover artwork");
+  assert.ok(kick?.isConnected, "Kick remains a live control under the row's hover artwork");
+  assert.equal(scene.mount.ownerDocument.activeElement, promote);
+  assert.equal(scene.hit(55)?.closest(playKey), promote);
+  assert.equal(scene.hit(80)?.closest(playKey), kick);
+
+  const live = relayedPlay(scene);
+  const key = kick.getAttribute("data-fairy-play-key");
+  live({ kind: "play-press", key, origin: "viewer" });
+  const pressed = scene.button("Kick")?.hasAttribute("data-fairy-pressed");
+  await new Promise(setImmediate);
+  const held = scene.hit(80)?.closest(playKey);
+  const heldStates = [row.dataset.fairyButtonState, held?.dataset.fairyButtonState];
+  live({ kind: "play-release", key, origin: "viewer", value: "click" });
+  assert.equal(pressed, true);
+  assert.equal(held?.getAttribute("data-fairy-play-key"), key);
+  assert.deepEqual(heldStates, ["down", "down"]);
+  assert.deepEqual(scene.actions, [{ key: controllerKey(scene.rowKey, "action"), value: "2" }]);
+  scene.actions.length = 0;
+
+  await new Promise(setImmediate);
+  const focused = scene.button("Promote");
+  assert.equal(scene.mount.ownerDocument.activeElement, focused);
+  scene.send(focused, "keydown", { key: "Enter" });
+  scene.send(scene.button("Promote"), "keyup", { key: "Enter" });
+  assert.deepEqual(scene.actions, [{ key: controllerKey(scene.rowKey, "action"), value: "1" }]);
+});
+
+test("Play pointer release reaches a nested Button in an ordinary Button", async () => {
+  const scene = await fixture({ list: false, rowMode: "Check" });
+  scene.send(scene.hit(10), "pointerover", { clientX: 10, clientY: 10 });
+  await new Promise(setImmediate);
+  const target = scene.hit(55);
+  assert.equal(target?.closest(playKey)?.getAttribute("aria-label"), "Promote");
+  const coordinate = { clientX: 55, clientY: 10, isTrusted: true };
+  scene.send(target, "pointerdown", coordinate);
+  await new Promise(setImmediate);
+  const heldHit = scene.hit(55);
+  assert.equal(heldHit?.closest(playKey)?.dataset.fairyButtonState, "down");
+  scene.send(heldHit, "pointerup", coordinate);
+  scene.send(scene.hit(55), "click", { ...coordinate, detail: 1 });
+  assert.deepEqual(scene.actions, [{ key: controllerKey(scene.rowKey, "action"), value: "1" }]);
+});
+
+test("Play clears the previous nested button hover after replacing row artwork", async () => {
+  const scene = await fixture({ hoverMotion: true });
+  const point = (x) => ({ clientX: x, clientY: 10, isTrusted: true });
+  const hoverInk = '[fill="rgba(7,8,9,1)"]';
+  const pressInk = '[fill="rgba(4,5,6,1)"]';
+  async function send(x, type) {
+    scene.send(scene.hit(x), type, point(x));
+    await new Promise(setImmediate);
+  }
+  function states(promote, kick) {
+    for (const [label, state] of [["Promote", promote], ["Kick", kick]]) {
+      const button = scene.button(label);
+      assert.equal(button.dataset.fairyButtonState, state, label);
+      assert.equal(Boolean(button.querySelector(hoverInk)), state === "over", label);
+      assert.equal(Boolean(button.querySelector(pressInk)), state === "down", label);
+    }
+  }
+  await send(55, "pointerover");
+  await send(55, "pointerdown");
+  states("down", "up");
+  await send(55, "pointerup");
+  states("over", "up");
+  await send(80, "pointermove");
+  states("up", "over");
+  await send(80, "pointerdown");
+  states("up", "down");
+  await send(80, "pointerup");
+  await send(55, "pointermove");
+  states("over", "up");
+  const clicks = scene.actions.filter(({ motion }) => !motion);
+  assert.deepEqual(clicks, ["1", "2"].map(value => ({ key: controllerKey(scene.rowKey, "action"), value })));
+  const keyOf = (label) => scene.button(label).dataset.fairyPlayKey;
+  assert.deepEqual(scene.actions.flatMap(({ motion }) => motion?.actions.map(({ transition }) => [motion.scope, transition]) ?? []), [
+    [keyOf("Promote"), "HoverIn"],
+    [keyOf("Promote"), "HoverOut"],
+    [keyOf("Kick"), "HoverIn"],
+    [keyOf("Kick"), "HoverOut"],
+    [keyOf("Promote"), "HoverIn"],
+  ]);
+});
+
+test("Play activates a row command once and lets the normal GList handle selection", async () => {
+  for (const selectionMode of ["single", "none"]) {
+    const scene = await fixture({ rowMode: "Check", selectionMode });
+    const target = scene.hit(55);
+    assert.equal(target?.closest(playKey)?.getAttribute("aria-label"), "Promote");
+    scene.send(target, "click", { detail: 1 });
+    assert.deepEqual(scene.actions[0], { key: controllerKey(scene.rowKey, "action"), value: "1" });
+    if (selectionMode === "single") {
+      assert.equal(scene.actions.length, 2);
+      assert.equal(scene.actions[1].key, scene.listKey);
+      assert.deepEqual(scene.actions[1].value.rows, [0]);
+    } else assert.equal(scene.actions.length, 1);
+  }
+});
+
+test("local and relayed right clicks select the list row without activating its nested button", async () => {
+  const scene = await fixture({ rowMode: "Check" });
+  const target = scene.hit(55);
+  const command = scene.button("Promote");
+  assert.equal(target.closest(playKey), command);
+  scene.send(target, "auxclick", { button: 2, detail: 1 });
+  assert.equal(scene.actions.length, 1);
+  assert.equal(scene.actions[0].key, scene.listKey);
+  assert.deepEqual(scene.actions[0].value.rows, [0]);
+
+  const live = relayedPlay(scene);
+  const right = { kind: "play", origin: "viewer", value: { button: 2, shiftKey: false, ctrlKey: false, metaKey: false } };
+  live({ ...right, key: command.getAttribute("data-fairy-play-key") });
+  assert.equal(scene.actions.length, 1);
+  live({ ...right, key: scene.rowKey });
+  assert.deepEqual(scene.actions[1], scene.actions[0]);
+});
+
+test("Play does not expose hidden or non-touchable row commands", async () => {
+  for (const promoteAttrs of ['visible="false"', 'touchable="false"']) {
+    const scene = await fixture({ promoteAttrs });
+    scene.send(scene.hit(10), "pointerover", { clientX: 10, clientY: 10 });
+    await new Promise(setImmediate);
+    assert.equal(scene.button("Promote"), undefined);
+    assert.notEqual(scene.hit(55)?.closest(playKey)?.getAttribute("aria-label"), "Promote");
+    assert.ok(scene.button("Kick")?.isConnected);
+  }
+});
+
+const promotePoint = { clientX: 55, clientY: 10, isTrusted: true };
+
+function buttonStates(scene) {
+  const row = scene.mount.querySelector(`[data-fairy-play-key="${scene.rowKey}"]`);
+  return [row?.dataset.fairyButtonState, scene.button("Promote")?.dataset.fairyButtonState];
+}
+
+function downArtwork(scene) {
+  return ["rgba(1,2,3,1)", "rgba(4,5,6,1)"].map((fill) => Boolean(scene.mount.querySelector(`[fill="${fill}"]`)));
+}
+
+test("Play paints and shares both Common buttons through a held pointer and a redraw", async () => {
+  let observations = 0;
+  const scene = await fixture({ onObservationChange: () => { observations++; } });
+  scene.send(scene.hit(55), "pointerover", promotePoint);
+  await new Promise(setImmediate);
+  assert.deepEqual(buttonStates(scene), ["over", "over"]);
+  assert.deepEqual(downArtwork(scene), [false, false]);
+
+  const beforePress = observations;
+  scene.send(scene.hit(55), "pointerdown", promotePoint);
+  await new Promise(setImmediate);
+  assert.deepEqual(buttonStates(scene), ["down", "down"]);
+  assert.deepEqual(downArtwork(scene), [true, true]);
+  assert.ok(observations > beforePress);
+  assert.deepEqual(scene.actions, []);
+
+  await scene.redraw();
+  assert.deepEqual(buttonStates(scene), ["down", "down"]);
+  const held = JSON.parse(JSON.stringify(previewObservation(scene.mount)));
+  const innerKey = scene.button("Promote").getAttribute("data-fairy-play-key");
+  const heldStates = new Map(held.buttons);
+  assert.deepEqual([heldStates.get(scene.rowKey), heldStates.get(innerKey)], ["down", "down"]);
+  const follower = await fixture({ observation: held });
+  assert.deepEqual(buttonStates(follower), ["down", "down"]);
+  assert.deepEqual(downArtwork(follower), [true, true]);
+
+  scene.send(scene.hit(55), "pointerup", promotePoint);
+  scene.send(scene.hit(55), "click", { ...promotePoint, detail: 1 });
+  await new Promise(setImmediate);
+  assert.deepEqual(buttonStates(scene), ["over", "over"]);
+  assert.deepEqual(downArtwork(scene), [false, false]);
+  assert.deepEqual(scene.actions, [{ key: controllerKey(scene.rowKey, "action"), value: "1" }]);
+  await follower.redraw(JSON.parse(JSON.stringify(previewObservation(scene.mount))));
+  assert.deepEqual(buttonStates(follower), ["over", "over"]);
+  assert.deepEqual(follower.actions, []);
+});
+
+test("Play clears both Common button presses on pointer cancellation and window blur", async () => {
+  for (const type of ["pointercancel", "blur"]) {
+    const scene = await fixture();
+    scene.send(scene.hit(55), "pointerdown", promotePoint);
+    await new Promise(setImmediate);
+    assert.deepEqual(buttonStates(scene), ["down", "down"]);
+    scene.send(scene.view, type);
+    await new Promise(setImmediate);
+    assert.deepEqual(buttonStates(scene), ["up", "up"]);
+    scene.send(scene.hit(55), "pointerup", promotePoint);
+    assert.deepEqual(scene.actions, []);
+  }
+});
+
+test("Play scroll capture suppresses activation and releases both Common button presses", async () => {
+  const scene = await fixture({ scrolling: true });
+  scene.send(scene.hit(55), "pointerdown", promotePoint);
+  await new Promise(setImmediate);
+  assert.deepEqual(buttonStates(scene), ["down", "down"]);
+
+  const move = { ...promotePoint, clientY: 20, timeStamp: 30 };
+  scene.send(scene.view, "pointermove", move);
+  assert.equal(scene.mount.hasPointerCapture(1), true);
+  scene.send(scene.mount, "pointerup", { ...move, timeStamp: 40 });
+  await new Promise(setImmediate);
+  assert.equal(scene.mount.hasPointerCapture(1), false);
+  assert.deepEqual(buttonStates(scene), ["up", "up"]);
+  assert.ok(scene.send(scene.hit(55), "click", { ...promotePoint, detail: 1 }).defaultPrevented);
+  assert.deepEqual(scene.actions, []);
+});
+
+test("Play clears a held pointer when a role change hides its command before release", async () => {
+  const scene = await fixture();
+  scene.send(scene.hit(55), "pointerdown", promotePoint);
+  await new Promise(setImmediate);
+  assert.deepEqual(buttonStates(scene), ["down", "down"]);
+  scene.interactions.set(controllerKey(scene.rowKey, "rank"), "1");
+  await scene.redraw();
+  assert.equal(scene.button("Promote"), undefined);
+  scene.send(scene.hit(55), "pointerup", promotePoint);
+  await new Promise(setImmediate);
+  assert.deepEqual(buttonStates(scene), ["up", undefined]);
+  assert.deepEqual(scene.actions, []);
+});
+
+test("Play keeps the native axis-wise click threshold and cancels a large move that returns", async () => {
+  for (const { touch, dx, dy, excursion, clicks } of [
+    { dx: 10, dy: 10, clicks: 1 }, { dx: 11, dy: 0, clicks: 0 },
+    { touch: true, dx: 50, dy: 0, clicks: 1 }, { touch: true, dx: 51, dy: 0, clicks: 0 },
+    { dx: 0, dy: 0, excursion: 50, clicks: 1 }, { dx: 0, dy: 0, excursion: 51, clicks: 0 },
+  ]) {
+    const scene = await fixture();
+    const start = { ...promotePoint, pointerType: touch ? "touch" : "mouse" };
+    scene.send(scene.hit(55), "pointerdown", start);
+    if (excursion) scene.send(scene.view, "pointermove", { ...start, clientX: start.clientX + excursion });
+    scene.send(scene.mount, "pointerup", { ...start, clientX: start.clientX + dx, clientY: start.clientY + dy });
+    assert.deepEqual(scene.actions, clicks ? [{ key: controllerKey(scene.rowKey, "action"), value: "1" }] : []);
+  }
+});

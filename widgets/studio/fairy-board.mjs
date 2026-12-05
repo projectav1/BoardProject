@@ -1,4 +1,5 @@
-import { renderPreview } from "./fairy-preview.mjs";
+import { refreshPreviewClips, renderPreview } from "./fairy-preview.mjs";
+import { readPreviewColorSpace } from "./fairy-blend.mjs";
 import { installMiddlePan } from "./fairy-viewport.mjs";
 import { initLanguage, locale, t } from "./fairy-i18n.mjs";
 
@@ -7,14 +8,14 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const scroll = $("board-scroll");
 const board = $("board-groups");
-const boardPan = installMiddlePan(scroll, () => board.childElementCount ? board : null);
+const boardPan = installMiddlePan(scroll, () => board.childElementCount ? board : null, () => refreshPreviewClips(board));
 const headers = new Headers({ "Accept-Language": locale });
 if (params.get("user")) headers.set("X-Atolye-User", encodeURIComponent(params.get("user")));
 if (params.get("role") === "viewer") headers.set("X-Atolye-Role", "viewer");
 const components = new Map();
 const targets = new WeakMap();
 const scheduled = new Set();
-let project, catalog, packageName, branch, observer;
+let project, catalog, packageName, branch, observer, youTrackSession, colorSpace;
 let revision, active = 0, zoom = 1, groupCount = 0;
 let editorWindow = window.opener;
 const dimensions = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
@@ -49,7 +50,7 @@ function apiPath(action, path) {
 
 function editorUrl(path) {
   const query = new URLSearchParams({ workspace: project.id });
-  for (const key of ["user", "role"]) if (params.has(key)) query.set(key, params.get(key));
+  if (!youTrackSession) for (const key of ["user", "role"]) if (params.has(key)) query.set(key, params.get(key));
   if (params.has("lang")) query.set("lang", locale);
   if (params.has("rev") && revision != null) query.set("rev", revision);
   if (path) query.set("path", path);
@@ -101,7 +102,7 @@ async function renderCard(mount, resource, variant) {
     const result = await renderPreview({
       mount, component, catalog, loadComponent,
       assetUrl: (path) => apiPath("file", path),
-      options: { branch: variant, animateMovies: false },
+      options: { branch: variant, animateMovies: false, colorSpace },
     });
     if (!result.committed) throw new Error(t("Önizleme hazırlanamadı.", "Could not prepare the preview."));
     mount.parentElement.querySelector("small").textContent = result.sourceSize.map((axis) => dimensions.format(axis)).join(" × ");
@@ -207,6 +208,7 @@ function setZoom(value) {
   scroll.style.setProperty("--board-zoom", zoom);
   scroll.scrollLeft = scroll.scrollLeft * zoom / previous;
   scroll.scrollTop = scroll.scrollTop * zoom / previous;
+  refreshPreviewClips(board);
   const select = $("board-zoom");
   const option = Array.from(select.options).find((item) => Number(item.value) === zoom);
   const readout = select.options[select.options.length - 1];
@@ -242,8 +244,16 @@ scroll.addEventListener("wheel", (event) => {
 }, { passive: false });
 
 try {
-  const { workspaces } = await json("/api/workspaces");
-  project = workspaces.find(({ id }) => id === params.get("workspace"));
+  const requested = params.get("workspace");
+  const { workspaces, youTrack, nativeColorSpace } = await json("/api/workspaces" + (requested ? "?" + new URLSearchParams({ workspace: requested }) : ""));
+  colorSpace = readPreviewColorSpace() ?? nativeColorSpace;
+  youTrackSession = Boolean(youTrack);
+  if (youTrackSession) {
+    headers.delete("X-Atolye-User");
+    headers.delete("X-Atolye-Role");
+    if (youTrack.subject) headers.set("X-Atolye-Subject", youTrack.subject);
+  }
+  project = workspaces.find(({ id }) => id === requested);
   if (!project && !params.has("workspace")) project = workspaces[0];
   if (!project) throw new Error(t("Panoyu açmak için önce Atölye’de bir FairyGUI projesi seçin.", "Open a FairyGUI project in Atölye before using the screen board."));
   revision = params.has("rev") ? Number(params.get("rev")) : project.revision;

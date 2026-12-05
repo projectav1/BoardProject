@@ -10,6 +10,48 @@ const tokens = (value) => value ? String(value).split(",") : [];
 const attrsOf = (node) => node?.attrs ?? {};
 const childrenOf = (node) => node?.children ?? [];
 
+export function isExportedController(node) {
+  return node.tag === "controller" && [true, "true", "1"].includes(node.attrs.exported);
+}
+
+export function instanceControllerBindings(instance, template) {
+  const attribute = instance?.tag === "component" ? "controller" : instance?.tag === "item" ? "controllers" : undefined;
+  const data = attribute && tokens(instance.attrs[attribute]);
+  if (!data?.length) return [];
+  const exported = new Map(childrenOf(template).filter(isExportedController).map(({ attrs }) => [
+    attrs.name, new Set(tokens(attrs.pages).filter((_, index) => index % 2 === 0)),
+  ]));
+  const bindings = [];
+  for (let index = 0; index + 1 < data.length; index += 2) {
+    const name = data[index], page = data[index + 1];
+    if (page && exported.get(name)?.has(page)) bindings.push([name, page]);
+  }
+  return bindings;
+}
+
+export function setInstanceController(value, name, page) {
+  const entries = tokens(value);
+  const last = entries.findLastIndex((item, index) => index % 2 === 0 && item === name && index + 1 < entries.length);
+  if (last < 0 && page === null) return value ?? null;
+  const revised = [];
+  const end = entries.length - entries.length % 2;
+  for (let index = 0; index < end; index += 2) {
+    if (entries[index] !== name) revised.push(entries[index], entries[index + 1]);
+    else if (index === last && page !== null) revised.push(name, page);
+  }
+  if (last < 0 && page !== null) revised.push(name, page);
+  if (end !== entries.length) revised.push(entries[end]);
+  return revised.length ? revised.join(",") : null;
+}
+
+export function controllerHomePage(attrs, pages, branch, variables = {}) {
+  if (attrs.homePageType === "specific") return pages.find(({ id }) => id === attrs.homePage)?.id ?? pages[0]?.id;
+  const variable = attrs.homePageType === "variable" && attrs.homePage && Object.hasOwn(variables ?? {}, attrs.homePage)
+    ? variables[attrs.homePage] : undefined;
+  const name = attrs.homePageType === "branch" ? branch : variable == null ? undefined : String(variable);
+  return (name && pages.find((page) => page.name === name)?.id) || pages[0]?.id;
+}
+
 export function readController(node) {
   const attrs = { ...attrsOf(node) };
   const children = childrenOf(node);
@@ -20,9 +62,9 @@ export function readController(node) {
     const id = entries[index];
     pages.push({ id, name: entries[index + 1] ?? "", remark: remarks.get(id) ?? "" });
   }
-  const home = attrs.homePageType === "specific" ? pages.find(({ id }) => id === attrs.homePage)?.id : undefined;
+  const home = controllerHomePage(attrs, pages);
   const index = attrs.selected === undefined || attrs.selected === "" ? NaN : Number(attrs.selected);
-  const selectedId = index === -1 ? null : pages[index]?.id ?? home ?? pages[0]?.id ?? null;
+  const selectedId = index === -1 ? null : pages[index]?.id ?? home ?? null;
   const actions = children.filter(({ tag }) => tag === "action").map(({ key, attrs }) => ({ ...attrs, key }));
   return { key: node?.key, attrs, pages, actions, selectedId };
 }

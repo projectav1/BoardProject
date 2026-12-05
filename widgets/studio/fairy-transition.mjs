@@ -1,3 +1,5 @@
+import { createCurveSampler, readCurveKnots, sampleCurveKnots } from "./fairy-curve.mjs";
+
 const finiteNumber = (value, fallback = 0) => {
   if (value == null || value === "" || value === "-") return fallback;
   const number = Number(value);
@@ -52,9 +54,12 @@ export function readTransition(node) {
     const value = item.attrs ?? {};
     const shake = value.type === "Shake" ? readShake(value) : undefined;
     const cue = readCue(value);
-    const tween = !shake && !cue && enabled(value.tween);
+    const alpha = value.type === "Alpha";
+    const tween = !shake && !cue && enabled(value.tween) && (!alpha || value.endValue != null);
     return {
       ...value,
+      ...(alpha && (tween ? { tween, startValue: finiteNumber(value.startValue, 1), endValue: finiteNumber(value.endValue, 1) }
+        : { tween, value: finiteNumber(value.value ?? value.startValue, 1) })),
       sourceOrder: index,
       start: Math.max(0, finiteNumber(value.time)) / frameRate,
       length: shake?.duration ?? (tween ? Math.max(0, finiteNumber(value.duration)) / frameRate : 0),
@@ -86,90 +91,21 @@ export function reverseTransition(transition) {
     // The native player swaps endpoints while keeping the authored easing and relative path.
     ...(!item.shake && !item.cue && enabled(item.tween) && { startValue: item.endValue, endValue: item.startValue }),
   })).sort((left, right) => (left.start - right.start) || (right.sourceOrder - left.sourceOrder));
-  return { ...transition, ...transitionExtents(items), authoredDuration, items };
-}
-
-function decodePath(value) {
-  if (!value) return null;
-  const data = tuple(value).map((part) => finiteNumber(part, NaN));
-  const knots = [];
-  for (let offset = 0; offset < data.length;) {
-    const type = data[offset];
-    // A cubic knot also stores the Editor's smooth-handle flag at its end.
-    const size = [3, 5, 8, 3][type];
-    if (!size || offset + size > data.length) return null;
-    const points = data.slice(offset + 1, offset + size);
-    if (!points.every(Number.isFinite)) return null;
-    knots.push({ type, position: points.slice(0, 2), controls: type === 1 ? points.slice(2, 4) : points.slice(2, 6) });
-    offset += size;
-  }
-  if (knots.length < 2) return null;
-
-  const segments = [];
-  const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
-  for (let index = 0; index < knots.length - 1;) {
-    const knot = knots[index];
-    if (knot.type === 0) {
-      const points = [knot.position];
-      let length = 0;
-      do {
-        length += distance(knots[index].position, knots[index + 1].position);
-        points.push(knots[++index].position);
-      } while (index < knots.length - 1 && knots[index].type === 0);
-      segments.push({ type: 0, points, length });
-    } else {
-      const end = knots[++index].position;
-      segments.push({ type: knot.type, points: [knot.position, end], controls: knot.controls,
-        length: distance(knot.position, end) });
-    }
-  }
-  return { segments, length: segments.reduce((sum, segment) => sum + segment.length, 0) };
-}
-
-function segmentPoint(segment, time) {
-  const { type, points, controls } = segment;
-  const other = 1 - time;
-  if (type === 3) return points[0].map((start, axis) => lerp(start, points[1][axis], time));
-  if (type === 1 || type === 2) {
-    return points[0].map((start, axis) => type === 1
-      ? other ** 2 * start + 2 * other * time * controls[axis] + time ** 2 * points[1][axis]
-      : other ** 3 * start + 3 * other ** 2 * time * controls[axis] +
-        3 * other * time ** 2 * controls[axis + 2] + time ** 3 * points[1][axis]);
-  }
-  const scaled = time * (points.length - 1);
-  const index = Math.min(points.length - 2, Math.floor(scaled));
-  const t = scaled - index;
-  const before = points[Math.max(0, index - 1)];
-  const start = points[index];
-  const end = points[index + 1];
-  const after = points[Math.min(points.length - 1, index + 2)];
-  return start.map((value, axis) => {
-    const first = before[axis], last = after[axis], next = end[axis];
-    return (2 * value + (next - first) * t + (2 * first - 5 * value + 4 * next - last) * t ** 2 +
-      (3 * (value - next) + last - first) * t ** 3) / 2;
-  });
-}
-
-function pathPoint(path, progress) {
-  if (progress >= 1) return segmentPoint(path.segments.at(-1), 1);
-  let distance = unit(progress) * path.length;
-  for (const segment of path.segments) {
-    if (distance < segment.length) return segmentPoint(segment, distance / segment.length);
-    distance -= segment.length;
-  }
-  return [0, 0];
+  return { ...transition, ...transitionExtents(items), authoredDuration, items, reversed: !transition.reversed };
 }
 
 function curvesFor(item) {
   const previous = parsedCurves.get(item);
   if (previous && previous.pathText === item.path && previous.easeText === item.customEase) return previous;
-  const path = decodePath(item.path);
-  const ease = decodePath(item.customEase);
+  const path = createCurveSampler(readCurveKnots(item.path));
+  const points = sampleCurveKnots(readCurveKnots(item.customEase), 201);
   // Unity's CustomEase evaluates against 201 path samples ordered by their x coordinate.
-  const points = ease ? Array.from({ length: 201 }, (_, index) =>
-    index === 0 || index === 200 ? [index / 200, index / 200] : pathPoint(ease, index / 200)
-  ).sort((a, b) => a[0] - b[0]) : null;
-  const result = { pathText: item.path, easeText: item.customEase, path, points };
+  if (points.length) {
+    points[0] = [0, 0];
+    points[200] = [1, 1];
+    points.sort((a, b) => a[0] - b[0]);
+  }
+  const result = { pathText: item.path, easeText: item.customEase, path, points: points.length ? points : null };
   parsedCurves.set(item, result);
   return result;
 }
@@ -367,7 +303,7 @@ export function sampleTransition(attrs, items, time, onUnsupported = () => {}, c
     if (!motion && !change.some(Boolean)) continue;
     tracks.set(key, (at) => {
       const t = progress(at);
-      if (motion) return pathPoint(motion, t).map((point, axis) => offset[axis] + start[axis] + point).join(",");
+      if (motion) return motion(t).map((point, axis) => offset[axis] + start[axis] + point).join(",");
       const fallback = change.every(Boolean) ? null : priorAt(at);
       return start.map((coordinate, axis) => {
         if (change[axis]) return lerp(coordinate, end[axis], t) + offset[axis];

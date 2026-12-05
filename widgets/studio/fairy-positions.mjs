@@ -31,7 +31,7 @@ export function alignmentGuides(bounds, offset, targets, tolerance) {
   return { offset: adjusted, lines };
 }
 
-export function movePositions(root, node, offset, controllers, viewSize, locked = () => false, includeMembers = true) {
+export function movePositions(root, node, offset, controllers, viewSize, locked = () => false, includeMembers = true, integer = false) {
   const entries = root.children.find((entry) => entry.tag === "displayList")?.children ?? [];
   const pages = new Map(controllers.map(({ name, selected }) => [name, selected]));
   const authoredSize = csv(root.attrs?.size);
@@ -53,7 +53,11 @@ export function movePositions(root, node, offset, controllers, viewSize, locked 
     const stored = [values[index], gear?.attrs.default].find(hasPosition);
     const coordinates = csv(stored ?? (entry.attrs.xy || "0,0"));
     if (coordinates.length >= 2 && coordinates.slice(0, 2).every((value) => value !== "" && Number.isFinite(+value))) {
-      const next = offset.map((delta, axis) => round(+coordinates[axis] + delta, 2));
+      const next = offset.map((delta, axis) => {
+        const coordinate = coordinates[axis];
+        if (integer && !gear) return Math.trunc(+coordinate + delta);
+        return delta === 0 ? coordinate : round(+coordinate + delta, 2);
+      });
       if (gear && page) {
         const tail = coordinates.slice(2);
         if (["true", "1"].includes(gear.attrs.positionsInPercent) && viewSize.every((size) => size > 0)) {
@@ -152,6 +156,16 @@ export function resizeFromHandle(size, direction, offset, keepAspect, pivot) {
     extent = size.map((value) => round(value * factor, 2));
   }
   return { extent, fixed, origin: size.map((value, axis) => (value - extent[axis]) * fixed[axis]) };
+}
+
+export function groupResizeFromHandle(size, direction, offset, keepAspect, pivot) {
+  let delta = offset.map(Math.trunc);
+  if (keepAspect && direction.every(Boolean)) {
+    const slope = direction[0] * direction[1] * size[1] / size[0];
+    const x = (delta[0] + slope * delta[1]) / (1 + slope * slope);
+    delta = [x, slope * x];
+  }
+  return resizeFromHandle(size, direction, delta, false, pivot);
 }
 
 export function resizeAnchorDelta(before, after, fixed) {
@@ -311,7 +325,7 @@ function limitedExtent(node, axis, extent) {
   return round(Math.max(minimum, Math.min(maximum, extent)), 2);
 }
 
-function resizeSource(node, next, fallback, state) {
+function readResizeSource(node, fallback, state) {
   const authored = csv(node.attrs.size);
   const { gear, page } = state ?? {};
   const pages = csv(gear?.attrs.pages);
@@ -320,6 +334,11 @@ function resizeSource(node, next, fallback, state) {
   const value = [values[index], gear?.attrs.default].find((candidate) => candidate && candidate !== "-");
   const parts = csv(value);
   const tuple = [0, 1].map((axis) => parts[axis] ?? authored[axis] ?? fallback[axis]);
+  return { gear, page, pages, values, index, parts, tuple };
+}
+
+function resizeSource(node, next, fallback, state) {
+  const { gear, page, pages, values, index, parts, tuple } = readResizeSource(node, fallback, state);
   let changed = false;
   for (const [axis, extent] of next.entries()) {
     if (extent === undefined || Math.abs(Number(tuple[axis]) - extent) < .005) continue;
@@ -349,8 +368,27 @@ export function arrangementEdits(root, targets, elements, controllers, sourceSiz
   const nodesById = new Map(nodes.filter(({ attrs }) => attrs.id).map((node) => [node.attrs.id, node]));
   const pages = new Map(controllers.map(({ name, selected }) => [name, selected]));
   const available = new Map(nodes.filter((node) => !isLocked(node) && metadata.has(node.key)).map((node) => [node.key, node]));
+  function responsiveGain(node, item, channel, edit) {
+    const before = layoutBox(item)[channel];
+    for (const probe of [1, -1]) {
+      const attrs = new Map();
+      for (const { key, attribute, value } of edit(probe)) {
+        if (!attrs.has(key)) attrs.set(key, {});
+        attrs.get(key)[attribute] = value;
+      }
+      if (!attrs.size) continue;
+      const changed = (entry) => attrs.has(entry.key) ? { ...entry, attrs: { ...entry.attrs, ...attrs.get(entry.key) } } : entry;
+      const draft = { ...changed(node), children: node.children.map(changed) };
+      const after = item.measureResponsive(draft)?.[channel];
+      if (Number.isFinite(after) && Math.abs(after - before) > .0001) return (after - before) / probe;
+    }
+    return 0;
+  }
   const positions = new Map();
   const sizes = [new Map(), new Map()];
+  const groupEdits = new Map();
+  const groupPositions = new Set();
+  const groupDimensions = new Set();
   function move(key, axis, delta, visited = new Set()) {
     const node = available.get(key);
     if (!node || visited.has(key)) return;
@@ -362,8 +400,44 @@ export function arrangementEdits(root, targets, elements, controllers, sourceSiz
     }
   }
   for (const target of targets) {
-    if (target.delta != null) move(target.key, target.axis, target.delta);
-    else if (available.has(target.key)) sizes[target.axis].set(target.key, target.size);
+    const { key, axis, delta, size } = target;
+    const node = available.get(key);
+    if (!node) continue;
+    const laidOut = node.tag === "group" && String(node.attrs.advanced ?? "").trim().toLowerCase() === "true" &&
+      ["hz", "vt"].includes(node.attrs.layout);
+    // An authored GearSize page already resizes a laid-out group's members when the page is applied.
+    if (metadata.get(key).measureGroupEdits && (delta != null || !(laidOut && pageGear(node, "gearSize", pages)))) {
+      if (!groupEdits.has(key)) groupEdits.set(key, { key, extent: [], offset: [0, 0] });
+      const group = groupEdits.get(key);
+      if (delta != null) group.offset[axis] = delta;
+      else group.extent[axis] = size;
+    } else if (delta != null) move(key, axis, delta);
+    else sizes[axis].set(key, size);
+  }
+  if (groupEdits.size) {
+    const requests = [...groupEdits.values()];
+    const locked = new Set(nodes.filter(isLocked).map(({ key }) => key));
+    const resize = metadata.get(requests[0].key).measureGroupEdits(requests, locked);
+    if (resize) {
+      const before = new Map(resize.before);
+      for (const [member, next] of resize.after) {
+        const prior = before.get(member);
+        if (!available.has(member) || !prior) continue;
+        for (const [axis, size] of next.actualSize.entries()) {
+          if (Math.abs(size - prior.actualSize[axis]) < .005 || sizes[axis].has(member)) continue;
+          sizes[axis].set(member, size);
+          groupDimensions.add(member);
+        }
+        const moved = next.position.map((value, axis) => value - prior.position[axis]);
+        if (!moved.some((amount) => Math.abs(amount) >= .005) || positions.has(member)) continue;
+        positions.set(member, moved);
+        groupPositions.add(member);
+      }
+    } else {
+      for (const { key, offset } of requests) {
+        for (const [axis, delta] of offset.entries()) if (delta) move(key, axis, delta);
+      }
+    }
   }
   const ownerSource = [0, 0, ...sourceSize], owner = [0, 0, ...viewSize];
   function relationTarget(relation) {
@@ -396,6 +470,11 @@ export function arrangementEdits(root, targets, elements, controllers, sourceSiz
       }
     }
     const requested = positions.get(node.key)?.[axis];
+    const item = metadata.get(node.key);
+    if (requested !== undefined && item?.measureResponsive && !groupPositions.has(node.key)) {
+      gain = responsiveGain(node, item, axis, (probe) =>
+        movePositions(root, node, axis === 0 ? [probe, 0] : [0, probe], controllers, viewSize, isLocked, false));
+    }
     const saved = requested !== undefined && Math.abs(gain) > 1e-9 ? (requested - incoming) / gain : 0;
     const result = { saved, source: gear ? 0 : saved, layout: incoming + saved * gain };
     visiting.delete(node.key);
@@ -406,7 +485,9 @@ export function arrangementEdits(root, targets, elements, controllers, sourceSiz
   for (const key of positions.keys()) {
     const node = available.get(key);
     const offset = [0, 1].map((axis) => solveMove(node, axis).saved);
-    if (offset.some((value) => Math.abs(value) >= .005)) edits.push(...movePositions(root, node, offset, controllers, viewSize, isLocked, false));
+    if (offset.some((value) => Math.abs(value) >= .005)) {
+      edits.push(...movePositions(root, node, offset, controllers, viewSize, isLocked, false, groupPositions.has(key)));
+    }
   }
   const solvedSizes = [new Map(), new Map()];
   function solveSize(node, axis, visiting = new Set()) {
@@ -416,6 +497,19 @@ export function arrangementEdits(root, targets, elements, controllers, sourceSiz
     const initial = { source: boxValues(item.sourceBounds ?? item.bounds)[axis + 2], layout: layoutBox(item)[axis + 2] };
     if (visiting.has(key)) return initial;
     visiting.add(key);
+    const size = sizes[axis].get(key);
+    const state = pageGear(node, "gearSize", pages);
+    if (item.measureResponsive && !groupDimensions.has(key)) {
+      const fallback = boxValues(item.sourceBounds ?? item.bounds).slice(2);
+      const authored = Number(readResizeSource(node, fallback, state).tuple[axis]);
+      const gain = size === undefined ? 0 : responsiveGain(node, item, axis + 2, (probe) =>
+        resizeSource(node, axis === 0 ? [limitedExtent(node, axis, authored + probe)] : [undefined, limitedExtent(node, axis, authored + probe)], fallback, state));
+      const saved = gain ? limitedExtent(node, axis, authored + (size - initial.layout) / gain) : authored;
+      const result = { saved, state, source: state ? initial.source : saved, layout: initial.layout + gain * (saved - authored) };
+      visiting.delete(key);
+      solvedSizes[axis].set(key, result);
+      return result;
+    }
     const original = { gain: 1, bias: 0 };
     const next = { gain: 1, bias: 0 };
     const dimension = axis === 0 ? "width" : "height";
@@ -434,11 +528,13 @@ export function arrangementEdits(root, targets, elements, controllers, sourceSiz
         } else result.bias += geometry.layout - geometry.source;
       }
     }
-    const size = sizes[axis].get(key);
-    const state = pageGear(node, "gearSize", pages);
     const raw = (initial.layout - original.bias) / (original.gain || 1);
     const requested = size !== undefined && Math.abs(next.gain) > 1e-9;
-    const saved = requested ? limitedExtent(node, axis, (size - next.bias) / next.gain) : raw;
+    let saved = raw;
+    if (requested) {
+      const extent = (size - next.bias) / next.gain;
+      saved = groupDimensions.has(key) ? Math.max(0, Math.trunc(extent)) : limitedExtent(node, axis, extent);
+    }
     const result = { saved, state, source: requested && !state ? saved : initial.source, layout: next.gain * saved + next.bias };
     visiting.delete(key);
     solvedSizes[axis].set(key, result);

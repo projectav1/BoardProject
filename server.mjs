@@ -4,17 +4,24 @@ import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { promisify } from 'node:util';
+import { gzip, gunzip } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { inspectProject, parseXml, applyXmlOperations } from './lib/fairy-project.mjs';
+import { inspectProject, parseXml, applyXmlOperations, normalizeLegacyLoader3D } from './lib/fairy-project.mjs';
 import { openFairyStore, pathKey, RequestError, sha256 } from './lib/fairy-store.mjs';
 import { sourceZip } from './lib/fairy-zip.mjs';
 import { createNativePublisher } from './lib/fairy-native.mjs';
 import { prepareResourcePackage, readResourcePackage } from './lib/fairy-transfer.mjs';
-import { imageRegistry, imageSize, rasterMime, readImageResource, replacementSize, updateImageResource } from './lib/fairy-image.mjs';
+import { createYouTrackBridge, youTrackConnectPage } from './lib/fairy-youtrack.mjs';
+import { imageRegistry, imageSize, rasterMime, readImageResource, readStaticPngSize, replacementSize, updateImageResource } from './lib/fairy-image.mjs';
 import { toolbarCursorArea } from './widgets/studio/fairy-cursor-controls.mjs';
+import { validSharedInputEdit, validSharedInputRestore, validSharedInputText } from './widgets/studio/fairy-input.mjs';
+import { livePanelFields, livePanelNames, liveSceneField, liveSceneFields, patchLiveScene } from './widgets/studio/fairy-live-scene.mjs';
 import { apiLanguage, localizedError, localizedWarnings, localizedJob, localizedHistory } from './lib/fairy-api-language.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
+const gzipBytes = promisify(gzip);
+const gunzipBytes = promisify(gunzip);
 const uuidPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const hashPattern = /^[a-f0-9]{64}$/;
 const maxFile = 64 * 1024 * 1024;
@@ -22,30 +29,40 @@ const maxProject = 1024 * 1024 * 1024;
 const maxFiles = 10000;
 const uploadLifetime = 30 * 60 * 1000;
 const cursorLifetime = 5000;
+const cursorWait = 650;
 const cursorColors = ['#7fbcff', '#f5a66b', '#57dbc3', '#cd9eff', '#ff91a8', '#b4d978', '#f4d272', '#8bbeef', '#ffaaed', '#86dc88', '#a4aaff', '#75dbe9'];
 const cursorAreas = new Set(['canvas', 'topbar', 'library', 'hierarchy', 'inspector', 'tabs', 'tools', 'states', 'strip', 'rail', 'footer', 'workspace']);
 const liveBodyLimit = 1024 * 1024;
+const liveViewerBodyLimit = 8 * 1024;
 const liveNodeLimit = 4500;
 const liveStringLimit = 64 * 1024;
 const livePanelLength = 60000;
 const livePanelLimit = 512 * 1024;
-const livePanelNames = ['library', 'hierarchy', 'inspector', 'states', 'tabs'];
 const liveInteractionLifetime = 3000;
 const liveInteractionLimit = 32;
-const livePlayKinds = new Set(['play', 'play-press', 'play-release']);
+const liveDragMoveLimit = 8;
+const liveDragSampleLimit = 32;
+const liveDragElapsedLimit = 86_400_000;
+const livePlayKinds = new Set(['play', 'play-press', 'play-release', 'play-scroll', 'play-scroll-drag', 'play-slider', 'play-input']);
+const livePlayModifierKeys = ['shiftKey', 'ctrlKey', 'metaKey'];
 const liveInteractionKinds = new Set(['activate', 'open', 'choose', 'select-node', ...livePlayKinds]);
 const liveCoordinateLimit = 1e7;
+const liveScrollDeltaLimit = 4096;
 const livePeerPattern = /^[a-f0-9]{24}$/;
 const liveKeyPattern = /^[A-Za-z0-9_:-]{1,500}$/;
+const liveScrollKeyPattern = /^root[:/][A-Za-z0-9_:-]+(?:\/[A-Za-z0-9_:-]+)*$/;
 const liveXmlName = /^[:_\p{L}][:_\p{L}\p{M}\p{N}.\-\u00b7\u200c\u200d\u203f\u2040]{0,127}$/u;
 const prototypeKeys = new Set(['__proto__', 'constructor', 'prototype']);
 const liveMapOptions = ['pages', 'objectVisibility', 'interactions'];
-const liveObservationFields = ['scroll', 'controllers', 'buttons', 'frames', 'gears'];
-const liveOptions = ['device', 'orientation', 'safeArea', 'showSafeArea', 'branch', 'transition', 'sampleValues', 'playing',
-  'hiddenIds', 'observation', ...liveMapOptions];
+const liveObservationFields = ['scroll', 'controllers', 'buttons', 'frames', 'gears', 'positions', 'layouts', 'safeLayouts', 'loaderSizes', 'textAlpha', 'orders', 'buttonProperties'];
+const liveOptions = ['device', 'orientation', 'safeArea', 'showSafeArea', 'branch', 'transition', 'sampleValues', 'playing', 'playSession',
+  'hiddenIds', 'observation', 'groupScope', 'colorSpace', ...liveMapOptions];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const projectAssets = /^assets(?:_[^/]+)?\//;
 const jsonSettings = /^settings\/[^/]+\.json$/i;
+const componentPreloadLimit = 48;
+const componentPreloadInput = 512 * 1024;
+const componentPreloadOutput = 1024 * 1024;
 
 function invalid(message) {
   return new RequestError(400, 'invalid_request', message);
@@ -96,13 +113,15 @@ function fileRevision(url) {
   return Number(value);
 }
 
-function checkLocal(request, api) {
+function checkLocal(request, api, hostedOrigin) {
   const address = request.socket.remoteAddress;
   const host = request.headers.host || '';
   const origin = request.headers.origin;
+  const acceptedHost = hostedOrigin ? hostedOrigin === 'https://' + host.toLowerCase() :
+    /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(host);
   if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address) ||
-      !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(host) ||
-      (origin && origin !== 'http://' + host) || (api && request.headers['sec-fetch-site'] === 'cross-site')) {
+      !acceptedHost || (origin && origin !== (hostedOrigin ?? 'http://' + host)) ||
+      (api && request.headers['sec-fetch-site'] === 'cross-site')) {
     throw new RequestError(403, 'forbidden', 'Bu servis yalnızca yerel Atölye oturumuna açıktır.');
   }
 }
@@ -135,11 +154,23 @@ async function body(request, max) {
   return Buffer.concat(chunks, size);
 }
 
-async function jsonBody(request, optional = false, limit = 8 * 1024 * 1024) {
-  const bytes = await body(request, limit);
+async function jsonBody(request, optional = false, limit = 8 * 1024 * 1024, allowGzip = false) {
+  const encoding = request.headers['content-encoding']?.toLowerCase();
+  if (encoding && encoding !== 'identity' && !(allowGzip && encoding === 'gzip')) {
+    request.resume();
+    throw new RequestError(415, 'content_encoding', 'İstek sıkıştırması desteklenmiyor.');
+  }
+  let bytes = await body(request, limit);
   if (optional && bytes.length === 0) return {};
   if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')) {
     throw new RequestError(415, 'content_type', 'İstek JSON biçiminde olmalı.');
+  }
+  if (encoding === 'gzip') {
+    try { bytes = await gunzipBytes(bytes, { maxOutputLength: limit }); }
+    catch (error) {
+      if (error.code === 'ERR_BUFFER_TOO_LARGE') throw new RequestError(413, 'payload_limit', 'Dosya veya istek boyutu sınırı aşıldı.');
+      throw invalid('JSON okunamadı.');
+    }
   }
   let input;
   try { input = JSON.parse(utf8.decode(bytes)); } catch { throw invalid('JSON okunamadı.'); }
@@ -159,7 +190,7 @@ const liveControlText = (value, min) => typeof value === 'string' && value.lengt
   !/[\x00-\x1f\x7f]/.test(value);
 
 function validLivePanels(panels) {
-  if (!presenceShape(panels, [...livePanelNames, 'popup', 'scroll', 'layout']) ||
+  if (!presenceShape(panels, livePanelFields) ||
       (panels.popup !== undefined && !liveControlText(panels.popup, 1))) return false;
   const layout = panels.layout;
   if (layout !== undefined && (!presenceShape(layout, ['library', 'inspector', 'packages', 'libraryOpen', 'inspectorOpen']) ||
@@ -177,24 +208,137 @@ function validLivePanels(panels) {
     Object.values(panels.scroll).every(offset => presencePoint(offset, 0, liveCoordinateLimit)));
 }
 
+function validLiveScrollDrag(value) {
+  if (!presenceShape(value, ['id', 'phase', 'samples', 'touch']) ||
+      !Number.isSafeInteger(value.id) || value.id < 1 ||
+      !Array.isArray(value.samples) || value.samples.length > liveDragSampleLimit) return false;
+  const { phase, samples, touch } = value;
+  if (phase === 'start') {
+    if (typeof touch !== 'boolean' || samples.length !== 1 || samples[0]?.[2] !== 0) return false;
+  } else {
+    if (Object.hasOwn(value, 'touch')) return false;
+    if (phase === 'cancel') return samples.length === 0;
+    if (phase !== 'move' && (phase !== 'end' || !samples.length)) return false;
+  }
+  return samples.every((sample, index) => Array.isArray(sample) && sample.length === 3 &&
+    presencePoint(sample.slice(0, 2), -liveCoordinateLimit, liveCoordinateLimit) &&
+    Number.isFinite(sample[2]) && sample[2] >= (samples[index - 1]?.[2] ?? 0) && sample[2] <= liveDragElapsedLimit);
+}
+
 function validLiveInteraction(interaction) {
-  if (!presenceShape(interaction, ['path', 'revision', 'kind', 'key', 'value']) ||
+  if (!presenceShape(interaction, ['path', 'revision', 'kind', 'key', 'value', 'playSession']) ||
       !liveInteractionKinds.has(interaction.kind) || !liveControlText(interaction.key, 1) ||
       !Number.isSafeInteger(interaction.revision) || interaction.revision < 1) return false;
+  if (interaction.playSession !== undefined && (!livePlayKinds.has(interaction.kind) ||
+      typeof interaction.playSession !== 'string' || !uuidPattern.test(interaction.playSession))) return false;
   projectPath(interaction.path);
   if (interaction.kind === 'choose') return liveControlText(interaction.value, 0);
-  return interaction.value === undefined || interaction.kind === 'play-release' && interaction.value === 'click';
+  if (interaction.kind === 'play-scroll') {
+    const { key, value } = interaction;
+    return liveScrollKeyPattern.test(key) && presenceShape(value, ['delta', 'page', 'shift']) &&
+      typeof value.page === 'boolean' && typeof value.shift === 'boolean' &&
+      presencePoint(value.delta, -liveScrollDeltaLimit, liveScrollDeltaLimit) &&
+      value.delta.some(axis => axis !== 0);
+  }
+  if (interaction.kind === 'play-scroll-drag') {
+    return liveScrollKeyPattern.test(interaction.key) && validLiveScrollDrag(interaction.value);
+  }
+  if (interaction.kind === 'play-slider') {
+    const { key, value } = interaction;
+    return (key === 'root:slider' || key.startsWith('root/') && liveScrollKeyPattern.test(key)) &&
+      (Number.isFinite(value) && value >= 0 && value <= 1 ||
+        ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(value));
+  }
+  if (interaction.kind === 'play-input') {
+    const { key, value } = interaction;
+    return key.startsWith('root/') && liveScrollKeyPattern.test(key) &&
+      (typeof value === 'string' ? validSharedInputText(value) : validSharedInputEdit(value) || validSharedInputRestore(value));
+  }
+  const { kind, value } = interaction;
+  if (value === undefined || kind === 'play-release' && value === 'click') return true;
+  const rightClick = kind === 'play' && value?.button === 2;
+  return (kind === 'play' || kind === 'play-release') &&
+    presenceShape(value, rightClick ? [...livePlayModifierKeys, 'button'] : livePlayModifierKeys) &&
+    livePlayModifierKeys.every(key => Object.hasOwn(value, key) && typeof value[key] === 'boolean') &&
+    (rightClick || livePlayModifierKeys.some(key => value[key]));
+}
+
+function interactionMatchesPlay(action, { playing, playSession }) {
+  return !livePlayKinds.has(action.kind) || playing === true && action.playSession === playSession;
+}
+
+function isLiveDragMove(action) {
+  return action.kind === 'play-scroll-drag' && action.value.phase === 'move';
+}
+
+function isLatestPlaySample(action) {
+  return action?.kind === 'play-input' && typeof action.value === 'string' ||
+    action?.kind === 'play-slider' && typeof action.value === 'number';
+}
+
+function queueLiveInteraction(entry, action, now) {
+  const pending = (entry.interactions ?? []).filter(command => command.expires > now);
+  entry.interactions = pending;
+  // Keep sent actions in the same capacity budget without coalescing them after delivery.
+  const delivered = entry.interactionDelivery?.pending.filter(command => command.expires > now) ?? [];
+  const limit = liveInteractionLimit - delivered.length;
+  const latest = isLatestPlaySample(action);
+  const tail = pending.at(-1)?.action;
+  const next = { action, expires: now + liveInteractionLifetime };
+  if (latest && tail?.kind === action.kind && isLatestPlaySample(tail) && tail.origin === action.origin &&
+      tail.path === action.path && tail.revision === action.revision && tail.key === action.key) {
+    pending[pending.length - 1] = next;
+    return true;
+  }
+  if (isLiveDragMove(action)) {
+    if ([...delivered, ...pending].filter(command => isLiveDragMove(command.action)).length >= liveDragMoveLimit) return;
+  } else if (pending.length >= limit) {
+    let disposable = pending.findIndex(command => isLatestPlaySample(command.action));
+    if (disposable === -1 && !latest) disposable = pending.findIndex(command => isLiveDragMove(command.action));
+    if (disposable !== -1) pending.splice(disposable, 1);
+  }
+  if (pending.length >= limit) return false;
+  pending.push(next);
+  return true;
+}
+
+function validLiveOrders(orders) {
+  const scopes = new Set();
+  for (const [scope, keys] of orders) {
+    if (scope.length > 500 || (scope !== 'root' && !liveScrollKeyPattern.test(scope)) || scopes.has(scope) ||
+        !liveKeys(keys) || new Set(keys).size !== keys.length) return false;
+    scopes.add(scope);
+  }
+  return true;
 }
 
 function validLiveOptions(options) {
   if (!presenceShape(options, liveOptions) || liveMapOptions.some(key => options[key] !== undefined && !liveMap(options[key])) ||
       (options.playing !== undefined && typeof options.playing !== 'boolean') ||
+      (options.playSession !== undefined && (options.playing !== true || typeof options.playSession !== 'string' ||
+        !uuidPattern.test(options.playSession))) ||
+      (options.colorSpace !== undefined && options.colorSpace !== 'gamma' && options.colorSpace !== 'linear') ||
+      (options.groupScope !== undefined && !liveControlText(options.groupScope, 1)) ||
       (options.hiddenIds !== undefined && (!Array.isArray(options.hiddenIds) || options.hiddenIds.some(id => typeof id !== 'string')))) return false;
   const observation = options.observation;
   if (observation !== undefined && (!presenceShape(observation, liveObservationFields) ||
       liveObservationFields.some(key => observation[key] !== undefined && !liveMap(observation[key])) ||
       observation.controllers?.some(([, pages]) => !liveMap(pages)))) return false;
-  if (observation?.scroll?.some(([, point]) => !presencePoint(point, 0, Number.MAX_VALUE)) ||
+  if ((observation?.orders !== undefined && !validLiveOrders(observation.orders)) ||
+      observation?.buttonProperties?.some(([scope, button]) =>
+        !liveScrollKeyPattern.test(scope) || !presenceShape(button, ['checked', 'pages']) || typeof button.checked !== 'boolean' ||
+        !Array.isArray(button.pages) || button.pages.some(row => !Array.isArray(row) || row.length !== 3 ||
+          !['text', 'icon'].includes(row[0]) || typeof row[1] !== 'string' || typeof row[2] !== 'boolean')) ||
+      observation?.textAlpha?.some(([, fallback]) => fallback !== true) ||
+      observation?.scroll?.some(([, point]) => !presencePoint(point, -Number.MAX_VALUE, Number.MAX_VALUE)) ||
+      observation?.positions?.some(([, items]) => !liveMap(items) ||
+        items.some(([, point]) => !presencePoint(point, -liveCoordinateLimit, liveCoordinateLimit))) ||
+      observation?.loaderSizes?.some(([, items]) => !liveMap(items) ||
+        items.some(([, size]) => !presencePoint(size, 0, liveCoordinateLimit))) ||
+      [observation?.layouts, observation?.safeLayouts].some(layouts => layouts?.some(([, items]) => !liveMap(items) ||
+        items.some(([, box]) => !Array.isArray(box) || box.length !== 4 ||
+          !presencePoint(box.slice(0, 2), -liveCoordinateLimit, liveCoordinateLimit) ||
+          !presencePoint(box.slice(2), 0, liveCoordinateLimit)))) ||
       observation?.frames?.some(([, frames]) => !Array.isArray(frames) ||
         frames.some(frame => !presenceObject(frame) || typeof frame.name !== 'string')) ||
       observation?.gears?.some(([, gear]) => !presenceObject(gear) || !Array.isArray(gear.sample) ||
@@ -235,8 +379,16 @@ function validLiveScene(scene) {
 }
 
 function validLiveDraft(live) {
-  if (!presenceShape(live, ['version', 'dirty', 'scene', 'gesture']) || !Number.isSafeInteger(live.version) ||
+  if (!presenceShape(live, ['version', 'dirty', 'scene', 'delta', 'gesture', 'tooltip']) || !Number.isSafeInteger(live.version) ||
       live.version < 1 || typeof live.dirty !== 'boolean' || (live.scene !== undefined && !validLiveScene(live.scene))) return false;
+  const delta = live.delta;
+  if (delta !== undefined && (live.scene !== undefined || !presenceShape(delta, ['base', 'changes']) ||
+      !Number.isSafeInteger(delta.base) || delta.base < 1 || delta.base >= live.version ||
+      !presenceShape(delta.changes, liveSceneFields) || !Object.keys(delta.changes).length ||
+      delta.changes.panels !== undefined && typeof delta.changes.panels !== 'boolean')) return false;
+  const { tooltip } = live;
+  if (tooltip != null && (!Array.isArray(tooltip) || tooltip.length !== 2 || !liveControlText(tooltip[0], 1) ||
+      !liveScrollKeyPattern.test(tooltip[0]) || !presencePoint(tooltip[1], -liveCoordinateLimit, liveCoordinateLimit))) return false;
   const { gesture } = live;
   if (gesture === null) return true;
   if (!presenceShape(gesture, ['keys', 'offset', 'resize']) || !liveKeys(gesture.keys) ||
@@ -245,15 +397,28 @@ function validLiveDraft(live) {
     presencePoint(gesture.resize.extent, 0, liveCoordinateLimit) && presencePoint(gesture.resize.origin, -liveCoordinateLimit, liveCoordinateLimit);
 }
 
-function json(response, data, code = 200, language) {
-  const bytes = Buffer.from(JSON.stringify(data));
-  response.writeHead(code, {
+function json(response, data, code = 200, language, request) {
+  return jsonBytes(response, Buffer.from(JSON.stringify(data)), code, language, request);
+}
+
+function jsonBytes(response, bytes, code, language, request) {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': bytes.length,
     'Cache-Control': 'no-store',
     ...(language && { 'Content-Language': language, Vary: 'Accept-Language' })
-  });
-  response.end(bytes);
+  };
+  if (request && bytes.length >= 4096) {
+    headers.Vary = language ? 'Accept-Language, Accept-Encoding' : 'Accept-Encoding';
+    if (acceptsGzip(request.headers['accept-encoding'])) {
+      return gzipBytes(bytes, { level: 1 }).then(compressed => {
+        if (!response.destroyed) response.writeHead(code, {
+          ...headers, 'Content-Length': compressed.length, 'Content-Encoding': 'gzip',
+        }).end(compressed);
+      });
+    }
+  }
+  response.writeHead(code, headers).end(bytes);
 }
 
 function checkImportSize(files, size) {
@@ -331,8 +496,48 @@ const staticTypes = {
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
-  '.png': 'image/png'
+  '.png': 'image/png',
+  '.otf': 'font/otf',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8'
 };
+const compressedStatic = new Map();
+const compressibleStaticTypes = new Set(['.html', '.js', '.mjs', '.css', '.svg', '.wasm', '.txt']);
+
+function acceptsGzip(header) {
+  let allowed, wildcard;
+  for (const coding of (header ?? '').split(',')) {
+    const [name, ...params] = coding.trim().toLowerCase().split(';');
+    const quality = params.map(param => param.trim()).find(param => param.startsWith('q='));
+    const enabled = quality === undefined || Number(quality.slice(2)) > 0;
+    if (name.trim() === 'gzip') allowed = enabled;
+    if (name.trim() === '*') wildcard = enabled;
+  }
+  return allowed ?? wildcard ?? false;
+}
+
+function matchesStaticTag(header, tag) {
+  const opaqueTag = tag.replace(/^W\//, '');
+  return header?.split(',').some(value => {
+    const token = value.trim();
+    return token === '*' || token.replace(/^W\//, '') === opaqueTag;
+  });
+}
+
+async function staticGzip(filename, tag) {
+  let entry = compressedStatic.get(filename);
+  compressedStatic.delete(filename);
+  if (entry?.tag !== tag) {
+    const promise = readFile(filename).then(bytes => gzipBytes(bytes, { level: 4 })).catch(error => {
+      if (compressedStatic.get(filename)?.promise === promise) compressedStatic.delete(filename);
+      throw error;
+    });
+    entry = { tag, promise };
+  }
+  compressedStatic.set(filename, entry);
+  if (compressedStatic.size > 64) compressedStatic.delete(compressedStatic.keys().next().value);
+  return entry.promise;
+}
 
 const previewTypes = {
   '.png': 'image/png',
@@ -343,6 +548,7 @@ const previewTypes = {
   '.svg': 'image/svg+xml',
   '.ttf': 'font/ttf',
   '.otf': 'font/otf',
+  '.ttc': 'font/collection',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.mp3': 'audio/mpeg',
@@ -362,7 +568,7 @@ async function staticFile(path, request, response) {
   if (path === '/fairy') path = '/fairy.html';
   if (path === '/lib/fairy-project.mjs') filename = join(root, 'lib', 'fairy-project.mjs');
   else {
-    const match = /^\/(?:widgets\/studio\/)?([a-zA-Z0-9_-]+\.(?:html|css|m?js|png|svg))$/.exec(path);
+    const match = /^\/(?:widgets\/studio\/)?([a-zA-Z0-9_-]+\.(?:html|css|m?js|png|svg)|source-han-sans-cn-medium(?:\.otf|-license\.txt)|fairy-font-atlas\.wasm|freetype-license\.txt)$/.exec(path);
     if (!match) return false;
     filename = join(root, 'widgets', 'studio', match[1]);
   }
@@ -372,12 +578,19 @@ async function staticFile(path, request, response) {
     throw error;
   }
   if (!info.isFile()) return false;
-  response.writeHead(200, {
-    'Content-Type': staticTypes[extname(filename)],
-    'Content-Length': info.size,
-    'Cache-Control': 'no-cache'
-  });
+  const extension = extname(filename);
+  const tag = `W/"${info.ino}-${info.size}-${info.mtimeMs}-${info.ctimeMs}"`;
+  const compressible = info.size >= 1024 && info.size <= 4 * 1024 * 1024 && compressibleStaticTypes.has(extension);
+  const headers = { 'Cache-Control': 'no-cache', ETag: tag, ...(compressible && { Vary: 'Accept-Encoding' }) };
+  if (matchesStaticTag(request.headers['if-none-match'], tag)) {
+    response.writeHead(304, headers).end();
+    return true;
+  }
+  const compressed = compressible && acceptsGzip(request.headers['accept-encoding']) ? await staticGzip(filename, tag) : undefined;
+  response.writeHead(200, { ...headers, 'Content-Type': staticTypes[extension],
+    'Content-Length': compressed?.length ?? info.size, ...(compressed && { 'Content-Encoding': 'gzip' }) });
   if (request.method === 'HEAD') response.end();
+  else if (compressed) response.end(compressed);
   else await pipeline(createReadStream(filename), response);
   return true;
 }
@@ -569,16 +782,155 @@ function transformFile(original, change) {
   }
 }
 
-export function createServer({ source, editor, trustedLuaRoot, authorize = localAuthorization, store: injectedStore } = {}) {
+export function createServer({ source, editor, trustedLuaRoot, authorize = localAuthorization, store: injectedStore, youTrack } = {}) {
   const data = join(root, '.fairyboard');
   const store = injectedStore ?? openFairyStore(data);
+  const hosted = createYouTrackBridge(youTrack, store.workspace);
+  const authorizeRequest = hosted?.authorize ?? authorize;
   const imports = new Map();
   const cursors = new Map();
+  const catalogs = new Map();
+  const rasterSizes = new Map();
+  async function populateRasterSizes(catalog, files) {
+    const byPath = new Map(files.map(file => [file.path, file]));
+    const images = catalog.resources.filter(resource => /\.png$/i.test(resource.path) && byPath.has(resource.path));
+    let next = 0;
+    let complete = true;
+    async function readSizes() {
+      while (next < images.length) {
+        const resource = images[next++];
+        const file = byPath.get(resource.path);
+        let reading = rasterSizes.get(file.hash);
+        if (!reading) {
+          reading = Promise.resolve().then(() => readStaticPngSize(store.blobPath(file.hash, file.size), file.size))
+            .catch(() => {
+              complete = false;
+              if (rasterSizes.get(file.hash) === reading) rasterSizes.delete(file.hash);
+              return undefined;
+            });
+          rasterSizes.set(file.hash, reading);
+          if (rasterSizes.size > 16_384) rasterSizes.delete(rasterSizes.keys().next().value);
+        }
+        const dimensions = await reading;
+        if (dimensions) resource.pixelSize = dimensions;
+        if (dimensions === undefined) complete = false;
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(12, images.length) }, readSizes));
+    return complete;
+  }
+  function revisionCatalog(id, revision) {
+    const workspace = store.workspace(id);
+    const selected = revision ?? workspace.revision;
+    const key = id + ':' + selected;
+    const now = Date.now();
+    let entry = catalogs.get(key);
+    catalogs.delete(key);
+    if (!entry || entry.expires <= now) {
+      const state = store.snapshot(id, selected);
+      entry = { expires: now + 5 * 60 * 1000, compressed: new Map() };
+      const discard = () => { if (catalogs.get(key) === entry) catalogs.delete(key); };
+      entry.promise = inspect(state.files, file => readFile(store.blobPath(file.hash, file.size))).then(async catalog => {
+        const complete = await populateRasterSizes(catalog, state.files);
+        const value = { ...catalog, revision: state.revision, workspaceId: id, workspaceName: state.name, supportsCurrentBase: true };
+        if (!complete || Buffer.byteLength(JSON.stringify(value)) > 2 * 1024 * 1024) discard();
+        return value;
+      }).catch(error => {
+        discard();
+        throw error;
+      });
+    }
+    catalogs.set(key, entry);
+    if (catalogs.size > 6) catalogs.delete(catalogs.keys().next().value);
+    return entry;
+  }
+  async function componentDocument(path, file, filename) {
+    try {
+      const parsed = parseXml(decodeXml(await readFile(filename)));
+      return { path, hash: file.hash, root: parsed, revision: file.revision };
+    } catch (error) {
+      throw new RequestError(422, 'component_invalid', 'Bileşen XML dosyası okunamadı.', { detail: error.message });
+    }
+  }
+  async function directComponents(id, source, response, outputLimit) {
+    const cached = catalogs.get(id + ':' + source.revision);
+    if (!cached || cached.expires <= Date.now() || source.root.tag !== 'component' || outputLimit <= 0) return [];
+    const catalog = await cached.promise.catch(() => null);
+    if (!catalog || response.destroyed) return [];
+    const components = new Map(catalog.resources.filter(({ kind }) => kind === 'component').map(item => [item.path, item]));
+    const owner = components.get(source.path);
+    if (!owner) return [];
+    const targets = new Set();
+    for (const reference of catalog.references) {
+      if (reference.path !== source.path || reference.target === source.path) continue;
+      const target = components.get(reference.target);
+      if (target && (!target.branch || target.branch === owner.branch)) targets.add(target.path);
+      if (targets.size >= componentPreloadLimit) break;
+    }
+    const files = [];
+    let input = 0;
+    for (const requested of targets) {
+      try {
+        const path = projectPath(requested);
+        if (!projectAssets.test(path) || extname(path).toLowerCase() !== '.xml') continue;
+        const file = store.file(id, path, source.revision);
+        if (!Number.isSafeInteger(file.size) || file.size <= 0 || input + file.size > componentPreloadInput) continue;
+        files.push({ path, file });
+        input += file.size;
+      } catch {
+        // A failed speculative read stays eligible for the normal component route.
+      }
+    }
+    const dependencies = [];
+    let output = 0;
+    for (let offset = 0; offset < files.length && !response.destroyed && output < outputLimit; offset += 8) {
+      const batch = await Promise.allSettled(files.slice(offset, offset + 8).map(async ({ path, file }) => {
+        const document = await componentDocument(path, file, store.blobPath(file.hash, file.size));
+        return document.root.tag === 'component' ? JSON.stringify(document) : null;
+      }));
+      for (const result of batch) {
+        if (result.status !== 'fulfilled' || !result.value) continue;
+        const bytes = Buffer.byteLength(result.value) + 1;
+        if (output + bytes > outputLimit) continue;
+        dependencies.push(result.value);
+        output += bytes;
+      }
+    }
+    return dependencies;
+  }
+  function wakeCursors(state) {
+    if (!state) return;
+    state.version += 1;
+    for (const finish of state.waiting.values()) finish();
+  }
+  function expireCursors(state, now) {
+    let changed = false;
+    for (const [key, entry] of state.room) {
+      if (now - entry.seen < cursorLifetime) continue;
+      state.room.delete(key);
+      changed = true;
+    }
+    if (changed) wakeCursors(state);
+  }
+  function waitForCursors(state, key, response) {
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        response.off('close', finish);
+        state.waiting.delete(key);
+        resolve();
+      };
+      const timer = setTimeout(finish, cursorWait);
+      state.waiting.get(key)?.();
+      state.waiting.set(key, finish);
+      response.once('close', finish);
+    });
+  }
   const pruneCursors = setInterval(() => {
-    const cutoff = Date.now() - cursorLifetime;
-    for (const [id, room] of cursors) {
-      for (const [session, entry] of room) if (entry.seen < cutoff) room.delete(session);
-      if (!room.size) cursors.delete(id);
+    const now = Date.now();
+    for (const [id, state] of cursors) {
+      expireCursors(state, now);
+      if (!state.room.size) cursors.delete(id);
     }
   }, cursorLifetime).unref();
   const nativePublisher = createNativePublisher({ editor, directory: join(data, 'native'), trustedLuaRoot });
@@ -660,6 +1012,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       if (change.path === registry.path) return Buffer.from(xml, 'utf8');
       return replacement.length ? replacement : original;
     });
+    if (result.applied) wakeCursors(cursors.get(id));
     const hashes = new Map(result.files.map((version) => [version.path, version.hash]));
     return {
       ...result,
@@ -722,7 +1075,14 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
   }
 
   async function auth(request, workspaceId, write = false) {
-    const actor = await authorize(request, { workspaceId, write });
+    const actor = await authorizeRequest(request, { workspaceId, write });
+    if (!actor && hosted?.canRequestSession(workspaceId, write)) {
+      throw new RequestError(401, 'youtrack_session_required', 'YouTrack oturumu gerekli. Atölye’yi YouTrack proje sekmesinden yeniden açın.');
+    }
+    const expectedSubject = hosted ? request.headers['x-atolye-subject'] : undefined;
+    if (actor && expectedSubject !== undefined && actor.subject !== expectedSubject) {
+      throw new RequestError(403, 'youtrack_account_changed', 'YouTrack hesabı değişti. Devam etmek için önceki hesabınızla Atölye’yi açın.');
+    }
     if (!actor || !['viewer', 'editor'].includes(actor.role) ||
         typeof actor.name !== 'string' || !actor.name.trim() || actor.name.length > 120 ||
         /[\x00-\x1f\x7f]/.test(actor.name) || (write && actor.role !== 'editor')) {
@@ -732,7 +1092,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     const avatarUrl = avatar && ['https:', 'http:'].includes(avatar.protocol) && !avatar.username && !avatar.password ? avatar.href : null;
     const name = actor.name.trim();
     const identity = typeof actor.id === 'string' && actor.id.trim() && actor.id.length <= 256 ? 'id:' + actor.id.trim() : 'name:' + name;
-    return { role: actor.role, name, avatarUrl, identity };
+    return { role: actor.role, name, avatarUrl, identity, subject: hosted ? actor.subject : undefined };
   }
 
   async function cursorPresence(request, response, id, url, actor, language) {
@@ -741,10 +1101,13 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     if (path && (!projectAssets.test(path) || extname(path).toLowerCase() !== '.xml' || /^package(?:_branch)?\.xml$/i.test(basename(path)))) {
       throw invalid('İmleç konumu bir FairyGUI bileşenine bağlanır.');
     }
-    const input = await jsonBody(request, false, actor.role === 'editor' ? liveBodyLimit : 4096);
-    const { session, sequence, point, area = 'canvas', screen, target, live, watch, interaction, active = true } = input;
+    const editor = actor.role === 'editor';
+    const input = await jsonBody(request, false, editor ? liveBodyLimit : liveViewerBodyLimit, editor);
+    const { session, sequence, point, area = 'canvas', screen, target, live, watch, interaction, interactionAck,
+      interactionSequence, since, active = true } = input;
     if (typeof session !== 'string' || !uuidPattern.test(session) || !Number.isSafeInteger(sequence) || sequence < 1 ||
-        typeof active !== 'boolean' || Object.keys(input).some(key => prototypeKeys.has(key)) || !cursorAreas.has(area) ||
+        typeof active !== 'boolean' || since !== undefined && (!Number.isSafeInteger(since) || since < 0) ||
+        Object.keys(input).some(key => prototypeKeys.has(key)) || !cursorAreas.has(area) ||
         (screen !== undefined && !presencePoint(screen, 0, 1)) ||
         (point !== null && (area === 'canvas' ? !path || !presencePoint(point, -1000, 1000) : !presencePoint(point, 0, 1)))) {
       throw invalid('İmleç oturumu veya konumu geçersiz.');
@@ -757,11 +1120,17 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
         throw invalid('İmleç oturumu veya konumu geçersiz.');
       }
     }
-    if (watch !== undefined && (!presenceShape(watch, ['id', 'version']) || typeof watch.id !== 'string' ||
-        !livePeerPattern.test(watch.id) || !Number.isSafeInteger(watch.version) || watch.version < 0)) {
+    if (watch !== undefined && (!presenceShape(watch, ['id', 'version', 'sceneVersion', 'delta']) || typeof watch.id !== 'string' ||
+        !livePeerPattern.test(watch.id) || !Number.isSafeInteger(watch.version) || watch.version < 0 ||
+        watch.delta !== undefined && typeof watch.delta !== 'boolean' ||
+        watch.sceneVersion !== undefined && (!Number.isSafeInteger(watch.sceneVersion) ||
+          watch.sceneVersion < 1 || watch.sceneVersion > watch.version))) {
       throw invalid(language === 'tr' ? 'Canlı izleme isteği geçersiz.' : 'The live watch request is invalid.');
     }
-    if (interaction !== undefined && (!active || !watch || !validLiveInteraction(interaction))) {
+    if (interaction !== undefined && (!active || !watch || !validLiveInteraction(interaction)) ||
+        interactionAck !== undefined && (!Number.isSafeInteger(interactionAck) || interactionAck < 0 || interactionAck >= sequence) ||
+        interactionSequence !== undefined && (interaction === undefined || !Number.isSafeInteger(interactionSequence) ||
+          interactionSequence < 1 || interactionSequence > sequence)) {
       throw invalid(language === 'tr' ? 'Canlı etkileşim isteği geçersiz.' : 'The live interaction request is invalid.');
     }
     const publishing = live !== undefined && live !== null;
@@ -773,24 +1142,28 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       if (writer.identity !== actor.identity) throw new RequestError(403, 'forbidden', 'Bu çalışma alanı için gerekli izin yok.');
     }
     if (response.destroyed) return;
-    const head = store.workspace(id).revision;
+    let head = store.workspace(id).revision;
     const revision = fileRevision(url) ?? head;
     if (revision > head) throw new RequestError(404, 'revision_not_found', 'Bu revizyon bulunamadı.', { revision: head });
     const component = path ? store.file(id, path, revision).path : undefined;
-    let room = cursors.get(id);
-    if (!room) cursors.set(id, room = new Map());
-    const now = Date.now();
-    for (const [key, entry] of room) if (now - entry.seen >= cursorLifetime) room.delete(key);
+    let state = cursors.get(id);
+    if (!state) cursors.set(id, state = { room: new Map(), waiting: new Map(), version: 0 });
+    const { room } = state;
+    let now = Date.now();
+    expireCursors(state, now);
 
-    const localSession = authorize === localAuthorization && request.headers['x-atolye-user'] === undefined;
+    const localSession = authorizeRequest === localAuthorization && request.headers['x-atolye-user'] === undefined;
     const peerId = sha256((localSession ? 'session:' + session : actor.identity) + '\n' + id).slice(0, 24);
     const key = peerId + ':' + session;
     const previous = room.get(key);
     const liveId = previous?.liveId ?? (localSession ? peerId : sha256(key).slice(0, 24));
     const fresh = !previous || sequence > previous.sequence;
-    const playInteraction = livePlayKinds.has(interaction?.kind);
+    const receivedInteraction = previous?.interactionSequence ?? 0;
+    const enqueueInteraction = fresh && interaction !== undefined &&
+      (interactionSequence === undefined || interactionSequence > receivedInteraction);
     let interactions;
     if (fresh) {
+      state.waiting.get(key)?.();
       const sessions = [...room.values()];
       const sameUser = sessions.filter(entry => entry.peerId === peerId);
       if (!previous && (room.size >= 128 || sameUser.length >= 12)) {
@@ -801,26 +1174,99 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       const used = new Set(sessions.map(entry => entry.color));
       const color = assigned ?? cursorColors.slice(first).concat(cursorColors.slice(0, first)).find(choice => !used.has(choice)) ?? cursorColors[first];
       const moved = !previous || previous.path !== component || previous.revision !== revision || previous.area !== area ||
+        Boolean(point) !== Boolean(previous.point) ||
         point?.some((axis, index) => axis !== previous.point?.[index]) || target?.key !== previous.target?.key ||
         target?.point.some((axis, index) => axis !== previous.target?.point[index]);
       const sameScope = previous?.path === component && previous?.revision === revision;
       let publication = active && sameScope && actor.role === 'editor' && live !== null ? previous.live : undefined;
       let liveVersion = previous?.liveVersion ?? 0;
       if (active && publishing && live.version > liveVersion) {
-        const scene = live.scene ?? publication?.scene;
-        if (!scene) throw new RequestError(409, 'presence_scene_required', language === 'tr' ?
+        let scene = live.scene ?? publication?.scene;
+        if (!scene || live.delta && live.delta.base !== publication?.sceneVersion) {
+          throw new RequestError(409, 'presence_scene_required', language === 'tr' ?
           'Canlı taslağın tam sahnesini yeniden gönderin.' : 'Send the full live draft scene again.');
+        }
+        let sceneBase = publication?.sceneBase;
+        let fieldVersions = publication?.fieldVersions;
+        if (live.scene) {
+          sceneBase = live.version;
+          fieldVersions = {};
+        } else if (live.delta) {
+          const { changes } = live.delta;
+          if (!(changes.panels ?? Boolean(scene.panels)) &&
+              livePanelFields.some(field => changes[field] != null)) {
+            throw invalid(language === 'tr' ? 'Canlı panel değişikliği geçersiz.' : 'The live panel update is invalid.');
+          }
+          scene = patchLiveScene(scene, changes);
+          if (!validLiveScene(scene) || Buffer.byteLength(JSON.stringify(scene)) > liveBodyLimit) {
+            throw invalid(language === 'tr' ? 'Canlı taslak veya sahne geçersiz.' : 'The live draft or scene is invalid.');
+          }
+          fieldVersions = { ...fieldVersions };
+          for (const field of Object.keys(changes)) fieldVersions[field] = live.version;
+          if (changes.panels === false) {
+            for (const field of livePanelFields) fieldVersions[field] = live.version;
+          }
+        }
         liveVersion = live.version;
-        publication = { version: live.version, dirty: live.dirty, scene, gesture: live.gesture };
+        publication = { version: live.version, dirty: live.dirty, scene, sceneBase, fieldVersions,
+          sceneVersion: live.scene || live.delta ? live.version : publication.sceneVersion, gesture: live.gesture,
+          tooltip: scene.options.playing === true ? live.tooltip ?? undefined : undefined };
+      }
+      let queued, interactionDelivery;
+      if (sameScope && publication) {
+        const valid = ({ action, expires }) => expires > now && interactionMatchesPlay(action, publication.scene.options);
+        queued = previous.interactions?.filter(valid);
+        if (interactionAck === undefined) {
+          if (queued?.length) interactions = queued.map(({ action }) => action);
+          queued = undefined;
+        } else {
+          const previousDelivery = previous.interactionDelivery;
+          if (previousDelivery?.version > interactionAck) {
+            const pending = previousDelivery.pending.filter(valid);
+            if (pending.length) interactionDelivery = { version: previousDelivery.version, pending };
+          }
+          if (!interactionDelivery && queued?.length) {
+            // The client sequence stays monotone even if this presence entry expires.
+            interactionDelivery = { version: sequence, pending: queued };
+            queued = undefined;
+          }
+        }
       }
       room.set(key, { peerId, name: actor.name, local: localSession ? session.slice(0, 4).toUpperCase() : null, color, path: component,
         revision, area, point, screen, target, sequence, active, watchId: watch?.id, seen: now, moved: moved ? now : previous.moved,
-        liveId, liveVersion, live: publication });
-      if (sameScope && publication && previous.interactions) {
-        const playing = publication.scene.options.playing === true;
-        const pending = previous.interactions.filter(({ action, expires }) => expires > now &&
-          (playing || !livePlayKinds.has(action.kind)));
-        if (pending.length) interactions = pending.map(({ action }) => action);
+        liveId, liveVersion, live: publication, interactions: queued, interactionDelivery,
+        interactionSequence: enqueueInteraction && interactionSequence !== undefined ? interactionSequence : receivedInteraction });
+      if (moved || active !== previous?.active || publication !== previous?.live || watch?.id !== previous?.watchId ||
+          actor.name !== previous?.name || color !== previous?.color || Boolean(screen) !== Boolean(previous?.screen) ||
+          screen?.some((axis, index) => axis !== previous?.screen?.[index])) wakeCursors(state);
+    }
+    if (enqueueInteraction) {
+      for (const [sessionKey, entry] of room) {
+        if (sessionKey === key || !entry.active || !entry.live || watch?.id !== entry.liveId ||
+            interaction.path !== entry.path || interaction.revision !== entry.revision ||
+            !interactionMatchesPlay(interaction, entry.live.scene.options)) continue;
+        const action = { ...interaction, role: actor.role };
+        if (livePlayKinds.has(action.kind) && action.kind !== 'play') action.origin = liveId;
+        if (queueLiveInteraction(entry, action, now)) wakeCursors(state);
+        break;
+      }
+    }
+    if (active && fresh && since === state.version && live === undefined && interaction === undefined &&
+        interactionAck !== undefined && !room.get(key)?.interactionDelivery) {
+      await waitForCursors(state, key, response);
+      if (response.destroyed) return;
+      const current = await auth(request, id);
+      if (response.destroyed) return;
+      if (current.identity !== actor.identity || current.role !== actor.role) {
+        throw new RequestError(403, 'forbidden', 'Bu çalışma alanı için gerekli izin yok.');
+      }
+      head = store.workspace(id).revision;
+      now = Date.now();
+      const entry = room.get(key);
+      if (entry?.sequence === sequence && entry.live && entry.interactions?.length) {
+        const pending = entry.interactions.filter(({ expires }) => expires > now);
+        if (pending.length) entry.interactionDelivery = { version: sequence, pending };
+        entry.interactions = undefined;
       }
     }
     const localLabel = language === 'tr' ? 'Yerel oturum ' : 'Local session ';
@@ -837,21 +1283,21 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       if (viewing.path) participants.push({ id: entry.peerId, liveId: entry.liveId, name, color: entry.color,
         path: viewing.path, revision: viewing.revision, self: sessionKey === key });
       if (entry.live && sessionKey !== key) {
-        const { version, dirty, scene, gesture } = entry.live;
+        const { version, dirty, scene, sceneVersion, sceneBase, fieldVersions, gesture, tooltip } = entry.live;
         const descriptor = { id: entry.liveId, name, color: entry.color,
           path: entry.path, revision: entry.revision, version, dirty };
         livePeers.push(descriptor);
         if (watch?.id === entry.liveId) {
           watchedCursor = entry;
-          if (version > watch.version) liveView = { ...descriptor, scene, gesture };
-          if (fresh && interaction && interaction.path === entry.path && interaction.revision === entry.revision &&
-              (!playInteraction || scene.options.playing === true)) {
-            entry.interactions = (entry.interactions ?? []).filter(command => command.expires > now);
-            if (entry.interactions.length < liveInteractionLimit) {
-              const action = { ...interaction, role: actor.role };
-              if (playInteraction && interaction.kind !== 'play') action.origin = liveId;
-              entry.interactions.push({ action, expires: now + liveInteractionLifetime });
-            }
+          if (version > watch.version) {
+            liveView = { ...descriptor, sceneVersion, gesture, tooltip };
+            if (watch.delta && watch.sceneVersion >= sceneBase && watch.sceneVersion < sceneVersion) {
+              const changes = {};
+              for (const [field, changedAt] of Object.entries(fieldVersions)) {
+                if (changedAt > watch.sceneVersion) changes[field] = liveSceneField(scene, field);
+              }
+              liveView.delta = { base: watch.sceneVersion, changes };
+            } else if (watch.sceneVersion !== sceneVersion) liveView.scene = scene;
           }
         }
       }
@@ -860,13 +1306,30 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       peers.set(entry.peerId, entry);
     }
     if (watchedCursor?.point) peers.set(watchedCursor.peerId, watchedCursor);
-    return json(response, { revision: head, peers: [...peers.values()].map((entry) => ({
+    const own = room.get(key);
+    const delivery = own?.interactionDelivery;
+    let interactionVersion;
+    if (interactionAck !== undefined && delivery?.version > interactionAck) {
+      const pending = delivery.pending.filter(({ expires }) => expires > now);
+      if (pending.length) {
+        interactions = pending.map(({ action }) => action);
+        interactionVersion = delivery.version;
+      }
+    }
+    return json(response, { revision: head, presenceVersion: state.version, peers: [...peers.values()].map((entry) => ({
       id: entry.peerId, liveId: entry.liveId, name: entry.local ? localLabel + entry.local : entry.name,
       color: entry.color, area: entry.area, point: entry.point, screen: entry.screen,
       target: entry === watchedCursor || entry.path === component && entry.revision === revision ? entry.target : undefined,
       followedOnly: entry === watchedCursor && (entry.peerId === peerId ||
         entry.area === 'canvas' && (entry.path !== component || entry.revision !== revision)),
-    })), livePeers, participants, liveView, interactions, publishedVersion: room.get(key)?.live?.version ?? 0 });
+    })), livePeers, participants, liveView, interactions, interactionVersion,
+      interactionReliable: interactionAck !== undefined ? true : undefined,
+      playSessionScoped: interactionAck !== undefined ? true : undefined,
+      presenceGzip: editor || undefined,
+      presenceSceneDelta: true,
+      tooltipPresence: true,
+      interactionSequence: interactionSequence !== undefined && interactionSequence <= own?.interactionSequence ? interactionSequence : undefined,
+      publishedVersion: own?.live?.version ?? 0 }, 200, undefined, liveView && request);
   }
 
   async function uploadRoute(request, response, url, parts, actor) {
@@ -939,30 +1402,51 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     const url = new URL(request.url, 'http://localhost');
     const parts = url.pathname.split('/').filter(Boolean);
     const api = parts[0] === 'api';
-    checkLocal(request, api);
+    checkLocal(request, api, hosted?.origin);
+    if (hosted && url.pathname === '/fairy/connect' && request.method === 'GET') {
+      const connectLanguage = url.searchParams.get('lang');
+      return youTrackConnectPage(response, ['en', 'tr'].includes(connectLanguage) ? connectLanguage : language);
+    }
     if (url.pathname === '/fairy/' && ['GET', 'HEAD'].includes(request.method)) {
       response.writeHead(308, { Location: '/fairy.html' + url.search }).end();
       return;
     }
     if (!api && ['GET', 'HEAD'].includes(request.method) && await staticFile(url.pathname, request, response)) return;
     if (api && parts[1] === 'health' && parts.length === 2 && request.method === 'GET') return json(response, { ok: true });
+    if (hosted && url.pathname === '/api/youtrack/launch' && request.method === 'POST') {
+      hosted.requireService(request);
+      return json(response, hosted.launch(await jsonBody(request, false, 4096)), 201);
+    }
+    if (hosted && url.pathname === '/api/youtrack/session' && request.method === 'POST') {
+      const { ticket } = await jsonBody(request, false, 1024);
+      const { workspaceId, cookie } = hosted.exchange(request, ticket);
+      response.setHeader('Set-Cookie', cookie);
+      return json(response, { workspaceId });
+    }
     if (api && parts[1] === 'imports') {
       return uploadRoute(request, response, url, parts, await auth(request, undefined, true));
     }
     if (!api || parts[1] !== 'workspaces') throw new RequestError(404, 'not_found', 'İşlem bulunamadı.');
 
     if (parts.length === 2 && request.method === 'GET') {
-      await auth(request);
+      const requested = hosted ? url.searchParams.get('workspace') ?? undefined : undefined;
+      const actor = await auth(request, requested);
       const workspaces = [];
+      const expectedSubject = hosted ? request.headers['x-atolye-subject'] : undefined;
       for (const workspace of store.list()) {
-        const actor = await authorize(request, { workspaceId: workspace.id, write: false });
-        if (actor && ['viewer', 'editor'].includes(actor.role)) workspaces.push(workspace);
+        const permitted = await authorizeRequest(request, { workspaceId: workspace.id, write: false });
+        if (permitted && ['viewer', 'editor'].includes(permitted.role) &&
+            (expectedSubject === undefined || permitted.subject === actor.subject)) {
+          workspaces.push(hosted ? { ...workspace, role: permitted.role } : workspace);
+        }
       }
-      const configured = source ? await realpath(source).catch(() => null) : null;
+      const configured = !hosted && source ? await realpath(source).catch(() => null) : null;
       const imported = configured ? store.bySource(sha256(Buffer.from(pathKey(configured)))) : null;
-      const preset = source ? { name: basename(source), imported: !!imported } : undefined;
+      const preset = !hosted && source ? { name: basename(source), imported: !!imported } : undefined;
       const choices = workspaces.map((item) => imported?.id === item.id ? { ...item, name: preset.name } : item);
-      return json(response, { workspaces: choices, preset, nativePublish: !!nativePublisher, nativeLua: !!nativePublisher?.luaAvailable });
+      const nativeColorSpace = hosted ? undefined : await nativePublisher?.colorSpace();
+      return json(response, { workspaces: choices, preset, nativePublish: !!nativePublisher,
+        nativeLua: !!nativePublisher?.luaAvailable, nativeColorSpace, youTrack: hosted ? { role: actor.role, subject: actor.subject } : undefined });
     }
     if (parts.length === 3 && parts[2] === 'import-source' && request.method === 'POST') {
       const actor = await auth(request, undefined, true);
@@ -986,12 +1470,23 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     const actor = await auth(request, id, request.method !== 'GET');
 
     if (request.method === 'GET' && action === 'catalog') {
-      const state = store.snapshot(id, fileRevision(url));
-      const catalog = await inspect(state.files, file => readFile(store.blobPath(file.hash, file.size)));
-      return json(response, {
-        ...catalog, warnings: localizedWarnings(catalog.warnings, language),
-        revision: state.revision, workspaceId: id, workspaceName: state.name, supportsCurrentBase: true
-      }, 200, language);
+      const entry = revisionCatalog(id, fileRevision(url));
+      const catalog = await entry.promise;
+      const compress = acceptsGzip(request.headers['accept-encoding']);
+      const encode = () => Buffer.from(JSON.stringify({ ...catalog, warnings: localizedWarnings(catalog.warnings, language) }));
+      if (compress && !entry.compressed.has(language)) {
+        entry.compressed.set(language, gzipBytes(encode(), { level: 4 }).catch(error => {
+          entry.compressed.delete(language);
+          throw error;
+        }));
+      }
+      const bytes = compress ? await entry.compressed.get(language) : encode();
+      response.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8', 'Content-Length': bytes.length, 'Cache-Control': 'no-store',
+        'Content-Language': language, Vary: 'Accept-Language, Accept-Encoding', ...(compress && { 'Content-Encoding': 'gzip' }),
+        ...(actor.subject && { 'X-Atolye-Subject': actor.subject }),
+      });
+      return response.end(bytes);
     }
     if (request.method === 'GET' && action === 'history') {
       return json(response, { revisions: localizedHistory(store.history(id), language) }, 200, language);
@@ -1036,36 +1531,60 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       response.setHeader('ETag', etag);
       if (action === 'component') {
         if (!projectAssets.test(path) || extname(path).toLowerCase() !== '.xml') throw invalid('Bileşen yolu XML olmalı.');
-        let parsed;
-        try { parsed = parseXml(decodeXml(await readFile(filename))); } catch (error) {
-          throw new RequestError(422, 'component_invalid', 'Bileşen XML dosyası okunamadı.', { detail: error.message });
-        }
-        return json(response, { path, hash: file.hash, root: parsed, revision: file.revision });
+        const component = await componentDocument(path, file, filename);
+        if (url.searchParams.get('dependencies') !== 'direct') return json(response, component);
+        const prefix = JSON.stringify(component).slice(0, -1) + ',"dependencies":[';
+        const dependencies = await directComponents(id, component, response, componentPreloadOutput - Buffer.byteLength(prefix) - 2);
+        if (response.destroyed) return;
+        // The root's file hash is not a validator for this larger representation.
+        response.removeHeader('ETag');
+        return jsonBytes(response, Buffer.from(prefix + dependencies.join(',') + ']}'), 200, undefined, request);
       }
-      if (request.headers['if-none-match'] === etag) {
+      const font = projectAssets.test(path) && /\.(?:ttf|otf|ttc)$/i.test(path) &&
+        file.size >= 4096 && file.size <= 2 * 1024 * 1024;
+      const useGzip = font && acceptsGzip(request.headers['accept-encoding']);
+      const representation = useGzip ? 'W/"' + file.hash + '-gzip"' : etag;
+      if (font) {
+        response.setHeader('ETag', representation);
+        response.setHeader('Vary', 'Accept-Encoding');
+        response.setHeader('Cache-Control', 'private, no-cache');
+      }
+      const validator = request.headers['if-none-match'];
+      if (font ? matchesStaticTag(validator, representation) : validator === etag) {
         response.writeHead(304).end();
         return;
       }
+      const compressed = useGzip ? await staticGzip(filename, representation) : undefined;
+      if (response.destroyed) return;
       const contentType = previewTypes[extname(path).toLowerCase()] || 'application/octet-stream';
       response.writeHead(200, {
         'Content-Type': contentType,
-        'Content-Length': file.size,
+        'Content-Length': compressed?.length ?? file.size,
         'Cache-Control': 'private, no-cache',
         'Content-Security-Policy': "sandbox; default-src 'none'",
+        ...(compressed && { 'Content-Encoding': 'gzip' }),
         ...(contentType === 'application/octet-stream' && { 'Content-Disposition': 'attachment' })
       });
-      await pipeline(createReadStream(filename), response);
+      if (compressed) response.end(compressed);
+      else await pipeline(createReadStream(filename), response);
       return;
     }
     if (request.method === 'GET' && action === 'export') {
       const state = store.snapshot(id, fileRevision(url));
-      const zip = sourceZip(state.files, store.blobPath);
+      const prefix = state.entry.slice(0, state.entry.lastIndexOf('/') + 1);
+      const zip = sourceZip(state.files, store.blobPath, async ({ path }, filename) => {
+        if (!path.startsWith(prefix) || !/^assets(?:_[^/]+)?\/[^/]+\/.+\.xml$/i.test(path.slice(prefix.length))) return;
+        const data = await readFile(filename);
+        let original;
+        try { original = decodeXml(data); } catch { return data; }
+        const normalized = normalizeLegacyLoader3D(original);
+        return normalized === original ? data : Buffer.from(normalized, 'utf8');
+      });
       const name = state.name.replace(/[^\p{L}\p{N}_ -]+/gu, '_').trim() || 'FairyGUI';
       const filename = encodeURIComponent(name + '-r' + state.revision + '.zip').replace(/'/g, '%27');
       response.writeHead(200, {
         'Content-Type': 'application/zip',
         'Content-Disposition': "attachment; filename=\"FairyGUI-r" + state.revision + '.zip"; filename*=UTF-8\'\'' + filename,
-        'Content-Length': zip.bytes,
         'Cache-Control': 'no-store'
       });
       await pipeline(zip.stream, response);
@@ -1080,6 +1599,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       const transfer = await prepareResourcePackage({
         path, catalog, files: state.files,
         readText: async (filePath) => decodeXml(await read(index.get(filePath))),
+        readBytes: (filePath) => read(index.get(filePath)),
         put: store.put,
       });
       const name = transfer.name + '.fairypackage';
@@ -1135,7 +1655,9 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     }
     if (request.method === 'POST' && (action === 'edits' || action === 'restore')) {
       const input = operations(await jsonBody(request), action);
-      return json(response, store.commit(id, input, actor.name, sha256(JSON.stringify(input)), transformFile, validateDefinitionPair));
+      const result = store.commit(id, input, actor.name, sha256(JSON.stringify(input)), transformFile, validateDefinitionPair);
+      if (result.applied) wakeCursors(cursors.get(id));
+      return json(response, result);
     }
     throw new RequestError(404, 'not_found', 'İşlem bulunamadı.');
   }
@@ -1147,6 +1669,9 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       if (response.headersSent) {
         response.destroy();
       } else if (error instanceof RequestError) {
+        if (error.status === 401 && error.body.error === 'youtrack_session_required') {
+          response.setHeader('WWW-Authenticate', 'AtolyeSession realm="Atolye"');
+        }
         json(response, localizedError(error.body, language), error.status, language);
       } else {
         console.error(error);
@@ -1179,10 +1704,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     else port = Number(value);
   }
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Port 0–65535 arasında olmalı.');
+  const { FAIRYBOARD_YOUTRACK_ORIGIN: origin, FAIRYBOARD_YOUTRACK_SECRET: secret,
+    FAIRYBOARD_YOUTRACK_WORKSPACES: mapping } = process.env;
+  const youTrack = origin !== undefined || secret !== undefined || mapping !== undefined
+    ? { origin, secret, workspaces: JSON.parse(mapping ?? '{}') } : undefined;
   const server = createServer({
     source: source ? resolve(source) : undefined,
     editor: editor ? resolve(editor) : undefined,
     trustedLuaRoot: trustedLuaRoot ? resolve(trustedLuaRoot) : undefined,
+    youTrack,
   });
   server.listen(port, '127.0.0.1', () => {
     console.log('Atölye http://127.0.0.1:' + server.address().port);

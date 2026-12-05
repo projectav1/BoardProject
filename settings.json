@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Atölye",
+  "properties": {
+    "fairyServiceOrigin": {
+      "type": "string",
+      "title": "FairyGUI service HTTPS origin",
+      "description": "For example, https://atolye.example.org. Enter the origin without a path.",
+      "x-scope": "GLOBAL"
+    },
+    "fairyBridgeSecret": {
+      "type": "string",
+      "format": "secret",
+      "title": "FairyGUI service connection secret",
+      "x-scope": "GLOBAL"
+    }
+  }
+}

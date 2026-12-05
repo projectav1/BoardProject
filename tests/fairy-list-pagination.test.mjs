@@ -1,0 +1,1013 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseXml } from "../lib/fairy-project.mjs";
+import { applyPreviewScrollGesture, controllerKey, previewObservation, refreshPreviewClips, renderPreview } from "../widgets/studio/fairy-preview.mjs";
+import { dispatchScrollWheel, encodeScrollWheel, scrollRefreshGeometry } from "../widgets/studio/fairy-scroll.mjs";
+
+function element(tag) {
+  const attributes = new Map();
+  return {
+    tag, children: [], dataset: {}, style: { setProperty(name, value) { this[name] = value; } }, listeners: new Map(),
+    get id() { return this.getAttribute("id"); },
+    get firstElementChild() { return this.children[0]; },
+    get childElementCount() { return this.children.length; },
+    get isConnected() { return this.parentNode?.isConnected ?? false; },
+    setAttribute(name, value) { attributes.set(name, String(value)); },
+    getAttribute(name) { return attributes.get(name) ?? null; },
+    hasAttribute(name) { return attributes.has(name); },
+    removeAttribute(name) { attributes.delete(name); },
+    append(...children) {
+      for (const child of children) child.parentNode = this;
+      this.children.push(...children);
+    },
+    prepend(child) { child.parentNode = this; this.children.unshift(child); },
+    replaceChildren(...children) {
+      for (const child of this.children) child.parentNode = null;
+      this.children.length = 0;
+      this.append(...children);
+    },
+    contains(node) { return node === this || this.children.some((child) => child.contains(node)); },
+    getScreenCTM() { return null; },
+    addEventListener(name, listener) {
+      const previous = this.listeners.get(name);
+      this.listeners.set(name, previous ? (event) => {
+        previous(event);
+        listener(event);
+      } : listener);
+    },
+    querySelectorAll() { return []; },
+  };
+}
+
+function* descendants(node) {
+  for (const child of node.children) {
+    yield child;
+    yield* descendants(child);
+  }
+}
+
+function position(node) {
+  return node.getAttribute("transform").match(/translate\(([-\d.]+) ([-\d.]+)\)/).slice(1).map(Number);
+}
+
+function screenMatrix(scale = 1, x = 0, y = 0) {
+  return {
+    a: scale, b: 0, c: 0, d: scale, e: x, f: y,
+    inverse: () => screenMatrix(1 / scale, -x / scale, -y / scale),
+    multiply: (other) => screenMatrix(scale * other.a, x + scale * other.e, y + scale * other.f),
+  };
+}
+
+const regular = [[36, 20], [31, 17], [40, 21], [22, 17], [47, 18]];
+const fractional = [[49.2, 15.25], [46.75, 17.5], [22.25, 14.5], [68.2, 17.25], [39, 19], [45, 14]];
+
+function createMount(view) {
+  const mount = Object.assign(element("div"), { ownerDocument: {
+    defaultView: view, createElement: () => ({ getContext: () => null }), createElementNS: (_ns, tag) => element(tag),
+  } });
+  if (view) Object.defineProperty(mount, "isConnected", { value: true });
+  return mount;
+}
+
+function frameClock() {
+  let time = 0;
+  let sequence = 0;
+  const pending = new Map();
+  const timers = new Map();
+  const present = () => {
+    for (const [id, draw] of [...pending]) if (pending.delete(id)) draw(time);
+  };
+  return {
+    view: Object.assign(new EventTarget(), {
+      performance: { now: () => time },
+      requestAnimationFrame(draw) {
+        const id = ++sequence;
+        pending.set(id, draw);
+        return id;
+      },
+      cancelAnimationFrame(id) { pending.delete(id); },
+      setTimeout(callback, delay) {
+        const id = ++sequence;
+        timers.set(id, { callback, deadline: time + delay });
+        return id;
+      },
+      clearTimeout(id) { timers.delete(id); },
+      MutationObserver: class { observe() {} },
+    }),
+    get pending() { return pending.size; },
+    present,
+    advance(next) {
+      time = next;
+      for (const [id, { callback, deadline }] of [...timers]) if (deadline <= time && timers.delete(id)) callback();
+      present();
+    },
+  };
+}
+
+test("Play relayouts the refresh header during a bounded pull and removes it after rebound", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  mount.ownerDocument.createElementNS = (_namespace, tag) => Object.assign(element(tag), { ownerDocument: mount.ownerDocument });
+  const indicator = { path: "header.xml", root: parseXml('<component size="60,50" restrictSize="0,0,0,32">' +
+    '<controller name="stage" pages="0,Home,1,Editor" selected="1"/><displayList>' +
+    '<graph id="corner" xy="40,30" size="10,10" type="rect" lineSize="0">' +
+    '<gearDisplay controller="stage" pages="0"/><relation target="" sidePair="right-right,bottom-bottom"/></graph>' +
+    '</displayList></component>') };
+  const component = { path: "page.xml", root: parseXml('<component size="100,80" overflow="scroll" scrollBar="hidden" margin="5,5,10,6" ' +
+    'ptrRes="ui://refresh0head,"><displayList><graph id="body" size="40,40" type="rect"/></displayList></component>') };
+  const resources = [{ packageId: "refresh0", id: "head", path: indicator.path, kind: "component" }];
+  const renders = [];
+  const draw = (target, options = {}) => renderPreview({ mount: target, component, catalog: { engine: "Unity", resources },
+    loadComponent: async (path) => { renders.push(path); return indicator; }, assetUrl: () => "", options });
+
+  await draw(mount);
+  assert.deepEqual(renders, [], "Edit does not instantiate Play refresh components");
+  await draw(mount, { onInteraction() {}, playSession: Symbol() });
+  assert.deepEqual(renders, ["header.xml"]);
+  const stage = mount.firstElementChild;
+  const viewport = [...descendants(stage)].find(node => node.getAttribute("data-fairy-scroll-gesture") === "root:component");
+  const header = [...descendants(viewport)].find(node => node.getAttribute("data-fairy-scroll-refresh") === "header");
+  assert.equal(header.getAttribute("display"), "none");
+  assert.ok(viewport.hasAttribute("clip-path"));
+  assert.equal(header.parentNode.firstElementChild, header, "refresh paints behind content inside the mask");
+  stage.getScreenCTM = viewport.getScreenCTM = () => screenMatrix();
+  const relay = (phase, y, t) => applyPreviewScrollGesture(mount, {
+    key: "root:component", origin: "test", value: { id: 1, phase, samples: [[30, y, t]], ...(phase === "start" && { touch: false }) },
+  });
+  relay("start", 20, 0);
+  assert.equal(relay("move", 100, 35), true);
+  await new Promise(setImmediate);
+  assert.equal(header.getAttribute("display"), null);
+  assert.deepEqual(position(header), [10, 5]);
+  assert.equal(header.firstElementChild.getAttribute("viewBox"), "0 0 84 32");
+  const shape = [...descendants(header)].find(node => node.tag === "rect" && node.getAttribute("width") === "10");
+  assert.ok(shape, "the dependent component is redrawn");
+  assert.deepEqual(position(shape.parentNode), [64, 12], "right and bottom Relations use the stretched dimensions");
+
+  relay("end", 100, 35);
+  clock.advance(500);
+  assert.equal(header.getAttribute("display"), "none");
+  assert.deepEqual(scrollRefreshGeometry(1, [0, 40], [84, 70], [40, 25], [0, 0]),
+    [null, { start: 45, size: 25 }], "a short list pins its footer to the exposed bottom region");
+  assert.deepEqual(scrollRefreshGeometry(0, [130, -12], [70, 84], [180, 25], [110, 0]),
+    [null, { start: 50, size: 20 }], "a horizontal footer uses only the horizontal offset");
+});
+
+async function fixture({
+  sizes = regular, columns = 2, rows = 1, fit = false, overflow = "", options = {}, mount = createMount(), nested = false,
+  outerScroll = false, layout = "pagination", engine, view = [118, 68], gaps = [5, 6], paintRows = false,
+} = {}) {
+  const resources = sizes.map((_, index) => ({
+    packageId: "listtest", packageName: "Test", id: "item" + index,
+    path: "assets/Test/Item" + index + ".xml", name: "Item" + index + ".xml", kind: "component",
+  }));
+  const templates = new Map(resources.map(({ path }, index) => [
+    path, { path, root: parseXml(`<component size="${sizes[index]}"><displayList>${paintRows ?
+      `<graph id="paint" size="${sizes[index]}" type="rect" lineSize="0" fillColor="#987abc"><relation target="" sidePair="width-width,height-height"/></graph>` : ""
+    }</displayList></component>`) },
+  ]));
+  const listComponent = { path: "assets/Test/Pagination.xml", root: parseXml(`<component size="400,240">
+    <controller name="page" pages="0,One,1,Two,2,Three" selected="1" homePageType="specific" homePage="1"/>
+    <displayList>
+      <list id="list" size="${view}" layout="${layout}" lineItemCount="${columns}" lineItemCount2="${rows}"
+        margin="3,5,7,11" colGap="${gaps[0]}" lineGap="${gaps[1]}" align="center" vAlign="bottom"
+        autoItemSize="${fit}" pageController="page" ${overflow}>
+        ${resources.map(({ packageId, id }) => `<item url="ui://${packageId}${id}"/>`).join("")}
+      </list>
+    </displayList>
+  </component>`) };
+  const horizontalOuter = outerScroll === "horizontal";
+  const outerOverflow = typeof outerScroll === "string" ? `overflow="scroll" scroll="${outerScroll}" scrollBarFlags="384"`
+    : outerScroll ? 'overflow="scroll"' : "";
+  const component = nested ? { path: "assets/Test/Container.xml", root: parseXml(`<component size="400,240" ${outerOverflow}>
+    <displayList><component id="pager" src="pagination"/>
+      ${outerScroll ? `<graph id="footer" xy="${horizontalOuter ? "1600,0" : "0,800"}" size="4,4" type="rect"/>` : ""}
+    </displayList>
+  </component>`) } : listComponent;
+  if (nested) {
+    resources.push({ packageId: "listtest", packageName: "Test", id: "pagination", name: "Pagination.xml",
+      path: listComponent.path, kind: "component" });
+    templates.set(listComponent.path, listComponent);
+  }
+  const result = await renderPreview({ mount, component, catalog: { resources, engine },
+    loadComponent: (path) => templates.get(path), onSelect() {}, onOpen() {}, options });
+  assert.equal(result.committed, true);
+  assert.deepEqual(result.diagnostics, []);
+  return [...descendants(mount)];
+}
+
+function rowBoxes(artwork) {
+  return artwork.filter((node) => node.hasAttribute("data-fairy-list-item")).map((row) => [
+    ...position(row), Number(row.children[0].getAttribute("width")), Number(row.children[0].getAttribute("height")),
+  ].map((value) => Number(value.toFixed(4))));
+}
+
+function scrollContent(artwork) {
+  const pane = artwork.find((node) => node.getAttribute("data-fairy-scroll") === "horizontal");
+  assert.ok(pane);
+  return pane.children.at(-1);
+}
+
+test("hard list clips exclude partial device pixels before first paint and as the canvas moves", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  let screen = null;
+  mount.ownerDocument.createElementNS = (_ns, tag) => Object.assign(element(tag), { getScreenCTM: () => screen });
+  const artwork = await fixture({ mount, overflow: 'overflow="scroll" scrollBar="hidden"' });
+  const viewport = scrollContent(artwork).parentNode;
+  const clipId = viewport.getAttribute("clip-path").slice(5, -1);
+  const rect = artwork.find((node) => node.id === clipId).firstElementChild;
+  const clipBounds = () => ["x", "y", "width", "height"].map((a) => Number(rect.getAttribute(a)));
+  const pixelEdges = () => {
+    const [x, y, w, h] = clipBounds();
+    return [x * screen.a + screen.e, y * screen.d + screen.f, (x + w) * screen.a + screen.e, (y + h) * screen.d + screen.f]
+      .map((value) => Number((value * (clock.view.devicePixelRatio || 1)).toFixed(6)));
+  };
+  const rows = rowBoxes(artwork);
+  assert.deepEqual(clipBounds(), [7, 3, 100, 60]);
+
+  screen = screenMatrix(.56, 13.35, 11.7);
+  clock.advance(16);
+  assert.deepEqual(pixelEdges(), [18, 14, 73, 46]);
+
+  screen = screenMatrix(.56, 13.95, 12.22);
+  clock.view.devicePixelRatio = 1.25;
+  refreshPreviewClips(mount.firstElementChild);
+  clock.advance(32);
+  assert.deepEqual(pixelEdges(), [23, 18, 92, 59]);
+  assert.deepEqual(rowBoxes(artwork), rows);
+
+  screen = screenMatrix();
+  clock.view.devicePixelRatio = 1;
+  refreshPreviewClips(mount.firstElementChild);
+  clock.advance(48);
+  assert.deepEqual(clipBounds(), [7, 3, 100, 60]);
+});
+
+test("Play list range selection keeps FairyGUI's last clicked index through redraws", async () => {
+  const template = { path: "assets/Test/Slot.xml", root: parseXml(`<component size="20,20" extention="Button">
+    <controller name="button" pages="0,up,1,down"/><displayList/><Button mode="Check"/>
+  </component>`) };
+  const catalog = { resources: [{ id: "slot", kind: "component", name: "Slot.xml", path: template.path,
+    packageId: "listtest", packageName: "Test" }] };
+  const shift = { shiftKey: true };
+  async function run(mode) {
+    const mount = createMount();
+    const component = { path: "assets/Test/Inventory.xml", root: parseXml(`<component size="180,100"><displayList>
+      <list id="inventory" size="180,100" defaultItem="ui://listtestslot" selectionMode="${mode}" renderOrder="descent">
+        ${"<item/>".repeat(6)}
+      </list></displayList></component>`) };
+    const interactions = new Map();
+    const options = { interactions, playSession: Symbol(), onInteraction: ({ key, value }) => interactions.set(key, value) };
+    let rows;
+    function activate(index, modifiers, button = 0) {
+      const row = rows.get(index);
+      const target = { closest: (selector) => selector === "[data-fairy-play-key]" ? row : null };
+      const fire = (type) => {
+        const event = { type, target, button, ...modifiers, preventDefault() { this.defaultPrevented = true; } };
+        row.listeners.get(type)?.(event);
+        return event.defaultPrevented;
+      };
+      if (button === 2) assert.equal(fire("contextmenu"), true);
+      fire(button === 0 ? "click" : "auxclick");
+    }
+    async function redraw() {
+      const result = await renderPreview({ mount, component, catalog, loadComponent: () => template, options });
+      assert.equal(result.committed, true);
+      rows = new Map([...descendants(mount)].filter((row) => row.hasAttribute("aria-pressed"))
+        .map((row) => [Number(row.getAttribute("data-fairy-play-key").split("/").at(-1)), row]));
+      return Array.from(rows).filter(([, row]) => row.getAttribute("aria-pressed") === "true")
+        .map(([index]) => index).sort((a, b) => a - b);
+    }
+    assert.deepEqual(await redraw(), []);
+    return { activate, redraw };
+  }
+
+  const fresh = await run("multipleSingleClick");
+  fresh.activate(4, shift);
+  assert.deepEqual(await fresh.redraw(), [4]);
+
+  const inventory = await run("multipleSingleClick");
+  inventory.activate(0);
+  inventory.activate(5);
+  assert.deepEqual(await inventory.redraw(), [0, 5]);
+  inventory.activate(0, shift);
+  assert.deepEqual(await inventory.redraw(), [0, 5]);
+  inventory.activate(2, shift);
+  assert.deepEqual(await inventory.redraw(), [0, 1, 2, 5]);
+  inventory.activate(1, { ctrlKey: true });
+  assert.deepEqual(await inventory.redraw(), [0, 2, 5]);
+  inventory.activate(4, shift);
+  assert.deepEqual(await inventory.redraw(), [0, 1, 2, 3, 4, 5]);
+  inventory.activate(4, {}, 2);
+  assert.deepEqual(await inventory.redraw(), [0, 1, 2, 3, 5]);
+  inventory.activate(4, {}, 2);
+  assert.deepEqual(await inventory.redraw(), [0, 1, 2, 3, 4, 5]);
+
+  const multiple = await run("multiple");
+  multiple.activate(5);
+  assert.deepEqual(await multiple.redraw(), [5]);
+  multiple.activate(2, { metaKey: true });
+  assert.deepEqual(await multiple.redraw(), [2, 5]);
+  multiple.activate(5, {}, 2);
+  assert.deepEqual(await multiple.redraw(), [2, 5]);
+  multiple.activate(2, {}, 2);
+  assert.deepEqual(await multiple.redraw(), [2, 5]);
+  multiple.activate(1, { ctrlKey: true, shiftKey: true });
+  assert.deepEqual(await multiple.redraw(), [1, 2, 5]);
+  multiple.activate(2);
+  assert.deepEqual(await multiple.redraw(), [2]);
+  multiple.activate(5, {}, 2);
+  assert.deepEqual(await multiple.redraw(), [5]);
+});
+
+test("pagination lays out every page with default, visible, and hidden overflow", async () => {
+  const expected = [[7, 3, 36, 20], [48, 3, 31, 17], [107, 3, 40, 21], [152, 3, 22, 17], [207, 3, 47, 18]];
+  for (const overflow of ["", 'overflow="visible"', 'overflow="hidden"']) {
+    const artwork = await fixture({ overflow });
+    assert.deepEqual(rowBoxes(artwork), expected, overflow);
+    const clipPaths = artwork.filter(({ tag }) => tag === "clipPath");
+    if (overflow === 'overflow="hidden"') {
+      assert.equal(clipPaths.length, 1);
+      const viewport = clipPaths[0].children[0];
+      assert.deepEqual(["x", "y", "width", "height"].map((key) => Number(viewport.getAttribute(key))), [7, 3, 100, 60]);
+      let ancestor = artwork.find((node) => node.hasAttribute("data-fairy-list-item")).parentNode;
+      while (ancestor && !ancestor.hasAttribute("clip-path")) ancestor = ancestor.parentNode;
+      assert.equal(ancestor?.getAttribute("clip-path"), `url(#${clipPaths[0].id})`);
+    } else assert.equal(clipPaths.length, 0, overflow);
+  }
+});
+
+test("pagination matches native fitted sizes, row wrapping, and bottom alignment", async () => {
+  // Unity GList reports children relative to its container. These boxes include its measured margins and alignment.
+  const cases = [
+    { columns: 2, rows: 2, fit: true, sizes: [[38, 14], [22, 17], [13, 24], [47, 19], [47, 21], [34, 15], [33, 16]],
+      expected: [[7, 3, 60, 27], [72, 3, 35, 27], [7, 36, 21, 27], [33, 36, 74, 27], [107, 3, 55, 27], [167, 3, 40, 27], [107, 36, 100, 27]] },
+    { columns: 3, rows: 3, fit: true, sizes: regular.slice(0, 2),
+      expected: [[7, 41, 51, 16], [63, 41, 44, 16]] },
+    { columns: 0, rows: 2, fit: true, sizes: fractional,
+      expected: [[7, 3, 49.2, 27], [7, 36, 46.75, 27], [59, 36, 22.25, 27], [107, 3, 68.2, 27], [107, 36, 39, 27], [151, 36, 45, 27]] },
+    { columns: 0, rows: 0, fit: false, sizes: fractional,
+      expected: [[7, 3, 49.2, 15.25], [7, 24.25, 46.75, 17.5], [59, 24.25, 22.25, 14.5], [107, 3, 68.2, 17.25], [107, 26.25, 39, 19], [151, 26.25, 45, 14]] },
+    { columns: 2, rows: 0, fit: true, sizes: [[42, 63], [45, 23], [45, 17]],
+      expected: [[107, 3, 46, 63], [158, 3, 49, 23], [207, 3, 100, 17]] },
+  ];
+  for (const { expected, ...layout } of cases) assert.deepEqual(rowBoxes(await fixture(layout)), expected, JSON.stringify(layout));
+});
+
+test("fitted list rows use the rounding measured in FairyGUI Edit and Unity Play", async () => {
+  for (const layout of ["flow_hz", "flow_vt", "pagination"]) {
+    const vertical = layout === "flow_vt";
+    const sizes = [31, 51, 73].map((weight) => vertical ? [20, weight] : [weight, 20]);
+    for (const playing of [false, true]) {
+      const artwork = await fixture({ sizes, view: [260, 250], gaps: [5, 5], columns: 3, fit: true, layout, paintRows: true, engine: "Unity",
+        options: playing ? { onInteraction() {}, playSession: Symbol() } : {} });
+      const painted = artwork.filter((node) => node.tag === "rect" && node.getAttribute("fill") === "rgba(152,122,188,1)");
+      assert.deepEqual(painted.map((node) => Number(node.getAttribute(vertical ? "height" : "width"))),
+        playing ? [46, 76, 110] : [46, 77, 109], layout);
+    }
+  }
+  const zeroLeading = await fixture({ sizes: [[0, 20], [10, 20], [20, 20]], columns: 3, layout: "flow_hz" });
+  assert.deepEqual(rowBoxes(zeroLeading), [[39, 43, 0, 20], [39, 43, 10, 20], [54, 43, 20, 20]]);
+});
+
+test("reused components and list items start at Controller Home and then apply their instance overrides", async () => {
+  const template = { path: "assets/Test/Tile.xml", root: parseXml(`<component size="40,30">
+    <controller name="style" exported="true" pages="0,First,1,Last edit,2,Home" selected="1" homePageType="specific" homePage="2"/>
+    <displayList><graph id="paint" size="20,10" type="rect" lineSize="0" fillColor="#987abc">
+      <gearSize controller="style" pages="0,1,2" values="10,10,1,1|20,10,1,1|30,10,1,1"/>
+    </graph></displayList>
+  </component>`) };
+  const owner = { path: "assets/Test/Owner.xml", root: parseXml(`<component size="240,180"><displayList>
+    <component id="first" src="tile"/>
+    <component id="override" src="tile" xy="60,0" controller="style,0,style,unknown" controllers="style,1"/>
+    <loader id="loader" xy="120,0" size="40,30" url="ui://listtesttile"/>
+    <component id="wrongField" src="tile" xy="170,0" controllers="style,0"/>
+    <list id="list" xy="0,50" size="60,100" defaultItem="ui://listtesttile">
+      <item controller="style,0"/><item controllers="style,0,style," controller="style,1"/>
+    </list>
+  </displayList></component>`) };
+  const catalog = { engine: "Unity", resources: [
+    { packageId: "listtest", packageName: "Test", id: "tile", path: template.path, name: "Tile.xml", kind: "component" },
+  ] };
+  async function widths(component, options) {
+    const mount = createMount();
+    const result = await renderPreview({ mount, component, catalog, loadComponent: () => template, options });
+    assert.equal(result.committed, true);
+    assert.deepEqual(result.diagnostics, []);
+    return [...descendants(mount)].filter((node) => node.tag === "rect" && node.getAttribute("fill") === "rgba(152,122,188,1)")
+      .map((node) => Number(node.getAttribute("width")));
+  }
+  for (const options of [{}, { onInteraction() {}, playSession: Symbol() }]) {
+    assert.deepEqual(await widths(template, options), [20]);
+    assert.deepEqual(await widths(owner, options), [30, 10, 30, 30, 30, 10]);
+  }
+});
+
+test("the Page Controller moves a scroll pane in Play only when page mode is enabled", async () => {
+  for (const [playing, flags, before, after] of [[false, 8, 0, -100], [true, 0, 0, -35], [true, 8, -100, -200]]) {
+    const mount = createMount();
+    const actions = [];
+    const options = playing ? { playSession: Symbol(), onInteraction: (action) => actions.push(action) } : {};
+    const overflow = `overflow="scroll" scroll="horizontal" scrollBarFlags="${flags}"`;
+    const artwork = await fixture({ mount, overflow, options });
+    const pane = artwork.find((node) => node.getAttribute("data-fairy-scroll") === "horizontal");
+    assert.ok(pane);
+    const content = pane.children.at(-1);
+    assert.deepEqual(position(content), [before, 0]);
+    const scroll = pane.parentNode.listeners.get("wheel");
+    scroll({ deltaX: 35, deltaY: 0, deltaMode: 0, preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(position(content), [after, 0]);
+    if (playing && flags) assert.deepEqual(actions, [{ controller: "page", page: "2" }]);
+    else {
+      const changed = await fixture({ mount, overflow, options: { ...options, pages: { page: "2" } } });
+      assert.deepEqual(position(scrollContent(changed)), [after, 0]);
+      assert.deepEqual(actions, []);
+    }
+  }
+});
+
+test("switching a mounted list from Edit to Play attaches scroll dragging without a session token", async () => {
+  const mount = createMount();
+  const overflow = 'overflow="scroll" scroll="horizontal"';
+  const edited = await fixture({ mount, overflow });
+  const editPane = edited.find((node) => node.getAttribute("data-fairy-scroll") === "horizontal");
+  assert.ok(editPane);
+  assert.equal(editPane.hasAttribute("data-fairy-scroll-draggable"), false);
+
+  const playing = await fixture({ mount, overflow, options: { onInteraction() {} } });
+  const playPane = playing.find((node) => node.getAttribute("data-fairy-scroll") === "horizontal");
+  assert.ok(playPane);
+  assert.equal(playPane.hasAttribute("data-fairy-scroll-draggable"), true);
+  assert.equal(typeof playPane.listeners.get("pointerdown"), "function");
+});
+
+const paging = (flags = 8) => `overflow="scroll" scroll="horizontal" scrollBarFlags="${flags}"`;
+
+for (const [scopeLabel, nested, flags] of [["root", false, 8], ["nested", true, 8], ["root with touch disabled", false, 40]]) {
+  test(`a ${scopeLabel} Page Controller animates across redraws without publishing scroll-driven page changes`, async () => {
+    const clock = frameClock();
+    const mount = createMount(clock.view);
+    const actions = [];
+    const observed = [];
+    const options = {
+      playSession: Symbol(),
+      onInteraction: (action) => actions.push(action),
+      onObservationChange: () => observed.push(previewObservation(mount).scroll[0]?.[1]),
+    };
+    const render = async (input) => scrollContent(await fixture({ mount, nested, overflow: paging(flags), options: { ...options, ...input } }));
+
+    assert.deepEqual(position(await render()), [-100, 0]);
+    clock.present();
+    assert.equal(clock.pending, 0);
+    const [scope] = previewObservation(mount).controllers.find(([, pages]) => pages.some(([name]) => name === "page"));
+    assert.equal(scope === "root", !nested);
+    const input = nested ? { interactions: new Map([[controllerKey(scope, "page"), "2"]]) } : { pages: { page: "2" } };
+    const start = await render(input);
+    assert.equal(start.parentNode.hasAttribute("data-fairy-scroll-draggable"), flags === 8);
+    assert.deepEqual(position(start), [-100, 0]);
+    clock.present();
+    assert.equal(clock.pending, 1);
+
+    // FairyGUI Editor Test uses 500 ms with cubic-out easing and integer position steps.
+    clock.advance(125);
+    assert.deepEqual(position(start), [-157, 0]);
+    const redraw = await render(input);
+    assert.deepEqual(position(redraw), [-157, 0]);
+    clock.present();
+    assert.equal(clock.pending, 1);
+    clock.advance(250);
+    assert.deepEqual(position(redraw), [-187, 0]);
+    clock.advance(500);
+    assert.deepEqual(position(redraw), [-200, 0]);
+    assert.equal(clock.pending, 0);
+    assert.deepEqual(actions, []);
+    assert.deepEqual(observed.slice(-3), [[157, 0], [187, 0], [200, 0]]);
+  });
+}
+
+test("a changing Page Controller retargets from the displayed position and leaving Play cancels motion", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  const actions = [];
+  const options = { playSession: Symbol(), onInteraction: (action) => actions.push(action) };
+  const render = async (page) => scrollContent(await fixture({
+    mount, overflow: paging(), options: { ...options, pages: { page } },
+  }));
+  await render("1");
+  const first = await render("2");
+  clock.advance(125);
+  assert.deepEqual(position(first), [-157, 0]);
+
+  const reversed = await render("0");
+  assert.deepEqual(position(reversed), [-157, 0]);
+  clock.present();
+  assert.equal(clock.pending, 1);
+  clock.advance(250);
+  assert.deepEqual(position(reversed), [-67, 0]);
+  clock.advance(625);
+  assert.deepEqual(position(reversed), [0, 0]);
+  assert.equal(clock.pending, 0);
+
+  await render("2");
+  clock.advance(750);
+  assert.equal(clock.pending, 1);
+  const edit = scrollContent(await fixture({ mount, overflow: paging() }));
+  const stopped = position(edit);
+  clock.present();
+  assert.equal(clock.pending, 0);
+  clock.advance(1200);
+  assert.deepEqual(position(edit), stopped);
+  assert.deepEqual(actions, []);
+});
+
+test("wheel paging interrupts animation and steps from the requested Page Controller page", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  const actions = [];
+  const options = { playSession: Symbol(), onInteraction: (action) => actions.push(action) };
+  const render = async (page) => scrollContent(await fixture({
+    mount, overflow: paging(), options: { ...options, pages: { page } },
+  }));
+  await render("1");
+  const content = await render("2");
+  clock.advance(25);
+  assert.deepEqual(position(content), [-114, 0]);
+  const wheel = content.parentNode.parentNode.listeners.get("wheel");
+  wheel({ deltaX: -35, deltaY: 0, deltaMode: 0, preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(position(content), [-100, 0]);
+  assert.deepEqual(actions, [{ controller: "page", page: "1" }]);
+  assert.equal(clock.pending, 0);
+  const selected = await render("1");
+  clock.present();
+  assert.equal(clock.pending, 0);
+  clock.advance(500);
+  assert.deepEqual(position(selected), [-100, 0]);
+  assert.deepEqual(actions, [{ controller: "page", page: "1" }]);
+});
+
+test("page-unit wheel events preserve their magnitude and native page thresholds", async () => {
+  const sizes = [...regular, ...regular];
+  async function scroll(...deltas) {
+    const actions = [];
+    const artwork = await fixture({ sizes, overflow: paging(), options: {
+      pages: { page: "0" }, onInteraction: (action) => actions.push(action),
+    } });
+    const content = scrollContent(artwork);
+    const wheel = content.parentNode.parentNode.listeners.get("wheel");
+    for (const deltaY of deltas) wheel({ deltaX: 0, deltaY, deltaMode: 2, preventDefault() {} });
+    return { offset: -position(content)[0], pages: actions.map(({ page }) => page) };
+  }
+  assert.deepEqual(await scroll(2), { offset: 200, pages: ["2"] });
+  assert.deepEqual(await scroll(1, 1), { offset: 200, pages: ["1", "2"] });
+  assert.equal((await scroll(2.5)).offset, 200);
+  assert.equal((await scroll(2.6)).offset, 300);
+  assert.equal((await scroll(8)).offset, 400);
+});
+
+test("pressing a scroll pane finishes its Page Controller tween without sending a page change", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  const actions = [];
+  const options = { playSession: Symbol(), onInteraction: (action) => actions.push(action) };
+  await fixture({ mount, overflow: paging(), options });
+  const artwork = await fixture({ mount, overflow: paging(), options: { ...options, pages: { page: "2" } } });
+  const content = scrollContent(artwork);
+  clock.advance(125);
+  assert.deepEqual(position(content), [-157, 0]);
+  assert.equal(clock.pending, 1);
+
+  const pane = content.parentNode;
+  const matrix = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, inverse() { return this; } };
+  pane.getScreenCTM = () => matrix;
+  mount.children[0].getBoundingClientRect = () => ({ width: 400, height: 240 });
+  pane.listeners.get("pointerdown")({
+    target: pane, pointerId: 1, pointerType: "touch", isPrimary: true, button: 0,
+    clientX: 30, clientY: 20, timeStamp: 125,
+  });
+  assert.deepEqual(position(content), [-200, 0]);
+  assert.equal(clock.pending, 0);
+
+  const up = Object.assign(new Event("pointerup"), { pointerId: 1 });
+  Object.defineProperty(up, "timeStamp", { value: 125 });
+  clock.view.dispatchEvent(up);
+  clock.advance(500);
+  assert.deepEqual(position(content), [-200, 0]);
+  assert.equal(clock.pending, 0);
+  assert.deepEqual(actions, []);
+});
+
+test("a follower uses each observed scroll frame even with stale Page Controller options", async () => {
+  const presenterClock = frameClock();
+  const presenter = createMount(presenterClock.view);
+  const followerClock = frameClock();
+  const follower = createMount(followerClock.view);
+  const actions = [];
+  const play = { playSession: Symbol(), onInteraction: (action) => actions.push(action) };
+  const render = async (mount, options) => scrollContent(await fixture({
+    mount, overflow: paging(), options: { ...play, ...options },
+  }));
+  await render(presenter, {});
+  await render(follower, { pages: { page: "0" } });
+  const animation = await render(presenter, { pages: { page: "2" } });
+  for (const [time, expected] of [[125, -157], [250, -187], [500, -200]]) {
+    presenterClock.advance(time);
+    const observation = JSON.parse(JSON.stringify(previewObservation(presenter)));
+    assert.deepEqual(position(animation), [expected, 0]);
+    assert.equal(observation.scroll[0][1][0], -expected);
+    const copy = await render(follower, { pages: { page: "0" }, observation });
+    assert.deepEqual(position(copy), [expected, 0]);
+    followerClock.present();
+    assert.equal(followerClock.pending, 0);
+  }
+  assert.deepEqual(actions, []);
+});
+
+test("a follower wheel uses the presenter's nested Play panes at a different zoom", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  clock.view.CSS = { escape: (key) => key, supports: () => false };
+  clock.view.WheelEvent = class extends Event {
+    constructor(type, { deltaX, deltaY, deltaMode, shiftKey, ...options }) {
+      super(type, options);
+      Object.assign(this, { deltaX, deltaY, deltaMode, shiftKey });
+    }
+  };
+  const artwork = await fixture({ mount, nested: true, outerScroll: true, overflow: paging(),
+    options: { playSession: Symbol(), onInteraction() {} } });
+  const svg = mount.children[0];
+  const outer = artwork.find((node) => node.getAttribute("data-fairy-scroll-key") === "root:component");
+  const inner = scrollContent(artwork).parentNode.parentNode;
+  const key = inner.getAttribute("data-fairy-scroll-key");
+  assert.ok(key);
+  assert.ok(outer.contains(inner));
+  svg.ownerDocument = mount.ownerDocument;
+  svg.querySelector = (selector) => selector === `[data-fairy-scroll-key="${key}"]` ? inner : null;
+  for (const node of [svg, outer, inner]) node.getScreenCTM = () => ({ a: 2, b: 0, c: 0, d: 2 });
+  inner.getClientRects = () => [{}];
+  inner.dispatchEvent = (event) => {
+    for (let target = inner; target && !event.cancelBubble; target = target.parentNode) target.listeners.get("wheel")?.(event);
+  };
+  const follower = { getScreenCTM: () => ({ a: 0, b: .5, c: -.5, d: 0 }) };
+  const wheel = (deltaY, deltaMode, mods) => encodeScrollWheel(follower, { deltaX: 0, deltaY, deltaMode, ...mods });
+  const positionFor = (key) => new Map(previewObservation(mount).scroll).get(key);
+  assert.deepEqual(wheel(2.5, 1, { shiftKey: true }), { delta: [0, 80], page: false, shift: true });
+  assert.deepEqual(wheel(-10000, 0), { delta: [0, -4096], page: false, shift: false });
+  assert.equal(wheel(20, 0, { ctrlKey: true }), undefined);
+  assert.equal(wheel(Infinity, 0), undefined);
+
+  const input = wheel(2.5, 1);
+  dispatchScrollWheel(svg, "root:removed", input);
+  assert.equal(positionFor("root:component"), undefined);
+  dispatchScrollWheel(svg, key, input);
+  assert.deepEqual(positionFor(key), [200, 0]);
+  assert.deepEqual(positionFor("root:component"), [0, 80]);
+  dispatchScrollWheel(svg, key, input);
+  assert.deepEqual(positionFor(key), [200, 0]);
+  assert.deepEqual(positionFor("root:component"), [0, 160]);
+  dispatchScrollWheel(svg, key, wheel(-1, 2));
+  assert.deepEqual(positionFor(key), [100, 0]);
+  assert.deepEqual(positionFor("root:component"), [0, 0]);
+});
+
+test("remote touch drag shares elastic frames and a disconnected follower releases its gesture", async () => {
+  const clock = frameClock();
+  const presenter = createMount(clock.view);
+  const follower = createMount(frameClock().view);
+  const play = { playSession: Symbol(), pages: { page: "0" }, onInteraction() {} };
+  const render = async (mount, options = {}) => scrollContent(await fixture({ mount, overflow: paging(), options: { ...play, ...options } }));
+  const content = await render(presenter);
+  const viewport = content.parentNode;
+  const key = viewport.getAttribute("data-fairy-scroll-gesture");
+  presenter.firstElementChild.getScreenCTM = viewport.getScreenCTM = () => screenMatrix(2, 100, 200);
+  presenter.setPointerCapture = () => assert.fail("a remote gesture does not own a browser pointer");
+
+  const relay = (phase, samples, origin = "follower", id = 1) => applyPreviewScrollGesture(presenter, {
+    origin, key, value: { id, phase, samples, ...(phase === "start" && { touch: true }) },
+  });
+  assert.equal(relay("start", [[20, 20, 0]]), false);
+  assert.equal(relay("move", [[55, 20, 40]], "other"), false);
+  assert.equal(relay("move", [[60, 20, 45]]), true);
+  assert.deepEqual(position(content), [20, 0]);
+  assert.deepEqual(previewObservation(presenter).scroll, [[key, [-20, 0]]]);
+  const observed = await render(follower, { observation: previewObservation(presenter) });
+  assert.deepEqual(position(observed), [20, 0]);
+  assert.ok(observed.parentNode.hasAttribute("data-fairy-scroll-gesture"));
+  assert.equal(relay("move", [[100, 20, 30]]), true);
+  assert.equal(relay("end", [[100, 20, 50]], "follower", 2), false);
+  assert.deepEqual(position(content), [20, 0]);
+
+  clock.advance(2999);
+  assert.deepEqual(position(content), [20, 0]);
+  clock.advance(3000);
+  assert.equal(viewport.hasAttribute("data-fairy-scroll-dragging"), false);
+  clock.advance(3300);
+  assert.deepEqual(position(content), [0, 0]);
+  assert.equal(relay("move", [[60, 20, 3400]]), false);
+  assert.equal(relay("start", [[20, 20, 0]], "follower", 2), false);
+  assert.equal(relay("end", [[20, 20, 10]], "follower", 2), false);
+  assert.equal(clock.pending, 0);
+});
+
+test("the scrollbar wrapper pages outside the authored bar locally and remotely", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  const path = "assets/Test/Bar.xml";
+  const bar = { path, root: parseXml(`<component size="12,100" extention="ScrollBar">
+    <displayList>
+      <graph id="rail" name="bar" xy="2,20" size="8,60" visible="false" touchable="false"/>
+      <graph id="thumb" name="grip" xy="2,20" size="8,18" type="rect"/>
+      <graph id="forward" name="arrow2" xy="0,92" size="12,8" type="rect"/>
+    </displayList><ScrollBar fixedGripSize="true"/>
+  </component>`) };
+  const component = { path: "assets/Test/Scroll.xml", root: parseXml(`<component size="100,100"
+    overflow="scroll" scrollBar="visible" scrollBarRes="ui://scroll00bar,">
+    <displayList><graph id="body" size="40,400" type="rect"/></displayList>
+  </component>`) };
+  const catalog = { settings: { Common: { scrollStep: 25 } }, resources: [
+    { packageId: "scroll00", id: "bar", path, kind: "component" },
+  ] };
+  const result = await renderPreview({ mount, component, catalog, loadComponent: () => bar,
+    options: { onInteraction() {}, playSession: Symbol() } });
+  assert.deepEqual(result.diagnostics, []);
+  const stage = mount.firstElementChild;
+  const nodes = [...descendants(stage)];
+  const track = nodes.find((node) => node.hasAttribute("data-fairy-scrollbar-track"));
+  const thumb = nodes.find((node) => node.getAttribute("role") === "scrollbar");
+  const arrow = nodes.find((node) => node.getAttribute("data-fairy-scrollbar-arrow") === "arrow2");
+  const key = "root:component";
+  const positionY = () => new Map(previewObservation(mount).scroll).get(key)[1];
+  assert.equal(track.getAttribute("data-fairy-scrollbar"), "vertical");
+  assert.ok(track.contains(arrow) && track.contains(thumb));
+  const matrix = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, inverse() { return this; } };
+  stage.getScreenCTM = track.getScreenCTM = () => matrix;
+
+  const press = (y, control) => {
+    let handled = false;
+    track.listeners.get("pointerdown")({ button: 0, isTrusted: true, clientX: 3, clientY: y,
+      composedPath: () => control ? [{ matches: () => true }, track] : [track],
+      stopPropagation() { handled = true; } });
+    return handled;
+  };
+  assert.equal(press(89), true, "the wrapper below the authored bar still pages forward");
+  assert.equal(positionY(), 100);
+  assert.equal(press(95, arrow), false);
+  assert.equal(press(47, thumb), false);
+  assert.equal(positionY(), 100);
+  let arrowStopped = false;
+  arrow.listeners.get("pointerdown")({ button: 0, stopPropagation() { arrowStopped = true; } });
+  assert.equal(arrowStopped, true);
+  assert.equal(positionY(), 125, "the arrow takes a single step on press");
+  arrow.listeners.get("click")({ target: { closest: () => arrow }, button: 0, detail: 1 });
+  assert.equal(positionY(), 125, "the pointer's click after release does not step again");
+  arrow.listeners.get("keyup")({ target: { closest: () => arrow }, key: "Enter", preventDefault() {} });
+  assert.equal(positionY(), 150, "keyboard activation still takes one step");
+
+  const relay = (phase, x, y, time) => applyPreviewScrollGesture(mount, {
+    key: track.getAttribute("data-fairy-scroll-gesture"), origin: "follower",
+    value: { id: 1, phase, samples: [[x, y, time]], ...(phase === "start" && { touch: false }) },
+  });
+  assert.equal(relay("start", 3, 10, 0), true);
+  assert.equal(positionY(), 50, "the wrapper above the authored bar pages backward through Team View");
+  assert.equal(relay("end", 3, 89, 100), true);
+  assert.equal(positionY(), 50, "moving and releasing a track press cannot move the grip");
+});
+
+test("a floating on-demand scrollbar expands the fitting list items and clip by its real thickness", async () => {
+  const templates = new Map([
+    ["barV", `<component size="10,100" extention="ScrollBar"><displayList>
+      <graph id="track" name="bar" size="10,100"/><graph id="thumb" name="grip" size="10,15"/>
+      </displayList><ScrollBar/></component>`],
+    ["barH", `<component size="100,10" extention="ScrollBar"><displayList>
+      <graph id="track" name="bar" size="100,10"/><graph id="thumb" name="grip" size="15,10"/>
+      </displayList><ScrollBar/></component>`],
+  ]);
+  for (const horizontal of [false, true]) for (const overflow of [false, true]) {
+    const axis = horizontal ? 1 : 0;
+    const length = overflow ? 130 : 20;
+    const itemSize = horizontal ? [length, 30] : [30, length];
+    templates.set("item", `<component size="${itemSize}"><displayList>
+      <graph id="paint" size="${itemSize}" type="rect" lineSize="0" fillColor="#987abc">
+      <relation target="" sidePair="width-width,height-height"/></graph></displayList></component>`);
+    for (const flags of [4, 1024, 1028]) {
+      const mount = createMount();
+      const layout = horizontal ? "row" : "column";
+      const scroll = horizontal ? "horizontal" : "both";
+      const cross = !overflow && flags === 1028 ? 110 : overflow && flags === 4 ? 90 : 100;
+      const component = { path: "page", root: parseXml(`<component size="150,150"><displayList>
+        <list id="list" size="100,100" layout="${layout}" scroll="${scroll}" overflow="scroll"
+          scrollBar="visible" scrollBarRes="ui://demand01barV,ui://demand01barH" scrollBarFlags="${flags}"
+          autoItemSize="true" defaultItem="ui://demand01item"><item/></list>
+      </displayList></component>`) };
+      const catalog = { engine: "Unity", resources: [...templates.keys()].map((id) => ({ packageId: "demand01", id, path: id, kind: "component" })) };
+      const result = await renderPreview({ mount, component, catalog,
+        loadComponent: (path) => ({ path, root: parseXml(templates.get(path)) }), options: { onInteraction() {} } });
+      assert.deepEqual(result.diagnostics, []);
+      const nodes = [...descendants(mount)];
+      const extent = axis ? "height" : "width";
+      const rowPaint = nodes.find((node) => node.getAttribute("fill") === "rgba(152,122,188,1)");
+      assert.equal(Number(rowPaint.getAttribute(extent)), cross);
+      const viewport = nodes.find((node) => node.hasAttribute("clip-path"));
+      const clipId = viewport.getAttribute("clip-path").slice(5, -1);
+      const clip = nodes.find((node) => node.id === clipId).firstElementChild;
+      assert.equal(Number(clip.getAttribute(extent)), cross);
+      const bars = nodes.filter((node) => node.hasAttribute("data-fairy-scrollbar"));
+      assert.equal(bars.some((node) => node.getAttribute("data-fairy-scrollbar") === (horizontal ? "horizontal" : "vertical")), overflow || flags === 1024);
+      if (!overflow && flags & 4) assert.equal(bars.length, 0, "the expanded rows do not create a second scroll bar");
+    }
+  }
+});
+
+async function nestedDragFixture(mount, {
+  options, innerTouch = true, zoom = 1, innerDirection = "horizontal", outerDirection = "horizontal", bounce = false, engine,
+} = {}) {
+  const flags = 256 | (bounce ? 64 : 128) | (innerTouch ? 0 : 32);
+  const overflow = `overflow="scroll" scroll="${innerDirection}" scrollBarFlags="${flags}"`;
+  const layout = innerDirection === "vertical" ? "column" : "pagination";
+  const artwork = await fixture({ mount, nested: true, outerScroll: outerDirection, overflow, layout, options, engine });
+  const outerTarget = artwork.find((node) => node.getAttribute("data-fairy-scroll-key") === "root:component");
+  const innerTarget = artwork.find((node) => node.getAttribute("data-fairy-scroll-key")?.startsWith("root/"));
+  const view = (target) => target.children.find((node) => node.hasAttribute("data-fairy-scroll"));
+  const outer = view(outerTarget);
+  const inner = view(innerTarget);
+  assert.ok(outer.contains(inner));
+
+  const matrix = (left = 0, top = 0) => screenMatrix(zoom, 100 + left * zoom, 200 + top * zoom);
+  const content = (viewport) => viewport.children.at(-1);
+  const read = (viewport, direction) => position(content(viewport))[Number(direction === "vertical")];
+  const readPositions = () => [read(inner, innerDirection), read(outer, outerDirection)];
+  mount.firstElementChild.getScreenCTM = outer.getScreenCTM = () => matrix();
+  inner.getScreenCTM = () => matrix(...position(content(outer)));
+  mount.firstElementChild.getBoundingClientRect = () => ({ width: 400 * zoom, height: 240 * zoom });
+  return { inner, outer, innerKey: innerTarget.getAttribute("data-fairy-scroll-key"), readPositions };
+}
+
+test("one local pointer drags both nested horizontal Play panes", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  const { inner, outer, readPositions } = await nestedDragFixture(mount, {
+    options: { playSession: Symbol(), onInteraction() {} },
+  });
+  clock.present();
+  const captures = [];
+  mount.setPointerCapture = (id) => captures.push(id);
+  mount.hasPointerCapture = () => captures.length === 1;
+  mount.releasePointerCapture = (id) => assert.deepEqual(captures.splice(0), [id]);
+  const target = inner.firstElementChild;
+  const down = { target, pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, clientX: 160, clientY: 220, timeStamp: 0 };
+  for (let node = target; node; node = node.parentNode) node.listeners.get("pointerdown")?.(down);
+  const pointer = (type) => {
+    const event = Object.assign(new Event(type, { cancelable: true }), { pointerId: 1, clientX: 100, clientY: 220 });
+    Object.defineProperty(event, "timeStamp", { value: 45 });
+    clock.view.dispatchEvent(event);
+    return event;
+  };
+  assert.equal(pointer("pointermove").defaultPrevented, true);
+  assert.deepEqual(readPositions(), [-60, -60]);
+  assert.deepEqual(captures, [1]);
+  for (const pane of [inner, outer]) assert.ok(pane.hasAttribute("data-fairy-scroll-dragging"));
+  const released = [];
+  mount.ownerDocument.elementFromPoint = () => outer.firstElementChild;
+  for (const [name, pane] of [["inner", inner], ["outer", outer]]) {
+    const removeAttribute = pane.removeAttribute.bind(pane);
+    pane.removeAttribute = (attribute) => {
+      if (attribute === "data-fairy-scroll-dragging") released.push(name);
+      removeAttribute(attribute);
+    };
+  }
+  pointer("pointerup");
+  assert.deepEqual(readPositions(), [-60, -60]);
+  assert.deepEqual(captures, []);
+  assert.deepEqual(released, ["outer", "inner"]);
+  assert.equal(clock.pending, 0);
+  for (const pane of [inner, outer]) assert.equal(pane.hasAttribute("data-fairy-scroll-dragging"), false);
+});
+
+test("remote nested drag re-reads the inner transform and the outer pane keeps moving past the inner edge", async () => {
+  const clock = frameClock();
+  const presenter = createMount(clock.view);
+  const follower = createMount(frameClock().view);
+  const options = { playSession: Symbol(), onInteraction() {} };
+  const { inner, outer, innerKey, readPositions } = await nestedDragFixture(presenter, { options, zoom: 2 });
+  clock.present();
+  presenter.setPointerCapture = () => assert.fail("a remote drag does not capture a presenter pointer");
+  const relay = (phase, samples, origin = "watcher") => applyPreviewScrollGesture(presenter, {
+    key: innerKey, origin, value: { id: 1, phase, samples, ...(phase === "start" && { touch: true }) },
+  });
+  assert.equal(relay("start", [[60, 20, 0]]), false);
+  assert.equal(relay("move", [[0, 20, 45]], "other-watcher"), false);
+  assert.deepEqual(readPositions(), [0, 0]);
+  assert.equal(relay("move", [[0, 20, 45]]), true);
+  assert.deepEqual(readPositions(), [-60, -60]);
+  assert.equal(relay("move", [[-80, 20, 90]]), true);
+  assert.deepEqual(readPositions(), [-80, -140]);
+  assert.equal(relay("move", [[-300, 20, 135]]), true);
+  assert.deepEqual(readPositions(), [-200, -360]);
+  assert.equal(relay("move", [[-560, 20, 180]]), true);
+  assert.deepEqual(readPositions(), [-200, -620]);
+
+  const observation = JSON.parse(JSON.stringify(previewObservation(presenter)));
+  const observed = new Map(observation.scroll);
+  assert.deepEqual(observed.get(innerKey), [200, 0]);
+  assert.deepEqual(observed.get("root:component"), [620, 0]);
+  const copy = await nestedDragFixture(follower, { options: { ...options, observation } });
+  assert.deepEqual(copy.readPositions(), [-200, -620]);
+  assert.equal(relay("end", [[-560, 20, 190]]), true);
+  assert.deepEqual(readPositions(), [-200, -620]);
+  assert.equal(clock.pending, 0);
+  for (const pane of [inner, outer]) assert.equal(pane.hasAttribute("data-fairy-scroll-dragging"), false);
+});
+
+test("a touch-disabled inner Play pane still lets its outer pane receive the remote drag", async () => {
+  const mount = createMount(frameClock().view);
+  const { inner, outer, innerKey, readPositions } = await nestedDragFixture(mount, {
+    options: { playSession: Symbol(), onInteraction() {} }, innerTouch: false,
+  });
+  assert.equal(inner.hasAttribute("data-fairy-scroll-gesture"), false);
+  assert.equal(outer.getAttribute("data-fairy-scroll-gesture"), "root:component");
+  const relay = (key, phase, samples) => applyPreviewScrollGesture(mount, {
+    key, origin: "watcher", value: { id: 1, phase, samples, ...(phase === "start" && { touch: true }) },
+  });
+  assert.equal(relay(innerKey, "start", [[60, 20, 0]]), false);
+  assert.equal(relay("root:component", "start", [[60, 20, 0]]), false);
+  assert.equal(relay("root:component", "move", [[0, 20, 45]]), true);
+  assert.deepEqual(readPositions(), [0, -60]);
+  assert.equal(relay("root:component", "end", [[0, 20, 50]]), true);
+});
+
+async function readNestedMouseDrag(layout, deltas) {
+  const mount = createMount(frameClock().view);
+  const options = { playSession: Symbol(), onInteraction() {} };
+  const { innerKey, readPositions } = await nestedDragFixture(mount, { ...layout, options });
+  const relay = (value) => applyPreviewScrollGesture(mount, { key: innerKey, origin: "watcher", value: { id: 1, ...value } });
+  assert.equal(relay({ phase: "start", samples: [[60, 20, 0]], touch: false }), false);
+  const frames = deltas.map(([x, y], index) => {
+    relay({ phase: "move", samples: [[60 + x, 20 + y, (index + 1) * 45]] });
+    return readPositions();
+  });
+  relay({ phase: "cancel", samples: [] });
+  return frames;
+}
+
+test("nested Play panes claim diagonal mouse drags in inside-to-outside order, including exact ties", async () => {
+  const horizontalFirst = { innerDirection: "horizontal", outerDirection: "vertical" };
+  const verticalFirst = { innerDirection: "vertical", outerDirection: "horizontal" };
+  assert.deepEqual(await readNestedMouseDrag(horizontalFirst, [[-12, -24]]), [[-12, -24]]);
+  assert.deepEqual(await readNestedMouseDrag(verticalFirst, [[-12, -24]]), [[-24, 0]]);
+  assert.deepEqual(await readNestedMouseDrag(horizontalFirst, [[-8, -8]]), [[-8, -8]]);
+});
+
+test("sub-threshold mouse samples prime both axes, waiting panes can join, and claimed panes stay active", async () => {
+  const layout = { innerDirection: "horizontal", outerDirection: "vertical" };
+  const deltas = [[-3, -2], [-12, -24], [-24, -26], [-40, -28], [-6, -15]];
+  assert.deepEqual(await readNestedMouseDrag(layout, deltas), [[0, 0], [0, -24], [-24, -26], [-40, -28], [-6, -15]]);
+});
+
+test("nested Play mouse drag keeps fractional travel and truncates only elastic excess", async () => {
+  assert.deepEqual(await readNestedMouseDrag({}, [[-8.5, 0]]), [[-8.5, -8.5]]);
+  assert.deepEqual(await readNestedMouseDrag({ bounce: true }, [[9.75, 0]]), [[4, 0]]);
+  assert.deepEqual(await readNestedMouseDrag({ bounce: true }, [[-208.5, 0]]), [[-204, -208.5]]);
+});
+
+test("Unity Play keeps the local drag in one pane through its edge until cancellation", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  const { inner, outer, readPositions } = await nestedDragFixture(mount, {
+    engine: "Unity", options: { playSession: Symbol(), onInteraction() {} },
+  });
+  let captured;
+  mount.setPointerCapture = (id) => { captured = id; };
+  mount.hasPointerCapture = (id) => captured === id;
+  mount.releasePointerCapture = () => { captured = undefined; };
+  function press(target, pointerId, timeStamp) {
+    const down = { target, pointerId, pointerType: "mouse", isPrimary: true, button: 0, clientX: 160, clientY: 220, timeStamp };
+    for (let node = target; node; node = node.parentNode) node.listeners.get("pointerdown")?.(down);
+  }
+  function send(type, pointerId, clientX, timeStamp) {
+    const event = Object.assign(new Event(type, { cancelable: true }), { pointerId, clientX, clientY: 220 });
+    Object.defineProperty(event, "timeStamp", { value: timeStamp });
+    clock.view.dispatchEvent(event);
+  }
+  press(inner.firstElementChild, 1, 0);
+  send("pointermove", 1, 119.75, 45);
+  assert.deepEqual(readPositions(), [-40, 0]);
+  send("pointermove", 1, -350, 90);
+  assert.deepEqual(readPositions(), [-200, 0]);
+  assert.equal(captured, 1);
+  assert.equal(outer.hasAttribute("data-fairy-scroll-dragging"), false);
+  send("pointercancel", 1, -350, 120);
+  assert.equal(captured, undefined);
+  assert.equal(inner.hasAttribute("data-fairy-scroll-dragging"), false);
+
+  press(outer.firstElementChild, 2, 160);
+  send("pointermove", 2, 120, 205);
+  assert.deepEqual(readPositions(), [-200, -40]);
+  send("pointerup", 2, 120, 235);
+});
+
+test("Unity Play uses the first pane to accept a relayed diagonal drag", async () => {
+  const layout = { engine: "Unity", innerDirection: "horizontal", outerDirection: "vertical" };
+  assert.deepEqual(await readNestedMouseDrag(layout, [[-12.5, -24.5], [-3, -28.9]]), [[-12, 0], [-3, 0]]);
+  assert.deepEqual(await readNestedMouseDrag(layout, [[-3, -2], [-12.5, -24.5], [-40.9, -28.9]]), [[0, 0], [0, -24], [0, -28]]);
+  assert.deepEqual(await readNestedMouseDrag(layout, [[-8, -8]]), [[-8, 0]]);
+});

@@ -2,10 +2,36 @@ const preference = "atolye.language";
 const supported = (value) => value === "en" || value === "tr";
 const explicit = new URLSearchParams(globalThis.location?.search).get("lang");
 let saved;
-try { saved = globalThis.localStorage?.getItem(preference); } catch {}
+if (!globalThis.YTApp) {
+  try { saved = globalThis.localStorage?.getItem(preference); } catch {}
+}
 
-export const locale = supported(explicit) ? explicit : supported(saved) ? saved : "en";
+export let locale = supported(explicit) ? explicit : supported(saved) ? saved : "en";
 export const t = (turkish, english) => locale === "tr" ? turkish : english;
+
+export async function initYouTrackLanguage(host, app) {
+  const accountId = app?.me?.id;
+  const key = typeof accountId === "string" && accountId ? "atolye-v1:language:" + accountId : null;
+  if (!supported(explicit)) {
+    let stored;
+    if (key) {
+      try { stored = await host?.storage?.getItem(key); } catch {}
+    }
+    const hostLocale = app?.locale?.toLowerCase().split(/[-_]/)[0];
+    locale = supported(stored) ? stored : supported(hostLocale) ? hostLocale : "en";
+  }
+  initLanguage(async (next) => {
+    const selector = document.getElementById("language");
+    selector.disabled = true;
+    try {
+      if (key) await host?.storage?.setItem(key, next);
+    } catch {
+    } finally {
+      selector.disabled = false;
+      reloadLanguage(next);
+    }
+  });
+}
 
 export function reloadLanguage(next, params = {}) {
   const target = new URL(location.href);
@@ -13,7 +39,9 @@ export function reloadLanguage(next, params = {}) {
   for (const [key, value] of Object.entries(params)) {
     if (value == null) target.searchParams.delete(key); else target.searchParams.set(key, value);
   }
-  try { localStorage.setItem(preference, next); } catch {}
+  if (!globalThis.YTApp) {
+    try { localStorage.setItem(preference, next); } catch {}
+  }
   location.replace(target);
 }
 

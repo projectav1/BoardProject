@@ -1,3 +1,10 @@
+export function sizeCanvasArtwork(svg, width, height) {
+  // CSS rounds zoomed dimensions independently. Keep rounding on one axis from moving the other.
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.style.width = width + "px";
+  svg.style.height = height + "px";
+}
+
 export function installMiddlePan(viewport, content, onPan = () => {}, { leftDrag = () => false } = {}) {
   let offset = [0, 0];
   let pointer;
@@ -22,7 +29,7 @@ export function installMiddlePan(viewport, content, onPan = () => {}, { leftDrag
     apply();
   }
   viewport.addEventListener("pointerdown", (event) => {
-    const hand = event.button === 0 && leftDrag();
+    const hand = event.button === 0 && leftDrag(event);
     if (pointer || !hand && event.button !== 1 || !content()) return;
     event.preventDefault();
     if (hand) event.stopPropagation();
@@ -39,7 +46,7 @@ export function installMiddlePan(viewport, content, onPan = () => {}, { leftDrag
   for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) viewport.addEventListener(type, ({ pointerId }) => finish(pointerId));
   viewport.addEventListener("auxclick", (event) => { if (event.button === 1) event.preventDefault(); });
   viewport.addEventListener("click", (event) => {
-    if (event.detail > 0 && leftDrag()) { event.preventDefault(); event.stopPropagation(); }
+    if (event.detail > 0 && leftDrag(event)) { event.preventDefault(); event.stopPropagation(); }
   }, true);
   return {
     apply, cancel,

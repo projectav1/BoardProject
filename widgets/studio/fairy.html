@@ -32,6 +32,15 @@
     </div>
   </header>
 
+  <section class="session-notice" id="youtrack-session-notice" aria-labelledby="youtrack-session-title" hidden>
+    <div class="session-notice-copy">
+      <strong id="youtrack-session-title" role="status"></strong>
+      <p id="youtrack-session-message" data-tr="Bu sekmeyi açık tutun. YouTrack projesinden aynı hesapla Atölye’yi başka bir sekmede açın, ardından buraya dönün.">Keep this tab open. Open Atölye from the YouTrack project in another tab using the same account, then return here.</p>
+      <p id="youtrack-session-status" role="status" hidden></p>
+    </div>
+    <button type="button" class="button secondary" id="youtrack-reconnect" data-tr="Yeniden bağlan">Reconnect</button>
+  </section>
+
   <main class="projects-page" id="landing" aria-labelledby="projects-heading">
     <div class="projects-content">
       <div class="projects-heading">
@@ -94,6 +103,7 @@
         <button type="button" id="library-toggle" class="icon-button panel-toggle" aria-label="Package and hierarchy panel" data-tr-aria-label="Paket ve hiyerarşi paneli" aria-controls="left-panel" aria-expanded="true" title="Package and hierarchy panel" data-tr-title="Paket ve hiyerarşi paneli" data-icon="panel-left"></button>
         <button type="button" id="inspect-toggle" class="icon-button panel-toggle" aria-label="Properties panel" data-tr-aria-label="Özellikler paneli" aria-controls="right-panel" aria-expanded="true" title="Properties panel" data-tr-title="Özellikler paneli" data-icon="panel-right"></button>
         <button type="button" id="component-back" class="icon-button" aria-label="Back to parent component" data-tr-aria-label="Üst bileşene dön" data-icon="back" hidden></button>
+        <button type="button" id="group-scope-back" class="button quiet group-scope-back" aria-controls="canvas-viewport" aria-label="Leave group" data-tr-aria-label="Gruptan çık" aria-describedby="group-scope-name" aria-keyshortcuts="Escape" data-shortcut="Esc" title="Leave group (Esc)" data-tr-title="Gruptan çık (Esc)" hidden><span data-icon="up" aria-hidden="true"></span><span id="group-scope-name" dir="auto"></span></button>
         <span class="canvas-title" id="empty-component-title" data-tr="Bileşen seç">Select a component</span>
         <nav class="component-tabs" id="component-tabs" aria-label="Open components" data-tr-aria-label="Açık bileşenler" hidden></nav>
         <div class="canvas-tools">
@@ -164,6 +174,8 @@
           <dl>
             <div><dt><kbd>Alt</kbd> + <span data-tr="tıkla">click</span></dt><dd data-tr="Bir alttaki katmanı seç">Select the next layer underneath</dd></div>
             <div><dt><kbd>Q</kbd> / <kbd>E</kbd></dt><dd data-tr="Önceki veya sonraki cihaz">Previous or next device</dd></div>
+            <div><dt><kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd></dt><dd data-tr="Seçili öğeleri bir birim taşı">Move selected items by one unit</dd></div>
+            <div><dt><kbd>Shift</kbd> + <kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd></dt><dd data-tr="Seçili öğeleri on birim taşı">Move selected items by ten units</dd></div>
             <div><dt><kbd>Delete</kbd></dt><dd data-tr="Seçili öğeleri kaldır">Remove selected items</dd></div>
             <div><dt><kbd>Ctrl+Z</kbd></dt><dd data-tr="Geri al">Undo</dd></div>
             <div><dt><kbd>Enter</kbd></dt><dd data-tr="Seçili bileşenin şablonunu aç">Open the selected component template</dd></div>
