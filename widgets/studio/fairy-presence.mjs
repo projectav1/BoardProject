@@ -1,3 +1,4 @@
+import { browserUUID } from "./fairy-uuid.mjs";
 import { panelCursorAt, panelCursorControl, validPanelCursorKey } from "./fairy-live-panels.mjs";
 import { toolbarCursorArea, toolbarCursorSelector } from "./fairy-cursor-controls.mjs";
 import { diffLiveScene, patchLiveScene } from "./fairy-live-scene.mjs";
@@ -59,7 +60,7 @@ function artFrame(svg) {
 }
 
 export function installCanvasPresence({ viewport, scene, context, request, followedCanvas, onRevision, onLive, onInteraction, onNoteChanges }) {
-  const session = crypto.randomUUID();
+  const session = browserUUID();
   const layer = document.createElement("div");
   layer.className = "canvas-presence";
   layer.setAttribute("aria-hidden", "true");
@@ -93,28 +94,39 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   };
   let scope = null, workspace = null, url, pointer, timer, pending, pendingKind, away;
   let sequence = 0, lastRequest = -Infinity, lastUpdateRequest = -Infinity, retryAt = 0;
-  let lastRequestWasWait = false;
+  let lastRequestCanYield = false, readNetworkRetry = false;
   let presenceVersion, confirmedLocation;
   let presenceGzip = false, gzipUnavailable = false;
   let liveVersion = 0, publication, liveSample, watched;
   let publicationBlocked = false;
   let acknowledgedVersion = 0, acknowledgedSceneVersion = 0, acknowledgedScene;
   let sharesSceneDelta = false;
+  let sharesRootAttrs = false;
   let sharesMoviePlayback = false;
   let sharesSkeletonPlayback = false;
   let serverClock;
   let livePeers = [], participants = [];
   let noteVersions = new Map();
   let batchesInteractions = false;
+  let sharesDoubleClick = false;
   let pendingInteraction, interactionAck = 0, reliableInteractions = false, scopedPlaySessions = false, sharesTooltips = false;
   let presenceStream, presenceStreamRetryAt = 0;
+  let cursorFrame;
   const outgoing = [];
 
-  function position(animate = false) {
+  function position() {
     if (!url || !cursors.size) {
       layer.remove();
       return;
     }
+    // Cursor packets and the followed layout can change before the same paint.
+    cursorFrame ??= window.requestAnimationFrame(() => {
+      cursorFrame = undefined;
+      if (url && cursors.size) paintPositions();
+    });
+  }
+
+  function paintPositions() {
     if (!layer.isConnected) document.body.append(layer);
     const view = appFrame();
     const followed = followedCanvas?.();
@@ -151,10 +163,12 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       placement.width = Math.min(200, label.scrollWidth);
       placement.height = label.offsetHeight;
     }
-    for (const { cursor: { marker, label, moved }, coordinate, width, height } of positions) {
+    for (const { cursor, coordinate, width, height } of positions) {
+      const { marker, label, moved } = cursor;
+      cursor.moved = false;
       if (!coordinate) continue;
       const [x, y] = coordinate;
-      marker.toggleAttribute("data-moving", animate && moved);
+      marker.toggleAttribute("data-moving", Boolean(moved));
       marker.style.transform = `translate(${x}px, ${y}px)`;
       const leftRoom = x - 18;
       const rightRoom = view.width - x - 17;
@@ -193,7 +207,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       const fallback = unitPair(screen) ? screen : undefined;
       const known = toolbarCursorArea(target?.key) === area || mirroredAreas.has(area) && validPanelCursorKey(target?.key);
       const control = known && unitPair(target.point) ? target : undefined;
-      cursor.moved = Boolean(cursor.point && (cursor.area !== area || cursor.point.some((axis, index) => axis !== point[index]) ||
+      cursor.moved ||= Boolean(cursor.point && (cursor.area !== area || cursor.point.some((axis, index) => axis !== point[index]) ||
         fallback?.some((axis, index) => axis !== cursor.screen?.[index]) || control?.key !== cursor.target?.key ||
         control?.point.some((axis, index) => axis !== cursor.target?.point[index])));
       cursor.area = area;
@@ -208,7 +222,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       marker.remove();
       cursors.delete(id);
     }
-    position(true);
+    position();
   }
 
   async function send(target, location, { keepalive = false, signal, live, watch, command, ack, since, active, onSend } = {}) {
@@ -287,15 +301,20 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     if (pending) {
       // Cursor samples must leave each other time to complete. Scene updates and Play commands take priority.
       if (!change || pendingKind === "update" || pendingKind === "cursor" && change === "pointer") return;
+      lastRequestCanYield = true;
       pending.abort();
       pending = undefined;
       pendingKind = undefined;
     }
     clearTimeout(timer);
     const now = performance.now();
-    // Replacing an idle poll should not spend the next scene or interaction's send interval.
+    // A wait or a preempted cursor never spends the next scene or interaction slot.
     const workQueued = liveSample || publication && publication.version !== acknowledgedVersion || outgoing.length || pendingInteraction?.expires > now;
-    const last = lastRequestWasWait && workQueued ? lastUpdateRequest : lastRequest;
+    if (workQueued && readNetworkRetry) {
+      retryAt = 0;
+      readNetworkRetry = false;
+    }
+    const last = lastRequestCanYield && workQueued ? lastUpdateRequest : lastRequest;
     timer = setTimeout(sync, Math.max(delay, last + (presenceVersion === undefined ? interval : liveInterval) - now, retryAt - now));
   }
 
@@ -357,6 +376,10 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   }
 
   function interact(id, action) {
+    if (!sharesDoubleClick && action.kind === "play-release" && action.value?.doubleClick === true) {
+      const { shiftKey, ctrlKey, metaKey } = action.value;
+      action = { ...action, value: shiftKey || ctrlKey || metaKey ? { shiftKey, ctrlKey, metaKey } : "click" };
+    }
     if (!url || watched?.id !== id || !enqueueCanvasInteraction(outgoing, action)) return false;
     schedule(0, "update");
     return true;
@@ -461,6 +484,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         params.set("watch", watch.id);
         params.set("version", base.version);
         if (base.sceneVersion !== undefined) params.set("sceneVersion", base.sceneVersion);
+        if (sharesRootAttrs) params.set("rootAttrs", "1");
       }
       const response = await request(target + separator + params, { signal: controller.signal });
       if (!response.headers.get("Content-Type")?.startsWith("application/x-ndjson") || !response.body) return;
@@ -522,7 +546,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       if (!sharesSkeletonPlayback) delete observation.skeletons;
       scene = { ...scene, options: { ...scene.options, observation } };
     }
-    const changes = scene && sharesSceneDelta && acknowledgedScene && diffLiveScene(acknowledgedScene, scene);
+    const changes = scene && sharesSceneDelta && acknowledgedScene && diffLiveScene(acknowledgedScene, scene, sharesRootAttrs);
     const delta = changes && Object.keys(changes).length ? { base: acknowledgedSceneVersion, changes } : undefined;
     const live = update && (update.scene ? { version: update.version, dirty: update.dirty,
       ...(delta ? { delta } : { scene }), gesture: update.gesture,
@@ -555,20 +579,21 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const timeout = command?.id === undefined ? 3000 : Math.min(3000, Math.ceil(command.expires - now));
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]);
     pending = controller;
-    const cursorOnly = live === undefined && !command && presenceVersion !== undefined;
+    const cursorOnly = live === undefined && !command;
     const since = cursorOnly && locationKey === confirmedLocation ? presenceVersion : undefined;
     pendingKind = since !== undefined ? "wait" : cursorOnly ? "cursor" : "update";
     lastRequest = now;
-    lastRequestWasWait = since !== undefined;
+    lastRequestCanYield = since !== undefined;
     if (live !== undefined || command) lastUpdateRequest = now;
     try {
       let sent;
       const { peers, revision, livePeers: descriptors, participants: roster, liveView, publishedVersion, interactions, noteVersions: notes,
-        interactionSequence, interactionVersion, interactionReliable, interactionBatch, interactionStream: streamsInteractions, playSessionScoped, tooltipPresence,
-        presenceVersion: receivedPresenceVersion, presenceGzip: acceptsPublicationGzip, presenceSceneDelta, presenceSceneStream,
+        interactionSequence, interactionVersion, interactionReliable, interactionBatch, interactionStream: streamsInteractions, playSessionScoped, playDoubleClick, tooltipPresence,
+        presenceVersion: receivedPresenceVersion, presenceGzip: acceptsPublicationGzip, presenceSceneDelta, presenceSceneStream, presenceRootAttrs,
         moviePlaybackPresence, skeletonPlaybackPresence, presenceClock } =
         await (await send(target, location, { signal, live,
-          watch: watch && { id: watch.id, version: watchBase.version, sceneVersion: watchBase.sceneVersion, delta: acceptsSceneDelta || undefined },
+          watch: watch && { id: watch.id, version: watchBase.version, sceneVersion: watchBase.sceneVersion,
+            delta: acceptsSceneDelta || undefined, rootAttrs: acceptsSceneDelta && sharesRootAttrs || undefined },
           command, ack: interactionAck, since, onSend: (at) => { sent = at; } })).json();
       if (pending === controller) {
         if ((context() || null) !== scope) { refresh(); return; }
@@ -581,8 +606,10 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         presenceVersion = Number.isSafeInteger(receivedPresenceVersion) ? receivedPresenceVersion : undefined;
         presenceGzip = acceptsPublicationGzip === true;
         sharesSceneDelta = presenceSceneDelta === true;
+        sharesRootAttrs = sharesSceneDelta && presenceRootAttrs === true;
         reliableInteractions = interactionReliable === true;
         batchesInteractions = interactionBatch === true;
+        sharesDoubleClick = playDoubleClick === true;
         if (command && pendingInteraction === command && (!reliableInteractions || interactionSequence === command.id)) pendingInteraction = undefined;
         if (update && (!sharesSceneDelta || !update.scene || publishedVersion === update.version)) {
           acknowledgedVersion = update.version;
@@ -613,6 +640,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
           publication = { ...publication, version: ++liveVersion };
         }
         retryAt = 0;
+        readNetworkRetry = false;
         paint(Array.isArray(peers) ? peers : []);
         receiveLive(descriptors, liveView, watch, roster, watchBase, presenceVersion);
         receiveNoteVersions(notes);
@@ -631,11 +659,12 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
           liveSample = undefined;
           publication = acknowledgedScene ? { version: ++liveVersion, scene: null } : undefined;
         }
-        resetAcknowledgment();
         const needsScene = error?.details?.error === "presence_scene_required";
         const rejectedDelta = error?.status === 400 && (delta || acceptsSceneDelta);
+        if (update || needsScene || rejectedDelta) resetAcknowledgment();
         if (rejectedDelta) {
           sharesSceneDelta = false;
+          sharesRootAttrs = false;
           presenceVersion = undefined;
           if (watch) watch.needsScene = true;
         }
@@ -646,6 +675,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         }
         const quickRetry = reliableInteractions && retryAt === 0 && retryable && (pendingInteraction || publication?.scene);
         retryAt = publicationDenied || needsScene || rejectedDelta ? 0 : performance.now() + (quickRetry ? 250 : 2000);
+        readNetworkRetry = cursorOnly && !error?.status;
+        if (readNetworkRetry) lastRequestCanYield = true;
         if (!publicationDenied) paint([]);
       }
     } finally {
@@ -674,6 +705,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     confirmedLocation = undefined;
     presenceGzip = false;
     sharesSceneDelta = false;
+    sharesRootAttrs = false;
+    sharesDoubleClick = false;
     sharesMoviePlayback = false;
     sharesSkeletonPlayback = false;
     serverClock = undefined;
@@ -693,7 +726,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     resetAcknowledgment();
     pointer = null;
     lastRequest = lastUpdateRequest = -Infinity;
-    lastRequestWasWait = false;
+    lastRequestCanYield = readNetworkRetry = false;
     retryAt = 0;
     clearTimeout(timer);
     paint([]);

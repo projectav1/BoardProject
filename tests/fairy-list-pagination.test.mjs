@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseXml } from "../lib/fairy-project.mjs";
-import { applyPreviewScrollGesture, controllerKey, previewObservation, refreshPreviewClips, renderPreview } from "../widgets/studio/fairy-preview.mjs";
+import { applyObservedPreviewScroll, applyPreviewScrollGesture, controllerKey, previewObservation, refreshPreviewClips, renderPreview, setPreviewClipMounts } from "../widgets/studio/fairy-preview.mjs";
 import { dispatchScrollWheel, encodeScrollWheel, scrollRefreshGeometry } from "../widgets/studio/fairy-scroll.mjs";
 
 function element(tag) {
@@ -177,6 +177,9 @@ test("Play relayouts the refresh header during a bounded pull and removes it aft
   relay("end", 100, 35);
   clock.advance(500);
   assert.equal(header.getAttribute("display"), "none");
+  const playSession = Symbol();
+  await draw(mount, { playSession, onInteraction() {}, observation: { scroll: [] } });
+  assert.equal(applyObservedPreviewScroll(mount, component.root, playSession, [["root:component", [0, -20]]]), undefined);
   assert.deepEqual(scrollRefreshGeometry(1, [0, 40], [84, 70], [40, 25], [0, 0]),
     [null, { start: 45, size: 25 }], "a short list pins its footer to the exposed bottom region");
   assert.deepEqual(scrollRefreshGeometry(0, [130, -12], [70, 84], [180, 25], [110, 0]),
@@ -272,6 +275,95 @@ test("hard list clips exclude partial device pixels before first paint and as th
   refreshPreviewClips(mount.firstElementChild);
   clock.advance(48);
   assert.deepEqual(clipBounds(), [7, 3, 100, 60]);
+});
+
+test("board clip refresh measures only registered card mounts and snaps a newly observed card", async () => {
+  const clock = frameClock();
+  const surface = element("div"), mounts = [], rectangles = [];
+  let screen = screenMatrix(.56, 13.35, 11.7);
+  const reads = Array(85).fill(0);
+  for (let index = 0; index < reads.length; index++) {
+    const mount = createMount(clock.view);
+    mount.ownerDocument.createElementNS = (_ns, tag) => Object.assign(element(tag), { getScreenCTM: () => {
+      if (tag === "svg") reads[index]++;
+      return screen;
+    } });
+    const artwork = await fixture({ mount, overflow: 'overflow="scroll" scrollBar="hidden"' });
+    const viewport = scrollContent(artwork).parentNode;
+    const id = viewport.getAttribute("clip-path").slice(5, -1);
+    rectangles.push(artwork.find((node) => node.id === id).firstElementChild);
+    mounts.push(mount);
+  }
+  surface.append(...mounts);
+  surface.querySelectorAll = (selector) => {
+    assert.equal(selector, "svg[data-fairy-pixel-clips]");
+    return mounts.map((mount) => mount.firstElementChild);
+  };
+  clock.advance(16);
+  reads.fill(0);
+  refreshPreviewClips(surface);
+  clock.advance(32);
+  assert.equal(reads.reduce((sum, count) => sum + count, 0), 85, "the ordinary surface traversal visits all finished cards");
+
+  const visible = new Set(mounts.slice(0, 6));
+  setPreviewClipMounts(surface, visible);
+  reads.fill(0);
+  screen = screenMatrix(.56, 13.95, 12.22);
+  clock.view.devicePixelRatio = 1.25;
+  refreshPreviewClips(surface);
+  clock.advance(48);
+  assert.deepEqual(reads, Array.from({ length: 85 }, (_, index) => Number(index < 6)));
+  const oldBounds = ["x", "y", "width", "height"].map((name) => rectangles[6].getAttribute(name));
+
+  visible.add(mounts[6]);
+  reads.fill(0);
+  refreshPreviewClips(surface);
+  clock.advance(64);
+  assert.deepEqual(reads, Array.from({ length: 85 }, (_, index) => Number(index < 7)));
+  const rect = rectangles[6];
+  const [x, y, width, height] = ["x", "y", "width", "height"].map((name) => Number(rect.getAttribute(name)));
+  const pixels = [x * screen.a + screen.e, y * screen.d + screen.f,
+    (x + width) * screen.a + screen.e, (y + height) * screen.d + screen.f]
+    .map((value) => Number((value * clock.view.devicePixelRatio).toFixed(6)));
+  assert.deepEqual(pixels, [23, 18, 92, 59]);
+  assert.notDeepEqual(["x", "y", "width", "height"].map((name) => rect.getAttribute(name)), oldBounds);
+
+});
+
+test("static thumbnails batch clip reads and preserve clips across whole physical pixels", async () => {
+  const clock = frameClock();
+  clock.view.devicePixelRatio = 1.25;
+  let screen = screenMatrix(.56, 13.35, 11.7);
+  const calls = [];
+  const arts = await Promise.all([0, 1].map(async index => {
+    const mount = createMount(clock.view);
+    mount.ownerDocument.createElementNS = (_ns, tag) => Object.assign(element(tag), { getScreenCTM: () => {
+      if (tag === "svg") calls.push("read " + index);
+      return screen;
+    } });
+    const artwork = await fixture({ mount, overflow: 'overflow="scroll" scrollBar="hidden"', options: { staticThumbnail: true } });
+    const clipId = scrollContent(artwork).parentNode.getAttribute("clip-path").slice(5, -1);
+    const rect = artwork.find(node => node.id === clipId).firstElementChild;
+    const setAttribute = rect.setAttribute;
+    rect.setAttribute = (key, value) => { calls.push("write " + index); setAttribute(key, value); };
+    return mount.firstElementChild;
+  }));
+
+  clock.advance(16);
+  calls.length = 0;
+  screen = screenMatrix(.56, 13.35, 11.7 + 8);
+  arts.forEach(refreshPreviewClips);
+  arts.forEach(refreshPreviewClips);
+  assert.equal(clock.pending, 1);
+  clock.advance(32);
+  assert.deepEqual(calls, ["read 0", "read 1"]);
+
+  calls.length = 0;
+  screen = screenMatrix(.56, 13.35, 11.7 + 8.4);
+  arts.forEach(refreshPreviewClips);
+  clock.advance(48);
+  assert.deepEqual(calls.slice(0, 2), ["read 0", "read 1"]);
+  assert.ok(calls.includes("write 0") && calls.includes("write 1"));
 });
 
 test("Play nonvirtual lists retain all 320 authored rows, native selection indices and the scroll bottom", async () => {
@@ -509,6 +601,40 @@ test("reused components and list items start at Controller Home and then apply t
     assert.deepEqual(await widths(template, options), [20]);
     assert.deepEqual(await widths(owner, options), [30, 10, 30, 30, 30, 10]);
   }
+
+  const [first, second, , , list] = owner.root.children[0].children;
+  const controllerSteps = [["style", "0", undefined, "root/" + first.key], ["style", "2", undefined, "root/" + second.key],
+    ["style", "1", undefined, "root/" + list.key + "/1"]];
+  assert.deepEqual(await widths(owner, { controllerSteps }), [10, 30, 30, 30, 30, 20]);
+});
+
+test("a selected Controller page swaps a Loader template and reveals another component", async () => {
+  const make = (name, id, fillColor) => {
+    const path = `assets/Test/${name}.xml`;
+    return { path, id, root: parseXml(`<component size="24,24">
+      <displayList><graph id="paint" type="rect" size="24,24" lineSize="0" fillColor="${fillColor}"/></displayList></component>`) };
+  };
+  const first = make("First", "first", "#ff0000"), second = make("Second", "second", "#0000ff");
+  const root = parseXml(`<component size="240,120"><controller name="rootMode" pages="0,First,1,Second"/>
+    <displayList>
+      <loader id="swapping" size="24,24" url="ui://listtestfirst">
+        <gearIcon controller="rootMode" pages="0,1" values="ui://listtestfirst|ui://listtestsecond"/>
+      </loader>
+      <component id="conditional" src="first" xy="80,0"><gearDisplay controller="rootMode" pages="1"/></component>
+    </displayList></component>`);
+  const owner = { path: "assets/Test/Host.xml", root };
+  const templates = new Map([first, second].map(template => [template.path, template]));
+  const catalog = { resources: [first, second].map(({ id, path }) => ({ id, path, packageId: "listtest", packageName: "Test", kind: "component" })) };
+  const mount = createMount();
+  async function fills(page) {
+    const result = await renderPreview({ mount, component: owner, catalog, loadComponent: (path) => templates.get(path),
+      options: { pages: new Map([["rootMode", page]]) } });
+    assert.equal(result.committed, true);
+    return [...descendants(mount)].filter((node) => node.tag === "rect" && node.getAttribute("width") === "24")
+      .map((node) => node.getAttribute("fill")).filter((fill) => fill === "rgba(255,0,0,1)" || fill === "rgba(0,0,255,1)");
+  }
+  assert.deepEqual(await fills("0"), ["rgba(255,0,0,1)"]);
+  assert.deepEqual(await fills("1"), ["rgba(0,0,255,1)", "rgba(255,0,0,1)"]);
 });
 
 test("list folding follows a controller transition hiding the row owner without renumbering selection", async () => {
@@ -563,6 +689,36 @@ test("list folding follows a controller transition hiding the row owner without 
     assert.deepEqual(shown.map(index), [0, 1, 2]);
     assert.deepEqual(shown.map(position), layout === "column" ? [[0, 0], [0, 30], [0, 60]] : [[0, 0], [40, 0], [80, 0]]);
     assert.deepEqual(shown.filter((row) => row.getAttribute("aria-pressed") === "true").map(index), [2]);
+  }
+});
+
+test("folding a list row leaves the authored apex in front of overlapping items", async () => {
+  const template = { path: "assets/Test/OverlapRow.xml", root: parseXml(`<component size="40,30" extention="Button">
+    <controller name="mode" exported="true" pages="0,Shown,1,Hidden">
+      <action type="play_transition" toPage="1" transition="hideSelf"/>
+    </controller><Button mode="Check"/>
+    <transition name="hideSelf"><item type="Visible" time="0" value="false"/></transition>
+  </component>`) };
+  const catalog = { engine: "Unity", resources: [{ id: "row", packageId: "listtest", packageName: "Test",
+    name: "OverlapRow.xml", path: template.path, kind: "component" }] };
+  for (const [apex, expected] of [[0, [3, 2, 0]], [1, [0, 3, 2]], [2, [0, 3, 2]], [4, [0, 2, 3]]]) {
+    const mount = createMount();
+    const component = { path: "assets/Test/OverlapList.xml", root: parseXml(`<component size="160,100">
+      <controller name="selection" pages="0,First,1,Hidden,2,Front,3,Last" homePageType="specific" homePage="2"/>
+      <displayList><list id="list" size="120,40" layout="row" colGap="-20" autoItemSize="false"
+        foldInvisibleItems="true" renderOrder="arch" apex="${apex}" selectionController="selection" defaultItem="ui://listtestrow">
+        <item/><item controllers="mode,1"/><item/><item/>
+      </list></displayList>
+    </component>`) };
+    const rendered = await renderPreview({ mount, component, catalog, loadComponent: () => template,
+      options: { playSession: Symbol(), onInteraction() {} } });
+    assert.ok(rendered.committed);
+    const rows = [...descendants(mount)].filter((node) => node.hasAttribute("aria-pressed"));
+    const index = (row) => Number(row.getAttribute("data-fairy-play-key").split("/").at(-1));
+    assert.deepEqual(rows.map(index), expected, `native back-to-front order at apex ${apex}`);
+    assert.deepEqual(rows.map((row) => [index(row), ...position(row)]).sort((a, b) => a[0] - b[0]),
+      [[0, 0, 0], [2, 20, 0], [3, 40, 0]], "the folded row releases its layout slot");
+    assert.deepEqual(rows.filter((row) => row.getAttribute("aria-pressed") === "true").map(index), [2]);
   }
 });
 
@@ -725,6 +881,24 @@ test("page-unit wheel events preserve their magnitude and native page thresholds
   assert.equal((await scroll(2.5)).offset, 200);
   assert.equal((await scroll(2.6)).offset, 300);
   assert.equal((await scroll(8)).offset, 400);
+});
+
+test("Unity horizontal Page mode uses the clicked item's exact leading edge before snapping", async () => {
+  for (const [engine, precedingWidth, expected] of [["Unity", 90, 200], ["Unity", 60, 100], ["Unity", 150, 200], [undefined, 90, 100]]) {
+    const clock = frameClock();
+    const mount = createMount(clock.view), actions = [];
+    const artwork = await fixture({ mount, engine, layout: "row", gaps: [0, 0],
+      sizes: [[100, 20], [precedingWidth, 20], [60, 20], [100, 20], [100, 20]], overflow: paging(),
+      options: { playSession: Symbol(), pages: { page: "2" }, onInteraction: (action) => actions.push(action) } });
+    const content = scrollContent(artwork);
+    assert.deepEqual(position(content), [-200, 0]);
+    const row = content.children[2];
+    assert.equal(position(row)[0], 7 + 100 + precedingWidth);
+    row.listeners.get("click")({ defaultPrevented: false });
+    clock.advance(500);
+    assert.equal(-position(content)[0], expected, `${engine ?? "Editor"}, item x=${100 + precedingWidth}`);
+    assert.deepEqual(actions, expected === 200 ? [] : [{ controller: "page", page: "1" }]);
+  }
 });
 
 test("pressing a scroll pane finishes its Page Controller tween without sending a page change", async () => {
@@ -933,6 +1107,29 @@ test("the scrollbar wrapper pages outside the authored bar locally and remotely"
   assert.equal(positionY(), 50, "the wrapper above the authored bar pages backward through Team View");
   assert.equal(relay("end", 3, 89, 100), true);
   assert.equal(positionY(), 50, "moving and releasing a track press cannot move the grip");
+
+  const follower = createMount(), reference = createMount();
+  const playSession = Symbol();
+  const drawObserved = (target, scroll) => renderPreview({ mount: target, component, catalog, loadComponent: () => bar,
+    options: { playSession, observation: { scroll }, onInteraction() { assert.fail("a follower must not emit an action"); } } });
+  const getPane = (art) => [...descendants(art)].find(node => node.getAttribute("data-fairy-scroll-gesture") === key);
+  const getThumb = (art) => [...descendants(art)].find(node => node.getAttribute("role") === "scrollbar");
+  const initial = await drawObserved(follower, []);
+  const svg = follower.firstElementChild, content = getPane(svg).children.at(-1), grip = getThumb(svg);
+  for (const scroll of [[[key, [0, 75.25]]], [[key, [0, -10]]], [[key, [0, 330]]], []]) {
+    await drawObserved(reference, scroll);
+    assert.equal(applyObservedPreviewScroll(follower, component.root, playSession, scroll), initial);
+    assert.equal(follower.firstElementChild, svg);
+    assert.equal(getThumb(svg), grip);
+    assert.deepEqual(position(content), position(getPane(reference.firstElementChild).children.at(-1)));
+    const refGrip = getThumb(reference.firstElementChild);
+    assert.deepEqual(position(grip), position(refGrip));
+    assert.equal(grip.getAttribute("aria-valuenow"), refGrip.getAttribute("aria-valuenow"));
+    assert.deepEqual(previewObservation(follower).scroll, scroll);
+  }
+  assert.equal(applyObservedPreviewScroll(follower, component.root, Symbol(), [[key, [0, 150]]]), undefined);
+  assert.equal(applyObservedPreviewScroll(follower, component.root, playSession, [[key, [0, 150]], ["removed", [0, 10]]]), undefined);
+  assert.deepEqual(position(content), [0, 0], "an unsupported sample does not partially move a known pane");
 });
 
 test("page-mode scrollbar grip uses directional thresholds on a short last page", async () => {
@@ -968,6 +1165,49 @@ test("page-mode scrollbar grip uses directional thresholds on a short last page"
     assert.equal(gesture("move", requested, 80), true);
     assert.equal(gesture("end", requested, 120), true);
     assert.deepEqual(previewObservation(mount).scroll, [["root:component", [0, expected]]], `${start} → ${requested}`);
+  }
+});
+
+test("scrollable list fitting, clipping and offsets share the native one-unit minimum viewport", async () => {
+  const item = parseXml(`<component size="20,10"><displayList>
+    <graph id="paint" type="rect" size="20,10" lineSize="0" fillColor="#987abc">
+      <relation target="" sidePair="width-width,height-height"/></graph></displayList></component>`);
+  const bar = parseXml(`<component size="20,40" extention="ScrollBar"><displayList>
+    <graph id="track" name="bar" type="rect" size="20,40"/><graph id="thumb" name="grip" type="rect" size="20,10"/>
+    </displayList><ScrollBar/></component>`);
+  const resources = ["item", "bar"].map(id => ({ packageId: "minimum1", path: id, id, kind: "component" }));
+  const cases = [
+    ['size="21,40" margin="0,0,10,10"', [1, 10], [1, 40]],
+    ['size="20,40" margin="0,0,10,10"', [1, 10], [1, 40]],
+    ['size="10,40" margin="0,0,10,10"', [1, 10], [1, 40]],
+    ['size="20,40" scrollBar="visible" scrollBarRes="ui://minimum1bar,"', [1, 10], [1, 40]],
+    ['size="40,20" margin="10,10,0,0" layout="row"', [20, 1], [40, 1]],
+    ['size="20,40" margin="0,0,10,10" scrollBarFlags="2176"', [1, 10], [21, 40]],
+    ['size="20,40" margin="0,0,10,10" overflow="visible"', [0, 10], null],
+  ];
+  for (const [attrs, paintSize, clipSize] of cases) for (const playing of [false, true]) {
+    const scroll = clipSize ? 'overflow="scroll" scroll="both"' : "";
+    const flags = clipSize && !attrs.includes("scrollBarFlags=") ? 'scrollBarFlags="128"' : "";
+    const defaultBar = attrs.includes("scrollBar=") ? "" : 'scrollBar="hidden"';
+    const root = parseXml(`<component size="100,100"><displayList>
+      <list id="list" ${scroll} ${flags} ${defaultBar} ${attrs} autoItemSize="true" defaultItem="ui://minimum1item"><item/></list>
+      </displayList></component>`);
+    const mount = createMount();
+    const result = await renderPreview({ mount, component: { path: "min.xml", root }, catalog: { engine: "Unity", resources },
+      loadComponent: path => ({ path, root: path === "item" ? item : bar }), options: playing ? {
+        onInteraction() {}, observation: { scroll: [["root/0:0:0", [99, 99]]] },
+      } : {} });
+    assert.deepEqual(result.diagnostics, [], attrs);
+    const nodes = [...descendants(mount)];
+    const sizeOf = node => ["width", "height"].map(axis => Number(node.getAttribute(axis)));
+    const paint = nodes.find(node => node.getAttribute("fill") === "rgba(152,122,188,1)");
+    assert.deepEqual(sizeOf(paint), paintSize, attrs);
+    const viewport = nodes.find(node => node.hasAttribute("clip-path"));
+    if (clipSize) {
+      const clipId = viewport.getAttribute("clip-path").slice(5, -1);
+      assert.deepEqual(sizeOf(nodes.find(node => node.id === clipId).firstElementChild), clipSize, attrs);
+      assert.deepEqual(position(viewport.children.at(-1)), [0, 0], attrs);
+    } else assert.equal(viewport, undefined);
   }
 });
 

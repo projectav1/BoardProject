@@ -147,9 +147,199 @@ test("Play reuses SVG for independent XY transitions and samples the same poses 
       assert.deepEqual(observed.elements, shiftedFull.elements);
       assert.deepEqual(transforms(observer), transforms(observedReference));
       assert.equal(applyObservedPreviewPositions(observer, source.root, "motion", observation), observed);
+
+      const viewer = createMount(), timeline = createMount();
+      let now = 0;
+      const animationFrames = [];
+      viewer.ownerDocument.defaultView = { performance: { now: () => now },
+        requestAnimationFrame: (callback) => animationFrames.push(callback) };
+      const apply = (frame) => applyObservedPreviewPositions(viewer, source.root, "motion", frame, () => true);
+      await renderAt(timeline, 0);
+      const predicted = await renderAt(viewer, 20, previewObservation(timeline));
+      const [initialArtwork] = viewer.children;
+      await renderAt(timeline, .125);
+      assert.equal(apply(previewObservation(timeline)), predicted);
+      assert.equal(animationFrames.length, 1);
+      now = 17;
+      animationFrames.shift()(now);
+      assert.deepEqual(predicted.elements, (await renderAt(timeline, .142)).elements);
+      assert.deepEqual(transforms(viewer), transforms(timeline));
+
+      const corrected = structuredClone(previewObservation(timeline));
+      corrected.safeLayouts[0][1].find(([key]) => key === children[0].key)[1][0] += .25;
+      assert.equal(apply(corrected), predicted);
+      assert.deepEqual(predicted.elements, (await renderAt(observedReference, 20, corrected)).elements);
+      assert.deepEqual(transforms(viewer), transforms(observedReference));
+      assert.equal(viewer.children[0], initialArtwork);
+      now = 34;
+      animationFrames.shift()(now);
+      assert.equal(animationFrames.length, 0, "a remote Safe Area correction disables prediction");
+      assert.deepEqual(transforms(viewer), transforms(observedReference));
     }
     assert.deepEqual(transforms(observer), end);
   }
+});
+
+test("Team View samples the authored XY motion between confirmed positions and stops at the sample limit", async () => {
+  const source = { path: "assets/Test/Motion.xml", root: parseXml(`<component size="700,100">
+    <displayList><graph id="moving" type="rect" size="20,20"/></displayList>
+    <transition name="move" frameRate="60" autoPlay="true" autoPlayRepeat="-1">
+      <item time="0" type="XY" target="moving" tween="true" duration="60"
+        startValue="0,0" endValue="600,0" ease="Linear"/>
+    </transition>
+  </component>`) };
+  let now = 0, following = true;
+  const queued = [];
+  const ownerDocument = { createElementNS: (_namespace, tag) => new Element(tag),
+    createElement: () => ({ getContext: () => null }),
+    defaultView: { performance: { now: () => now }, requestAnimationFrame: (callback) => queued.push(callback) } };
+  const mount = Object.assign(new Element("div"), { ownerDocument });
+  const observe = (time, extra) => ({ frames: [["root", [{ name: "move", active: true, cycle: 0, began: 0, time, ...extra }]]] });
+  const result = await renderPreview({ mount, component: source, options: {
+    onInteraction() {}, playSession: "motion", observation: observe(0),
+  } });
+  const apply = (time, extra) => applyObservedPreviewPositions(mount, source.root, "motion", observe(time, extra), () => following);
+  const tick = (time) => { now = time; for (const callback of queued.splice(0)) callback(now); };
+  const x = () => result.elements[0].bounds.x;
+  const [art] = mount.children;
+
+  assert.equal(apply(.05), result);
+  assert.equal(x(), 30);
+  tick(16);
+  assert.equal(x(), 39.6);
+  tick(32);
+  assert.equal(x(), 49.2);
+  tick(50);
+  assert.equal(x(), 60);
+  assert.equal(queued.length, 0);
+
+  assert.equal(apply(.09), result);
+  assert.equal(x(), 60, "a late active sample does not rewind the same run");
+  tick(66);
+  assert.ok(Math.abs(x() - 63.6) < .0001);
+  assert.equal(apply(.08, { active: false }), result);
+  tick(82);
+  assert.equal(x(), 48, "an authoritative stop applies immediately");
+  assert.equal(queued.length, 0);
+
+  assert.equal(apply(0, { began: 1 }), result);
+  assert.equal(apply(.05, { began: 1 }), result);
+  following = false;
+  tick(98);
+  assert.equal(x(), 30);
+  assert.equal(queued.length, 0);
+
+  following = true;
+  assert.equal(apply(.98, { began: 1 }), result);
+  tick(130);
+  assert.ok(x() > 599.99 && x() <= 600, "local frames stop at the current cycle's edge");
+  assert.equal(queued.length, 0);
+  assert.equal(apply(.01, { cycle: 1, began: 2 }), result);
+  assert.equal(x(), 6);
+  assert.equal(queued.length, 0, "a new cycle first needs an authoritative pair");
+  assert.equal(mount.children[0], art);
+});
+
+test("Team View advances independent transitions together and honors each authoritative stop", async () => {
+  const observe = (left, right, rightActive = true) => ({ frames: [["root", [
+    { name: "left", active: true, cycle: 0, began: 0, time: left },
+    { name: "right", active: rightActive, cycle: 0, began: .25, time: right },
+  ]]] });
+  let now = 0;
+  const queued = [];
+  const ownerDocument = { createElementNS: (_namespace, tag) => new Element(tag),
+    createElement: () => ({ getContext: () => null }),
+    defaultView: { performance: { now: () => now }, requestAnimationFrame: (callback) => queued.push(callback) } };
+  const open = async (rightTarget, observation) => {
+    const component = { path: "assets/Test/ParallelMotion.xml", root: parseXml(`<component size="400,400">
+      <displayList><graph id="a" type="rect" size="20,20"/><graph id="b" type="rect" size="20,20"/></displayList>
+      <transition name="left" frameRate="60">
+        <item time="0" type="XY" target="a" tween="true" duration="60" startValue="0,0" endValue="120,0" ease="Linear"/>
+      </transition>
+      <transition name="right" frameRate="60">
+        <item time="0" type="XY" target="${rightTarget}" tween="true" duration="60" startValue="0,0" endValue="0,200" ease="Linear"/>
+      </transition>
+    </component>`) };
+    const mount = Object.assign(new Element("div"), { ownerDocument });
+    const result = await renderPreview({ mount, component, options: { onInteraction() {}, playSession: "motion", observation } });
+    return { mount, result, apply: (observation) => applyObservedPreviewPositions(mount, component.root, "motion", observation, () => true) };
+  };
+  const tick = (time) => { now = time; for (const callback of queued.splice(0)) callback(now); };
+  const viewer = await open("b", observe(0, 0));
+  const poses = () => viewer.result.elements.map(({ bounds }) => [bounds.x, bounds.y].map((value) => Number(value.toFixed(6))));
+  const [art] = viewer.mount.children;
+  assert.equal(viewer.apply(observe(.05, .08)), viewer.result);
+  assert.deepEqual(poses(), [[6, 0], [0, 16]]);
+  assert.equal(queued.length, 1);
+  tick(16);
+  assert.deepEqual(poses(), [[7.92, 0], [0, 19.2]]);
+
+  assert.equal(viewer.apply(observe(.06, .07, false)), viewer.result);
+  assert.deepEqual(poses(), [[7.92, 0], [0, 14]]);
+  tick(32);
+  assert.deepEqual(poses(), [[9.12, 0], [0, 14]]);
+  tick(66);
+  assert.deepEqual(poses(), [[13.2, 0], [0, 14]]);
+  assert.equal(viewer.mount.children[0], art);
+
+  assert.equal(viewer.apply(observe(.12, .07, false)), viewer.result);
+  const reordered = observe(.13, .07, false);
+  reordered.frames[0][1].reverse();
+  assert.equal(viewer.apply(reordered), undefined);
+  tick(82);
+  assert.deepEqual(poses(), [[14.4, 0], [0, 14]]);
+  assert.equal(queued.length, 0);
+
+  const overlap = await open("a", observe(0, 0));
+  const authoritative = observe(.05, .08);
+  const reference = await open("a", authoritative);
+  assert.equal(overlap.apply(authoritative), overlap.result);
+  assert.deepEqual(overlap.result.elements, reference.result.elements);
+  assert.equal(queued.length, 0);
+});
+
+test("XY playback retains a component whose nested Relations determine its placed size", async () => {
+  const card = { path: "assets/Test/MeasuredCard.xml", root: parseXml(`<component size="80,50">
+    <controller name="mode" exported="true" pages="0,Compact,1,Expanded"/>
+    <displayList>
+      <graph id="surface" type="rect" size="80,50"><gearSize controller="mode" pages="1" values="110,75,1,1"/></graph>
+      <graph id="corner" type="rect" xy="70,40" size="10,10"><relation target="" sidePair="right-right,bottom-bottom"/></graph>
+    </displayList>
+    <relation target="surface" sidePair="rightext-right,bottomext-bottom"/>
+  </component>`) };
+  const source = { path: "assets/Test/MeasuredMotion.xml", root: parseXml(`<component size="400,200">
+    <displayList>
+      <graph id="marker" type="rect" size="20,20"/>
+      <component id="card" src="card" xy="50,20" controller="mode,1"><relation target="" sidePair="left-left,top-top"/></component>
+    </displayList>
+    <transition name="slide" frameRate="60" autoPlay="true">
+      <item time="0" type="XY" target="card" tween="true" duration="60" startValue="50,20" endValue="150,50" ease="Linear"/>
+    </transition>
+    <transition name="mark" frameRate="60" autoPlay="true">
+      <item time="0" type="XY" target="marker" tween="true" duration="30" startValue="0,0" endValue="20,0" ease="Linear"/>
+    </transition>
+  </component>`) };
+  const ownerDocument = { createElementNS: (_namespace, tag) => new Element(tag), createElement: () => ({ getContext: () => null }) };
+  const createMount = () => Object.assign(new Element("div"), { ownerDocument });
+  const presenter = createMount(), observer = createMount(), full = createMount();
+  const catalog = { resources: [{ path: card.path, packageName: "Test", packageId: "test", id: "card", kind: "component" }] };
+  const renderAt = (mount, playTime, observation) => renderPreview({ mount, component: source, catalog,
+    loadComponent: () => card, options: { onInteraction() {}, playSession: "motion", playTime, observation } });
+  const local = await renderAt(presenter, 0);
+  const watched = await renderAt(observer, 0, previewObservation(presenter));
+  const [presentedArt] = presenter.children, [watchedArt] = observer.children;
+  const transforms = (mount) => [...mount.descendants()].map((node) => node.getAttribute("transform"));
+  assert.deepEqual(local.elements.find(({ id }) => id === "card").bounds, { x: 50, y: 20, width: 110, height: 75 });
+  assert.equal(advancePreviewPositions(presenter, source.root, "motion", .25), local);
+  const observation = previewObservation(presenter);
+  assert.equal(applyObservedPreviewPositions(observer, source.root, "motion", observation), watched);
+  const reference = await renderAt(full, 0, observation);
+  assert.deepEqual(watched.elements, reference.elements);
+  assert.deepEqual(local.elements, reference.elements);
+  assert.deepEqual(transforms(observer), transforms(full));
+  assert.deepEqual(transforms(presenter), transforms(full));
+  assert.equal(presenter.children[0], presentedArt);
+  assert.equal(observer.children[0], watchedArt);
 });
 
 test("FairyGUI corner tuples expand a scalar and keep independent authored corners", () => {

@@ -4,7 +4,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { parseXml } from "../lib/fairy-project.mjs";
 import { installFairyLiveView } from "../widgets/studio/fairy-live-view.mjs";
-import { previewObservation, previewViewport, refreshPreviewSafeArea, renderPreview } from "../widgets/studio/fairy-preview.mjs";
+import { previewObservation, previewViewport, refreshPreviewClips, refreshPreviewSafeArea, renderPreview } from "../widgets/studio/fairy-preview.mjs";
 import { sizeCanvasArtwork } from "../widgets/studio/fairy-viewport.mjs";
 
 const source = [1920, 1080];
@@ -15,6 +15,30 @@ const profile = { name, resolutionX: 1125, resolutionY: 2436, dpi: 458, orientat
 ] };
 const settings = { scaleMode: "ScaleWithScreenSize", designResolutionX: 1920, designResolutionY: 1080,
   devices: [{ name, resolutionX: 4872, resolutionY: 2250 }] };
+
+test("a narrow team editing canvas reserves note focus clearance without refitting on note arrival", () => {
+  const liveView = readFileSync(new URL("../widgets/studio/fairy-live-view.mjs", import.meta.url), "utf8");
+  const code = liveView.slice(liveView.indexOf("  function layoutCanvas()"), liveView.indexOf("  function syncNotes()"));
+  const svg = { viewBox: { baseVal: { width: 1920, height: 1080 } }, setAttribute() {}, style: {} };
+  const mount = { firstElementChild: svg, offsetWidth: 310, offsetHeight: 170, style: {} };
+  const shown = { mount, editing: true };
+  let insets = [0, 0, 0, 0];
+  const layout = runInNewContext(code + "\nlayoutCanvas", {
+    shown, window: { innerWidth: 320 }, frame: { offsetWidth: 320, offsetHeight: 180, clientWidth: 310, clientHeight: 170 },
+    fitReference: undefined, canvasNotes: { insets: () => insets, paint() {} }, sizeCanvasArtwork, refreshPreviewClips,
+  });
+  layout();
+  const width = svg.style.width;
+  assert.equal(mount.style.padding, "17px 17px 17px 17px", "classic scrollbar centering leaves room for the focus ring");
+  insets = [0, 40, 0, 0];
+  layout();
+  assert.equal(svg.style.width, width);
+  assert.equal(mount.style.padding, "17px 23px 17px 17px", "an outside anchor expands the scroll area at the current scale");
+  shown.editing = false;
+  insets = [0, 0, 0, 0];
+  layout();
+  assert.ok(parseFloat(svg.style.width) > parseFloat(width), "Preview retains its original narrow fit");
+});
 
 test("the device preview uses project dimensions and rescales the profile's oriented safe area", () => {
   const landscape = previewViewport(source, settings, [profile], { device: name, orientation: 3 });
@@ -168,6 +192,7 @@ function canvasFixture({ orientation = "3", initialDevice = 0 } = {}) {
     previewRendering: false, previewResult: undefined, lastLivePaint: undefined,
     draws: 0, shares: 0, guideUpdates: 0,
     queueLiveCanvas() { state.shares++; },
+    updateWorkspaceLinks: noop,
     refreshPreviewSafeArea() { state.guideUpdates++; return true; },
     catalog: { deviceProfiles: [profile] }, element, options: select, t: (_tr, en) => en,
     isCanvasEdit: () => true, previewFit: true, zoom: 1, editorOverflow: [0, 0, 0, 0],
@@ -261,27 +286,35 @@ test("changing the device or orientation from the Safe Area strip keeps the disp
 });
 
 test("a rounded or clamped scroll keeps the fractional canvas origin when changing devices", () => {
+  let writes = 0, reads = 0;
   const viewport = {
     get scrollLeft() { return 50; },
-    set scrollLeft(_value) {},
+    set scrollLeft(_value) { writes++; },
     get scrollTop() { return 0; },
-    set scrollTop(_value) {},
+    set scrollTop(_value) { writes++; },
   };
   const target = [100.25, 200.75];
   const uncorrected = [100.125, 200.875];
   let offset = [0, 0];
-  const svg = { getBoundingClientRect: () => ({
-    left: uncorrected[0] + offset[0], top: uncorrected[1] + offset[1],
-  }) };
+  const svg = { getBoundingClientRect() {
+    reads++;
+    return { left: uncorrected[0] + offset[0], top: uncorrected[1] + offset[1] };
+  } };
   const canvasPan = { offset: () => offset, restoreOffset: (value) => { offset = value; } };
   const controls = { scene: { querySelector: () => svg }, "canvas-viewport": viewport };
   const context = {
-    $: (id) => controls[id], canvasPan, target,
+    $: (id) => controls[id], canvasPan,
     canvasNotes: { position() {} }, canvasPresence: { position() {} },
   };
-  runInNewContext(section("function restoreCanvasOrigin(", "function preserveCanvasZoom(") +
-    "restoreCanvasOrigin(target);", context);
-  assert.deepEqual(Object.values(svg.getBoundingClientRect()), target);
+  runInNewContext(section("function restoreCanvasOrigin(", "function preserveCanvasZoom("), context);
+  context.restoreCanvasOrigin(target, { left: uncorrected[0], top: uncorrected[1] });
+  assert.equal(reads, 1);
+  assert.equal(writes, 2);
+  const corrected = svg.getBoundingClientRect();
+  assert.deepEqual(Object.values(corrected), target);
+  context.restoreCanvasOrigin(target, corrected);
+  assert.equal(reads, 2);
+  assert.equal(writes, 2);
 });
 
 test("Safe Area controls keep the canvas scale when their toolbar uses more vertical space", () => {

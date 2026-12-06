@@ -102,7 +102,7 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
   const header = element("header", "dialog-header");
   const title = element("h2", "", t("Liste öğeleri", "List items"));
   if (list.attrs.name) title.append(element("small", "list-items-owner", list.attrs.name));
-  header.append(title, button(t("Kapat", "Close"), () => modal.close(), "close", "icon"));
+  header.append(title, button(t("Kapat", "Close"), requestClose, "close", "icon"));
 
   const body = element("div", "list-items-body");
   const main = element("div", "list-items-main");
@@ -147,6 +147,7 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
   const detailActions = element("div", "dialog-actions");
   const feedback = element("p", "list-items-feedback");
   feedback.setAttribute("role", "status");
+  const editingRegions = [header, body, flags, detailActions];
   const templateLabel = t("Liste şablonu", "List template");
   const templateCaption = element("span");
   const defaultPicker = button("", () => chooseResource(templateLabel, "defaultItem", defaultItem, (value) => {
@@ -167,6 +168,12 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
   let counter = 0;
   let detailVersion = 0;
   let submitting = false;
+  let resourceVersion = 0;
+  let cancelLibraryDrag;
+
+  function requestClose() {
+    if (!submitting) modal.close();
+  }
 
   const nameLabel = t("Öğe adı", "Item name");
   const titleLabel = t("Öğe başlığı", "Item title");
@@ -178,8 +185,11 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
     next?.focus({ preventScroll: true });
   }
   function chooseResource(title, field, value, set, opener) {
+    if (submitting) return;
     const key = opener.dataset.listItemChoice;
+    const version = resourceVersion;
     pickResource(title, field, value ?? "", (next) => {
+      if (submitting || !modal.open || version !== resourceVersion) return;
       set(next || null);
       focusChoice(key);
     });
@@ -482,6 +492,7 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
       modal.removeAttribute("data-list-item-drag");
       highlight();
     }
+    cancelLibraryDrag = endDrag;
     function assign(key, path) {
       const url = resolve(path);
       if (!url || submitting) return;
@@ -548,6 +559,13 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
       return;
     }
     submitting = true;
+    resourceVersion++;
+    cancelLibraryDrag?.();
+    const focus = document.activeElement;
+    for (const region of editingRegions) region.inert = true;
+    body.setAttribute("aria-busy", "true");
+    delete feedback.dataset.error;
+    feedback.textContent = save ? t("Kaydediliyor…", "Saving…") : t("Uygulanıyor…", "Applying…");
     try {
       const autoClearItems = clear.checked === originallyCleared ? originalAutoClear : clear.checked ? "true" : null;
       await submit({ rows: rows.map((row) => ({ ...row, attrs: listItemDisplayAttrs(row.attrs) })), defaultItem, autoClearItems, save });
@@ -558,15 +576,23 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
       feedback.dataset.error = "";
       feedback.textContent = failure.message;
     }
-    finally { submitting = false; }
+    finally {
+      submitting = false;
+      for (const region of editingRegions) region.inert = false;
+      body.removeAttribute("aria-busy");
+      if (modal.open && modal.contains(focus)) focus.focus({ preventScroll: true });
+    }
   }
-  detailActions.append(button(canEdit ? t("İptal", "Cancel") : t("Kapat", "Close"), () => modal.close(), null, "quiet"));
+  detailActions.append(button(canEdit ? t("İptal", "Cancel") : t("Kapat", "Close"), requestClose, null, "quiet"));
   if (canEdit) detailActions.append(button(t("Uygula", "Apply"), () => finish(false), null, "quiet"),
     button(t("Kaydet", "Save"), () => finish(true), "save", "primary"));
   document.body.append(modal);
   paintRows();
   modal.showModal();
   const restoreLibrary = library && dockLibrary(library);
+  modal.addEventListener("cancel", (event) => {
+    if (submitting) event.preventDefault();
+  });
   modal.addEventListener("close", () => {
     try { restoreLibrary?.(); }
     finally { modal.remove(); }

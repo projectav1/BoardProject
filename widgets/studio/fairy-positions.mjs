@@ -1,34 +1,47 @@
 const csv = (value) => value ? value.split(",") : [];
 const round = (value, digits) => Number(value.toFixed(digits));
 
-export function alignmentGuides(bounds, offset, targets, tolerance) {
-  const adjusted = offset.slice();
-  const best = [null, null];
+export function createAlignmentGuides(bounds, targets) {
   const edges = (box, axis) => [box[axis], (box[axis] + box[axis + 2]) / 2, box[axis + 2]];
-  for (const axis of [0, 1]) {
+  // Keep the original target and edge order for ties.
+  const pairs = [[0, 0], [0, 2], [1, 1], [2, 0], [2, 2]];
+  const choices = [0, 1].map((axis) => {
     const own = edges(bounds, axis);
+    const offsets = new Float64Array(targets.length * pairs.length);
+    let index = 0;
     for (const target of targets) {
-      const candidates = edges(target, axis);
-      for (const [i, origin] of own.entries()) {
-        for (const [j, position] of candidates.entries()) {
-          if ((i === 1) !== (j === 1)) continue;
-          const delta = position - origin - offset[axis];
-          if (Math.abs(delta) > tolerance || best[axis] && Math.abs(delta) >= Math.abs(best[axis].delta)) continue;
-          best[axis] = { delta, position, target };
-        }
-      }
+      const coordinates = edges(target, axis);
+      for (const [source, destination] of pairs) offsets[index++] = coordinates[destination] - own[source];
     }
-    if (best[axis]) adjusted[axis] += best[axis].delta;
-  }
-  const lines = [];
-  for (const [axis, guide] of best.entries()) {
-    if (!guide) continue;
-    const cross = 1 - axis;
-    const start = Math.min(bounds[cross] + adjusted[cross], guide.target[cross]);
-    const end = Math.max(bounds[cross + 2] + adjusted[cross], guide.target[cross + 2]);
-    lines.push(axis === 0 ? [guide.position, start, guide.position, end] : [start, guide.position, end, guide.position]);
-  }
-  return { offset: adjusted, lines };
+    return offsets;
+  });
+  return (offset, tolerance) => {
+    const adjusted = offset.slice();
+    const best = choices.map((candidates, axis) => {
+      const movement = offset[axis];
+      let match = -1, distance = tolerance;
+      for (let index = 0; index < candidates.length; index++) {
+        const gap = Math.abs(candidates[index] - movement);
+        if (gap > tolerance || match >= 0 && gap >= distance) continue;
+        match = index;
+        distance = gap;
+      }
+      if (match < 0) return null;
+      adjusted[axis] += candidates[match] - movement;
+      return match;
+    });
+    const lines = [];
+    for (const [axis, match] of best.entries()) {
+      if (match === null) continue;
+      const target = targets[Math.floor(match / pairs.length)];
+      const position = edges(target, axis)[pairs[match % pairs.length][1]];
+      const cross = 1 - axis;
+      const start = Math.min(bounds[cross] + adjusted[cross], target[cross]);
+      const end = Math.max(bounds[cross + 2] + adjusted[cross], target[cross + 2]);
+      lines.push(axis === 0 ? [position, start, position, end] : [start, position, end, position]);
+    }
+    return { offset: adjusted, lines };
+  };
 }
 
 export function movePositions(root, node, offset, controllers, viewSize, locked = () => false, includeMembers = true, integer = false) {

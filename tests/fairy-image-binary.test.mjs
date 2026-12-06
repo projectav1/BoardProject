@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { once } from "node:events";
+import { openFairyStore } from "../lib/fairy-store.mjs";
+import { createServer } from "../server.mjs";
+import { readZipMember } from "../lib/fairy-transfer.mjs";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 import { opaquePng } from "../widgets/studio/fairy-image-binary.mjs";
 import { readImageResource, readStaticPngSize, updateImageResource } from "../lib/fairy-image.mjs";
@@ -22,6 +26,129 @@ test("stored Slice rectangles permit a collapsed axis and omit an empty native r
   assert.equal(empty.attrs.scale9grid, undefined);
   assert.deepEqual(empty.settings.grid, [0, 0, 0, 0]);
   assert.throws(() => update({ grid: [10, 1, 0, 4] }), /görselin içinde/);
+});
+
+test("SVG raster dimensions round-trip without rewriting unrelated raw resource attributes", () => {
+  const registry = "assets/Vector/package.xml", path = "assets/Vector/Icon.SVG";
+  const xml = '<packageDescription><resources><image id="icon" name="Icon.SVG" path="/" width="120" height="60" scale="tile" scale9Grid="10,5,80,40" gridTile="17" density="2" future="retain"/></resources></packageDescription>';
+  const image = readImageResource(xml, registry, path);
+  assert.deepEqual(image.settings.vectorSize, [120, 60]);
+  assert.equal(updateImageResource(xml, image, image.settings, [120, 60]), xml);
+  const changed = readImageResource(updateImageResource(xml, image, {
+    ...image.settings, vectorSize: [240, 120], smoothing: false,
+  }, [120, 60]), registry, path);
+  assert.deepEqual(changed.settings.vectorSize, [240, 120]);
+  assert.deepEqual(changed.attrs, { ...image.attrs, width: "240", height: "120", smoothing: "false" });
+  const unconfigured = '<packageDescription><resources><image id="icon" name="Icon.SVG" path="/"/></resources></packageDescription>';
+  const missing = readImageResource(unconfigured, registry, path);
+  const repaired = readImageResource(updateImageResource(unconfigured, missing, {
+    ...missing.settings, vectorSize: [32, 20],
+  }, null), registry, path);
+  assert.deepEqual(repaired.settings.vectorSize, [32, 20]);
+});
+
+test("SVG dimensions reject invalid and capped values while allowing exact preview limits", () => {
+  const registry = "assets/Vector/package.xml", path = "assets/Vector/Icon.svg";
+  const xml = '<packageDescription><resources><image id="icon" name="Icon.svg" width="120" height="60"/></resources></packageDescription>';
+  const image = readImageResource(xml, registry, path);
+  const update = vectorSize => updateImageResource(xml, image, { ...image.settings, vectorSize }, [120, 60]);
+  for (const invalid of [null, {}, "240,120", [], [1], [1, 2, 3], [0, 1], [1, 0], [-1, 1],
+    [1.5, 2], [2, NaN], [Infinity, 2], ["240", 120], [16385, 1], [4097, 4096], [Number.MAX_SAFE_INTEGER + 1, 1]]) {
+    assert.throws(() => update(invalid), /SVG boyutları/);
+  }
+  for (const vectorSize of [[1, 1], [16384, 1024], [4096, 4096]]) {
+    assert.deepEqual(readImageResource(update(vectorSize), registry, path).settings.vectorSize, vectorSize);
+  }
+  assert.throws(() => updateImageResource(xml, image, { ...image.settings, vectorSize: [240, 120] }, [120, 60], { replacing: true }), /SVG boyutları/);
+  const rasterXml = xml.replaceAll("Icon.svg", "Icon.png");
+  const raster = readImageResource(rasterXml, registry, path.replace(".svg", ".png"));
+  assert.equal(raster.settings.vectorSize, undefined);
+  assert.throws(() => updateImageResource(rasterXml, raster, { ...raster.settings, vectorSize: [240, 120] }, [120, 60]), /SVG boyutları/);
+});
+
+test("SVG Slice validation uses proposed dimensions in the same resource transaction", () => {
+  const registry = "assets/Vector/package.xml", path = "assets/Vector/Icon.svg";
+  const xml = '<packageDescription><resources><image id="icon" name="Icon.svg" width="120" height="60" scale="9grid" scale9grid="10,5,100,50" gridTile="17"/></resources></packageDescription>';
+  const image = readImageResource(xml, registry, path);
+  const update = values => updateImageResource(xml, image, { ...image.settings, ...values }, [120, 60]);
+  assert.throws(() => update({ vectorSize: [100, 50] }), /görselin içinde/);
+  const grown = readImageResource(update({ vectorSize: [240, 120], grid: [10, 5, 200, 100] }), registry, path);
+  assert.deepEqual(grown.settings.vectorSize, [240, 120]);
+  assert.deepEqual(grown.settings.grid, [10, 5, 200, 100]);
+  const shrunk = readImageResource(update({ vectorSize: [100, 50], grid: [10, 5, 90, 45] }), registry, path);
+  assert.deepEqual(shrunk.settings.grid, [10, 5, 90, 45]);
+  assert.equal(shrunk.settings.gridTile, 17);
+  const partial = xml.replace(' height="60"', "");
+  const legacy = readImageResource(partial, registry, path);
+  const { vectorSize, ...settings } = legacy.settings;
+  assert.throws(() => updateImageResource(partial, legacy, { ...settings, grid: [10, 5, 120, 40] }, vectorSize), /görselin içinde/);
+});
+
+test("image-resource HTTP commits SVG dimensions without changing source bytes or raster metadata", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "fairy-svg-dimensions-"));
+  const store = openFairyStore(directory, { inMemory: true });
+  const server = createServer({ store });
+  t.after(async () => {
+    server.closeAllConnections();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    assert.equal(dirname(resolve(directory)), resolve(tmpdir()));
+    assert.ok(basename(directory).startsWith("fairy-svg-dimensions-"));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const registry = "assets/Vector/package.xml", vector = "assets/Vector/Icon.svg", raster = "assets/Vector/Raster.png";
+  const contents = {
+    "Vector.fairy": '<projectDescription id="vector" type="Unity" version="5.0"/>',
+    [registry]: '<packageDescription id="vector01"><resources>' +
+      '<image id="icon" name="Icon.svg" width="120" height="60" scale="9grid" scale9grid="10,5,100,50" future="keep"/>' +
+      '<image id="raster" name="Raster.png" width="999" height="888"/></resources></packageDescription>',
+    [vector]: '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="6"><rect width="12" height="6"/></svg>',
+    [raster]: png(3, 5, 8, 6, Buffer.alloc(5 * (1 + 3 * 4))),
+  };
+  const files = Object.entries(contents).map(([path, bytes]) => ({ path, ...store.put(Buffer.from(bytes)) }));
+  const workspace = store.create({ entry: "Vector.fairy", name: "Vector", author: "Test", files });
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  const base = `http://127.0.0.1:${server.address().port}/api/workspaces/${workspace.id}`;
+  const endpoint = path => base + "/image-resource?path=" + encodeURIComponent(path);
+  const before = await (await fetch(endpoint(vector))).json();
+  const rasterBefore = await (await fetch(endpoint(raster))).json();
+  assert.deepEqual([before.file.width, before.file.height], [120, 60]);
+  assert.deepEqual([rasterBefore.file.width, rasterBefore.file.height], [3, 5]);
+  const post = (mutationId, settings) => fetch(endpoint(vector), { method: "POST", body: Buffer.alloc(0), headers: {
+    "Content-Type": "application/octet-stream",
+    "x-atolye-image-edit": encodeURIComponent(JSON.stringify({ baseRevision: before.revision, mutationId,
+      registryHash: before.registry.hash, imageHash: before.file.hash, settings })),
+  } });
+  const rejected = await post("bad-shrink", { ...before.settings, vectorSize: [100, 50] });
+  assert.equal(rejected.status, 422);
+  for (const [index, vectorSize] of [[0, [0, 60]], [1, [16385, 1]], [2, [4097, 4096]], [3, ["240", 120]]]) {
+    const invalid = await post("bad-size-" + index, { ...before.settings, vectorSize });
+    assert.equal(invalid.status, 422);
+  }
+  assert.equal(store.workspace(workspace.id).revision, 1);
+  const response = await post("grow-svg", { ...before.settings, vectorSize: [240, 120], grid: [10, 5, 200, 100] });
+  assert.equal(response.status, 200);
+  const saved = await response.json();
+  assert.equal(saved.applied, true);
+  assert.deepEqual([saved.image.file.width, saved.image.file.height], [240, 120]);
+  assert.equal(saved.image.file.hash, before.file.hash);
+  assert.equal(saved.image.file.size, before.file.size);
+  assert.equal(saved.image.file.mime, null);
+  assert.equal(saved.image.attrs.future, "keep");
+  const reopened = await (await fetch(endpoint(vector))).json();
+  assert.deepEqual(reopened.settings.vectorSize, [240, 120]);
+  assert.deepEqual(reopened.settings.grid, [10, 5, 200, 100]);
+  assert.equal(reopened.file.hash, before.file.hash);
+  assert.deepEqual(Buffer.from(await (await fetch(base + "/file?path=" + encodeURIComponent(vector))).arrayBuffer()), Buffer.from(contents[vector]));
+  const rasterAfter = await (await fetch(endpoint(raster))).json();
+  assert.deepEqual(rasterAfter.file, { ...rasterBefore.file });
+  assert.deepEqual(rasterAfter.attrs, rasterBefore.attrs);
+  const exported = await fetch(base + "/export?rev=" + saved.revision);
+  assert.equal(exported.status, 200);
+  const archive = Buffer.from(await exported.arrayBuffer());
+  const packaged = readImageResource(readZipMember(archive, registry, 4096).toString("utf8"), registry, vector);
+  assert.deepEqual(packaged.settings.vectorSize, reopened.settings.vectorSize);
+  assert.deepEqual(packaged.settings.grid, reopened.settings.grid);
+  assert.deepEqual(readZipMember(archive, vector, 4096), Buffer.from(contents[vector]));
 });
 
 const signature = Buffer.from("89504e470d0a1a0a", "hex");

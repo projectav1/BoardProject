@@ -2,6 +2,17 @@ const pngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
 const jpegFrames = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
 export const MAX_IMAGE_PIXELS = 16 * 1024 * 1024;
 
+export function assetFileUrl(workspaceId, path, revision, view) {
+  const query = new URLSearchParams({ path });
+  if (revision !== undefined) query.set("rev", revision);
+  if (view) query.set("view", view);
+  return "/api/workspaces/" + encodeURIComponent(workspaceId) + "/file?" + query;
+}
+
+export function assetPreviewUrl(workspaceId, path, revision) {
+  return assetFileUrl(workspaceId, path, revision, /\.tga$/i.test(path) ? "png" : undefined);
+}
+
 function pngSize(bytes, view) {
   if (bytes.length < 45 || !pngSignature.every((value, index) => bytes[index] === value) ||
       view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452) return null;
@@ -42,12 +53,173 @@ function jpegSize(bytes, view) {
 export function imageSize(bytes, mime) {
   if (!(bytes instanceof Uint8Array)) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const size = mime === "image/png" ? pngSize(bytes, view) : mime === "image/jpeg" ? jpegSize(bytes, view) : null;
+  const tga = mime === "image/x-tga" && tgaHeader(bytes);
+  const size = tga ? [tga.width, tga.height] : mime === "image/png" ? pngSize(bytes, view) : mime === "image/jpeg" ? jpegSize(bytes, view) : null;
   return size && size.every((value) => value > 0) ? size : null;
 }
 
+function tgaHeader(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 18) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const type = bytes[2], indexed = type === 1 || type === 9, gray = type === 3 || type === 11;
+  const rle = type >= 9, depth = bytes[16], descriptor = bytes[17], alpha = descriptor & 15;
+  const width = view.getUint16(12, true), height = view.getUint16(14, true);
+  const first = view.getUint16(3, true), length = view.getUint16(5, true), paletteDepth = bytes[7];
+  if (![1, 2, 3, 9, 10, 11].includes(type) || descriptor & 192 || !withinImagePreviewLimit(width, height) ||
+      bytes[1] !== (indexed ? 1 : 0) ||
+      (indexed ? ![8, 16].includes(depth) || !length || ![15, 16, 24, 32].includes(paletteDepth) || first + length > 65536 :
+        gray ? ![8, 16].includes(depth) : ![15, 16, 24, 32].includes(depth)) ||
+      !(indexed ? alpha === 0 || paletteDepth === 16 && alpha === 1 || paletteDepth === 32 && alpha === 8 : gray ? alpha === 0 || depth === 16 && alpha === 8 :
+        alpha === 0 || depth === 16 && alpha === 1 || depth === 32 && alpha === 8)) return null;
+  const paletteOffset = 18 + bytes[0], paletteStride = Math.ceil(paletteDepth / 8);
+  const offset = paletteOffset + (indexed ? length * paletteStride : 0), stride = Math.ceil(depth / 8);
+  let end = bytes.length, attributeType;
+  const signature = "TRUEVISION-XFILE.\0";
+  if (bytes.length >= 26 && [...signature].every((character, index) => bytes[bytes.length - 18 + index] === character.charCodeAt(0))) {
+    end -= 26;
+    const extension = view.getUint32(end, true);
+    if (extension >= offset && extension + 495 <= end && view.getUint16(extension, true) === 495) {
+      end = extension;
+      if (bytes[extension + 494] <= 4) attributeType = bytes[extension + 494];
+    }
+  }
+  if (offset > end || end - offset < (rle ? stride + 1 : width * height * stride)) return null;
+  return { width, height, indexed, gray, rle, depth, descriptor, alpha,
+    first, length, paletteDepth, paletteOffset, paletteStride, offset, stride, end, attributeType };
+}
+
+export function decodeTga(bytes) {
+  const header = tgaHeader(bytes);
+  if (!header) return null;
+  const { width, height, indexed, gray, rle, depth, descriptor, alpha, first, length, paletteDepth,
+    paletteOffset, paletteStride, stride, attributeType } = header;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const expand5 = value => value << 3 | value >> 2;
+  const color = (offset, bits) => {
+    if (bits === 15 || bits === 16) {
+      const packed = view.getUint16(offset, true);
+      const opacity = bits === 16 && (alpha === 1 || attributeType >= 2) ? (packed & 32768 ? 255 : 0) : 255;
+      return (expand5(packed >> 10 & 31) | expand5(packed >> 5 & 31) << 8 | expand5(packed & 31) << 16 | opacity << 24) >>> 0;
+    }
+    return (bytes[offset + 2] | bytes[offset + 1] << 8 | bytes[offset] << 16 | (bits === 32 ? bytes[offset + 3] : 255) << 24) >>> 0;
+  };
+  const palette = indexed && new Uint32Array(length);
+  if (palette) for (let i = 0; i < length; i++) palette[i] = color(paletteOffset + i * paletteStride, paletteDepth);
+  const pixels = new Uint8Array(width * height * 4);
+  const straightChannel = (sample, opacity) => Math.min(255, Math.round(sample * 255 / opacity));
+  let offset = header.offset, count = 0;
+  const sample = () => {
+    if (offset + stride > header.end) return null;
+    let value;
+    if (indexed) {
+      const index = depth === 8 ? bytes[offset] : view.getUint16(offset, true);
+      if (index < first || index >= first + length) return null;
+      value = palette[index - first];
+    } else if (gray) value = (bytes[offset] * 0x010101 | (depth === 16 ? bytes[offset + 1] : 255) << 24) >>> 0;
+    else value = color(offset, depth);
+    offset += stride;
+    if (attributeType === 0 || attributeType === 1) value = (value | 0xff000000) >>> 0;
+    else if (attributeType === 4) {
+      const opacity = value >>> 24;
+      if (!opacity) return 0;
+      value = (straightChannel(value & 255, opacity) | straightChannel(value >>> 8 & 255, opacity) << 8 |
+        straightChannel(value >>> 16 & 255, opacity) << 16 | opacity << 24) >>> 0;
+    }
+    return value;
+  };
+  const write = value => {
+    const x = count % width, y = Math.floor(count / width);
+    const target = ((descriptor & 32 ? y : height - 1 - y) * width + (descriptor & 16 ? width - 1 - x : x)) * 4;
+    pixels[target] = value & 255;
+    pixels[target + 1] = value >>> 8 & 255;
+    pixels[target + 2] = value >>> 16 & 255;
+    pixels[target + 3] = value >>> 24;
+    count++;
+  };
+  while (count < width * height) {
+    let packet = 1, repeated = false;
+    if (rle) {
+      if (offset >= header.end) return null;
+      const tag = bytes[offset++];
+      packet = (tag & 127) + 1;
+      repeated = Boolean(tag & 128);
+      if (packet > width * height - count) return null;
+    }
+    const value = repeated && sample();
+    if (repeated && value === null) return null;
+    for (let i = 0; i < packet; i++) {
+      const next = repeated ? value : sample();
+      if (next === null) return null;
+      write(next);
+    }
+  }
+  return { width, height, pixels };
+}
+
+export function encodeTgaCrop(decoded, bounds) {
+  if (!decoded || !Array.isArray(bounds) || bounds.length !== 4 || !bounds.every(Number.isSafeInteger)) return null;
+  const { width: sourceWidth, height: sourceHeight, pixels } = decoded;
+  const [left, top, width, height] = bounds;
+  if (!withinImagePreviewLimit(sourceWidth, sourceHeight) || !(pixels instanceof Uint8Array) ||
+      pixels.length !== sourceWidth * sourceHeight * 4 || !withinImagePreviewLimit(width, height) ||
+      left < 0 || top < 0 || width > sourceWidth - left || height > sourceHeight - top) return null;
+
+  // shortcut: save edited pixels as uncompressed 32-bit TGA; retain source encoding if file growth becomes material.
+  const bytes = new Uint8Array(18 + width * height * 4);
+  const header = new DataView(bytes.buffer);
+  bytes[2] = 2;
+  header.setUint16(12, width, true);
+  header.setUint16(14, height, true);
+  bytes[16] = 32;
+  bytes[17] = 0x28;
+  let target = 18;
+  for (let y = top; y < top + height; y++) {
+    const start = (y * sourceWidth + left) * 4;
+    for (let pixel = start; pixel < start + width * 4; pixel += 4, target += 4) {
+      bytes[target] = pixels[pixel + 2];
+      bytes[target + 1] = pixels[pixel + 1];
+      bytes[target + 2] = pixels[pixel];
+      bytes[target + 3] = pixels[pixel + 3];
+    }
+  }
+  return bytes;
+}
+
+export async function tgaPng(bytes) {
+  const decoded = decodeTga(bytes);
+  if (!decoded) return null;
+  try {
+    const { width, height, pixels } = decoded;
+    const header = new Uint8Array(13), view = new DataView(header.buffer);
+    view.setUint32(0, width);
+    view.setUint32(4, height);
+    header[8] = 8;
+    header[9] = 6;
+    let y = 0;
+    const rows = new ReadableStream({ pull(controller) {
+      if (y === height) { controller.close(); return; }
+      const row = new Uint8Array(1 + width * 4);
+      row.set(pixels.subarray(y * width * 4, ++y * width * 4), 1);
+      controller.enqueue(row);
+    } });
+    const compressed = new Uint8Array(await new Response(rows.pipeThrough(new CompressionStream("deflate"))).arrayBuffer());
+    return new Blob([new Uint8Array(pngSignature), pngChunk("IHDR", header), pngChunk("IDAT", compressed),
+      pngChunk("IEND", new Uint8Array())], { type: "image/png" });
+  } catch {
+    return null;
+  }
+}
+
 export function withinImagePreviewLimit(width, height) {
-  return width <= 16384 && height <= 16384 && width * height <= MAX_IMAGE_PIXELS;
+  return Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 &&
+    width <= 16384 && height <= 16384 && width * height <= MAX_IMAGE_PIXELS;
+}
+
+export function svgRasterSize(attrs) {
+  return [attrs?.width, attrs?.height].map((value) => {
+    const size = Number(value);
+    return Number.isSafeInteger(size) && size > 0 ? size : null;
+  });
 }
 
 const pngFormats = new Map([

@@ -27,9 +27,17 @@
       <button class="icon-button" id="board-in" type="button" aria-label="Zoom in" data-tr-aria-label="Yakınlaştır">+</button>
     </div>
   </header>
+  <section class="session-notice" id="board-session-notice" aria-labelledby="board-session-title" hidden>
+    <div class="session-notice-copy">
+      <strong id="board-session-title" role="status"></strong>
+      <p data-tr="Bu sekmeyi açık tutun. YouTrack projesinden aynı hesapla Atölye’yi başka bir sekmede açın, ardından buraya dönün.">Keep this tab open. Open Atölye from the YouTrack project in another tab using the same account, then return here.</p>
+    </div>
+    <button type="button" class="button secondary" id="board-reconnect" data-tr="Yeniden bağlan">Reconnect</button>
+  </section>
   <main class="screen-board">
     <aside class="board-side">
       <h1 data-tr="Ekran panosu">Screen board</h1>
+      <a id="board-matrix" href="fairy-matrix.html" data-tr="Controller ve cihaz matrisi">Controller and device matrix</a>
       <nav id="board-packages" aria-label="FairyGUI packages" data-tr-aria-label="FairyGUI paketleri"></nav>
       <label class="search"><input id="board-search" type="search" aria-label="Search screens or groups" data-tr-aria-label="Ekran veya grup ara" placeholder="Search screens or groups…" data-tr-placeholder="Ekran veya grup ara…"></label>
       <label class="board-filter" id="board-branch-field" hidden><span data-tr="Varyant">Branch</span><select id="board-branch"></select></label>

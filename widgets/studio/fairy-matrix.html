@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en" data-board-mode="matrix">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1c1c1d">
+  <title data-tr="Arayüz karşılaştırması · Atölye">Interface comparison · Atölye</title>
+  <link rel="stylesheet" href="fairy.css">
+  <link rel="stylesheet" href="fairy-board.css">
+  <link rel="stylesheet" href="fairy-matrix.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="fairy.html" id="board-editor">
+      <img class="brand-mark" src="byte_logo_white.png" alt="BYTE" width="78" height="23">
+      <span>Atölye</span>
+    </a>
+    <span class="separator" aria-hidden="true"></span>
+    <div class="top-context"><strong id="board-title"><span data-tr="Ekran panosu">Screen board</span></strong><span id="board-revision" class="muted"></span><span id="board-refresh-status" class="muted" role="status"></span></div>
+    <div class="top-actions" aria-label="Board controls" data-tr-aria-label="Pano kontrolleri">
+      <button class="button quiet" id="board-refresh" type="button" data-tr="Yenile" disabled>Refresh</button>
+      <select class="language-select" id="language" aria-label="Language" data-tr-aria-label="Dil"><option value="en" lang="en" selected>English</option><option value="tr" lang="tr">Türkçe</option></select>
+      <button class="icon-button" id="board-out" type="button" aria-label="Zoom out" data-tr-aria-label="Uzaklaştır">−</button>
+      <select id="board-zoom" aria-label="Board zoom" data-tr-aria-label="Pano yakınlaştırması">
+        <option value="fit" data-tr="Genişliğe sığdır">Fit to width</option><option value=".5" data-tr="%50">50%</option><option value=".75" data-tr="%75">75%</option>
+        <option value="1" selected data-tr="%100">100%</option><option value="1.25" data-tr="%125">125%</option><option value="1.5" data-tr="%150">150%</option>
+        <option value="2" data-tr="%200">200%</option><option value="current" hidden></option>
+      </select>
+      <button class="icon-button" id="board-in" type="button" aria-label="Zoom in" data-tr-aria-label="Yakınlaştır">+</button>
+    </div>
+  </header>
+  <section class="session-notice" id="board-session-notice" aria-labelledby="board-session-title" hidden>
+    <div class="session-notice-copy">
+      <strong id="board-session-title" role="status"></strong>
+      <p data-tr="Bu sekmeyi açık tutun. YouTrack projesinden aynı hesapla Atölye’yi başka bir sekmede açın, ardından buraya dönün.">Keep this tab open. Open Atölye from the YouTrack project in another tab using the same account, then return here.</p>
+    </div>
+    <button type="button" class="button secondary" id="board-reconnect" data-tr="Yeniden bağlan">Reconnect</button>
+  </section>
+  <main class="screen-board">
+    <aside class="board-side">
+      <h1 data-tr="Arayüz karşılaştırması">Interface comparison</h1>
+      <a id="board-overview" href="fairy-board.html" data-tr="Ekran panosuna dön">Return to screen board</a>
+      <p class="muted" data-tr="Gösterilecek bileşenleri seçin. Cihaz önizlemeleri her Controller durumu altında ekran genişliğine göre sıralanır.">Select the components to display. Device previews wrap to fit the screen under each Controller state.</p>
+      <nav id="board-packages" aria-label="FairyGUI packages" data-tr-aria-label="FairyGUI paketleri"></nav>
+      <label class="search"><input id="board-search" type="search" aria-label="Search components" data-tr-aria-label="Bileşen ara" placeholder="Search components…" data-tr-placeholder="Bileşen ara…"></label>
+      <label class="board-filter" id="board-branch-field" hidden><span data-tr="Varyant">Branch</span><select id="board-branch"></select></label>
+      <section class="matrix-selection" aria-labelledby="matrix-components-label">
+        <span id="matrix-components-label" class="muted" data-tr="Bileşenler">Components</span>
+        <div class="matrix-paging">
+          <button type="button" id="matrix-select-all" class="button quiet" data-tr="Tümünü seç">Select all</button>
+          <button type="button" id="matrix-select-none" class="button quiet" data-tr="Seçimi temizle">Clear selection</button>
+        </div>
+        <div id="matrix-components" class="matrix-components" role="group" aria-labelledby="matrix-components-label"></div>
+        <p id="matrix-selection-status" class="muted" role="status" aria-live="polite"></p>
+        <div class="matrix-paging">
+          <button type="button" id="matrix-selection-previous" class="button quiet" data-tr="Önceki seçenekler">Previous choices</button>
+          <button type="button" id="matrix-selection-next" class="button quiet" data-tr="Sonraki seçenekler">Next choices</button>
+        </div>
+      </section>
+      <div class="matrix-device-picker">
+        <label class="board-filter"><span data-tr="Cihaz ekle">Add device</span><select id="matrix-device"></select></label>
+        <button type="button" id="matrix-add-device" class="button quiet" data-tr="Ekle">Add</button>
+      </div>
+      <div id="matrix-devices" class="matrix-devices" role="group" aria-label="Selected devices" data-tr-aria-label="Seçilen cihazlar"></div>
+      <button type="button" id="matrix-all-devices" class="button quiet" data-tr="Tüm cihaz önayarlarını ekle">Add all device presets</button>
+      <div class="matrix-navigation">
+        <span class="muted" data-tr="Bileşen sayfaları">Component pages</span>
+        <div class="matrix-paging"><button type="button" id="matrix-component-previous" class="button quiet" data-tr="Önceki bileşenler">Previous components</button><button type="button" id="matrix-component-next" class="button quiet" data-tr="Sonraki bileşenler">Next components</button></div>
+      </div>
+      <p id="matrix-progress" class="muted" role="status" aria-live="polite"></p>
+      <select id="board-group" hidden aria-label="Group" data-tr-aria-label="Grup"><option value="" data-tr="Grup seç">Select a group</option></select>
+    </aside>
+    <section class="board-scroll" tabindex="0" aria-label="Controller states compared across devices" data-tr-aria-label="Controller durumlarının cihazlar arası karşılaştırması" id="board-scroll">
+      <div id="board-groups" class="board-groups"></div>
+      <p id="board-status" class="board-status muted" role="status" data-tr="Ekranlar yükleniyor…">Loading screens…</p>
+    </section>
+  </main>
+  <script type="module" src="fairy-board.mjs"></script>
+</body>
+</html>

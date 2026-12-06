@@ -9,7 +9,7 @@ import { colorFields, fieldChoices, fieldLabels, geometrySourceValue, graphInspe
   numericField, numericLiteral, sourceChoices, textInputFields, textLayoutFields, textSourceFlags, textStyleFields,
   treeSettingsFields, tupleFields } from "../widgets/studio/fairy-fields.mjs";
 import { readListItems, showListItemDraft } from "../widgets/studio/fairy-list-items.mjs";
-import { arrangementEdits, resizeAnchorDelta } from "../widgets/studio/fairy-positions.mjs";
+import { arrangementEdits, createAlignmentGuides, resizeAnchorDelta } from "../widgets/studio/fairy-positions.mjs";
 import { controllerState, groupFlag, numericResizeEdits, roundToEven } from "../widgets/studio/fairy-preview.mjs";
 import { scrollMotionOptions } from "../widgets/studio/fairy-scroll.mjs";
 import { isSkeletonLoader, skeletonSourceDimensions, skeletonSourceFormat } from "../widgets/studio/fairy-skeleton.mjs";
@@ -21,11 +21,54 @@ const section = (start, end) => source.slice(source.indexOf(start), source.index
 const drawCode = [
   section("const hasDraft =", "const hasOpenDrafts ="),
   section("const child = (node, name)", "function prepareSet("),
+  section("const previewDraftRoots =", "function loadEditorMetadata("),
   section("function selectControllerPage(", "function canvasLayoutOptions("),
   section("function liveXml(", "function hasLiveChanges("),
   section("function updateSafeAreaMeasure(", "function refreshSafeAreaPreview("),
   section("async function drawPreview(", "function updateWarnings("),
 ].join("\n");
+
+test("remote gesture samples replace transforms once and restore the previous targets", () => {
+  const writes = [];
+  const outlineAttrs = new Map();
+  const outline = { setAttribute: (name, value) => outlineAttrs.set(name, value), remove() { this.removed = true; } };
+  const group = (key) => ({
+    getAttribute: () => `translate(${key})`,
+    setAttribute: (name, value) => writes.push([key, name, value]),
+    append(node) { this.outline = node; },
+  });
+  const first = group(10), second = group(20);
+  const matches = new Map([['[data-fairy-key="first"]', first], ['[data-fairy-key="second"]', second]]);
+  let queries = 0;
+  const mount = { querySelector(selector) { queries++; return matches.get(selector); } };
+  const editor = { liveLayerMoves: new WeakMap(), CSS: { escape: value => value },
+    document: { createElementNS: () => outline } };
+  runInNewContext(section("function paintLiveGesture(", "function restoreCanvasOrigin("), editor);
+
+  editor.paintLiveGesture(mount, { keys: ["first"], offset: [1, 2] });
+  editor.paintLiveGesture(mount, { keys: ["first"], offset: [3, 4] });
+  assert.equal(queries, 1);
+  assert.deepEqual(writes.splice(0), [
+    [10, "transform", "translate(1 2) translate(10)"],
+    [10, "transform", "translate(3 4) translate(10)"],
+  ]);
+  editor.paintLiveGesture(mount, { keys: ["second"], offset: [5, 6] });
+  editor.paintLiveGesture(mount, null);
+  assert.deepEqual(writes, [
+    [10, "transform", "translate(10)"],
+    [20, "transform", "translate(5 6) translate(20)"],
+    [20, "transform", "translate(20)"],
+  ]);
+  assert.equal(editor.liveLayerMoves.has(mount), false);
+
+  editor.paintLiveGesture(mount, { keys: ["first"], resize: { origin: [1, 2], extent: [30, 40] } });
+  editor.paintLiveGesture(mount, { keys: ["first"], resize: { origin: [3, 4], extent: [50, 60] } });
+  assert.equal(queries, 3);
+  assert.equal(first.outline, outline);
+  assert.deepEqual(["x", "y", "width", "height"].map(name => outlineAttrs.get(name)), [3, 4, 50, 60]);
+  editor.paintLiveGesture(mount, null);
+  assert.equal(outline.removed, true);
+});
 
 test("opening a component seeds only uncached dependencies from the requested revision and workspace", async () => {
   const path = "assets/Test/main.xml";
@@ -156,6 +199,131 @@ function propertyInspector() {
   return inspector;
 }
 
+test("drag guides keep the first equally near target and use both snapped axes to draw their spans", () => {
+  const bounds = [0, 0, 10, 10], offset = [20, 30];
+  const snap = createAlignmentGuides(bounds, [[21, 11, 40, 32], [19, 29, 38, 50]]);
+  assert.deepEqual(snap(offset, 1), { offset: [21, 29], lines: [[21, 11, 21, 39], [19, 29, 38, 29]] });
+  assert.deepEqual(snap(offset, .9), { offset, lines: [] });
+  assert.deepEqual(snap(offset, 1).offset, [21, 29]);
+  const snapCenter = createAlignmentGuides(bounds, [[24, 100, 27, 120]]);
+  assert.deepEqual(snapCenter([20.5, 0], 0), { offset: [20.5, 0], lines: [[25.5, 0, 25.5, 120]] });
+  assert.deepEqual(offset, [20, 30]);
+});
+
+test("selection repaint writes only changed accessibility attributes and retains nested focus", () => {
+  const root = parseXml(`<component><displayList>${Array.from({ length: 500 }, (_, index) => `<graph id="n${index}"/>`).join("")}</displayList></component>`);
+  const list = root.children[0], writes = [];
+  const entries = list.children.map(({ key }) => {
+    const attributes = new Map();
+    return { dataset: { fairyKey: key }, toggleAttribute() {}, getAttribute: (name) => attributes.get(name),
+      setAttribute(name, value) { writes.push([key, name, String(value)]); attributes.set(name, String(value)); } };
+  });
+  const scene = { toggleAttribute() {}, querySelectorAll: () => entries };
+  let groupPaints = 0, liveQueue = 0;
+  const [first, second] = list.children;
+  const state = { current: { root }, selectedKeys: new Set([first.key]), $: () => scene,
+    child: (owner, tag) => owner.children.find((entry) => entry.tag === tag),
+    paintGroupScope() { groupPaints++; }, queueLiveCanvas() { liveQueue++; } };
+  runInNewContext(section("function paintSelection(", "function field("), state);
+  state.paintSelection();
+  assert.equal(writes.splice(0).length, 1000);
+  state.paintSelection();
+  assert.deepEqual(writes, []);
+  state.selectedKeys = new Set([second.key + ":0"]);
+  state.paintSelection();
+  assert.deepEqual(writes.splice(0), [[first.key, "aria-pressed", "false"], [first.key, "tabindex", "-1"],
+    [second.key, "aria-pressed", "true"], [second.key, "tabindex", "0"]]);
+  state.selectedKeys = new Set([first.key, second.key]);
+  state.paintSelection();
+  assert.deepEqual(writes.splice(0), [[first.key, "aria-pressed", "true"]]);
+  state.selectedKeys = new Set(["0"]);
+  state.paintSelection();
+  assert.deepEqual(writes, [[first.key, "aria-pressed", "false"], [second.key, "aria-pressed", "false"], [second.key, "tabindex", "-1"]]);
+  assert.deepEqual([groupPaints, liveQueue], [5, 5]);
+});
+
+test("read-only Relations locates Container and sibling targets through the hierarchy selection path", () => {
+  const root = parseXml(`<component size="100,100"><displayList>
+    <group id="group"/>
+    <graph id="inside" group="group"><relation target="" sidePair="left-left"/><relation target="outside" sidePair="top-top"/></graph>
+    <graph id="outside"/>
+    </displayList></component>`);
+  const [, inside, outside] = root.children[0].children;
+  const search = { value: "inside" }, inspector = { scrollTop: 750 }, calls = [];
+  const tree = { querySelector(selector) {
+    if (state.objectPane !== "hierarchy" || search.value === "inside") return null;
+    const key = /"([^"]+)"/.exec(selector)[1];
+    return {
+      scrollIntoView: () => calls.push(["reveal", key]),
+      focus: () => calls.push(["focus", key]),
+    };
+  } };
+  const panels = { "node-search": search, "object-tree": tree, inspector };
+  const makeElement = () => ({ children: [], append(...items) { this.children.push(...items); } });
+  const state = {
+    current: { root }, hasDraft: () => false, groupScope: "group", objectPane: "hierarchy", buildCanvasGroups,
+    $: id => panels[id], CSS: { escape: key => key }, t: (_tr, en) => en,
+    child: (node, tag) => node.children.find(entry => entry.tag === tag), renderTree() {},
+    selectNode: (key, extend) => calls.push(["select", key, extend, state.groupScope]),
+    stageComponentProperty: () => assert.fail("jumping to a relation target must not edit XML"),
+    element: makeElement, choiceInput: makeElement, options: () => ({ addEventListener() {} }),
+    button: (label, action) => ({ label, action }), section: (_title, rows) => rows,
+  };
+  runInNewContext(section("function selectHierarchyNode(", "function selectCanvasNode(") +
+    section("const relationRules =", "function detailList("), state);
+  const rows = state.relationsSection(inside, root, false);
+  const jump = index => rows[index].children[0].children[0].children[0].action();
+  jump(0);
+  assert.equal(search.value, "");
+  assert.equal(inspector.scrollTop, 0);
+  assert.deepEqual(calls.splice(0), [["select", "0", false, undefined], ["reveal", "0"], ["focus", "0"]]);
+  state.objectPane = "transitions";
+  state.groupScope = "group";
+  jump(1);
+  assert.equal(state.objectPane, "hierarchy");
+  assert.deepEqual(calls.splice(0), [["select", outside.key, false, undefined], ["reveal", outside.key], ["focus", outside.key]]);
+  search.value = "outside";
+  jump(1);
+  assert.equal(search.value, "outside", "a filter that shows the target remains active");
+});
+
+test("Relations picker retargets a single draft using a sibling ID without changing the selected source", () => {
+  const root = parseXml(`<component><displayList>
+    <graph id="source"><relation target="" sidePair="right-right,bottom-bottom"/><relation target="used" sidePair="top-top"/></graph>
+    <graph id="used"/><graph id="new-sibling"/>
+  </displayList></component>`);
+  const [owner, used, sibling] = root.children[0].children;
+  const calls = [], attributes = new Map(), classes = new Set();
+  const el = () => ({ children: [], append(...items) { this.children.push(...items); } });
+  const state = {
+    current: { root }, activeKey: owner.key, relationTargetPick: undefined, busy: false, opening: false, polygonEdit: undefined,
+    isCanvasEdit: () => true, editable: () => true, effectiveRoot: () => root,
+    canvasLiveView: { followedCanvas: () => false },
+    $: id => ({ classList: classes }), status() {}, finishDrag() {}, updateActions() {},
+    element: el, choiceInput: el, options: () => ({ addEventListener() {} }),
+    button: (label, action) => ({ label, action, setAttribute: (name, value) => attributes.set(name, value) }),
+    section: (_title, rows) => rows, t: (_tr, en) => en,
+    child: (node, tag) => node.children.find(entry => entry.tag === tag),
+    stageComponentProperty: (...args) => calls.push(args),
+  };
+  classes.remove = name => classes.delete(name);
+  runInNewContext(section("function findNode(", "\nfunction ") + section("const relationRules =", "function detailList("), state);
+  const relation = state.relationsSection(owner, root, true)[0];
+  const pick = relation.children[0].children[0].children[0];
+  pick.action();
+  assert.equal(attributes.get("aria-pressed"), "true");
+  assert.ok(classes.has("is-picking-relation"));
+  assert.equal(state.pickRelationTarget([owner.key, used.key]), true);
+  assert.equal(calls.length, 0);
+  assert.equal(state.pickRelationTarget([owner.key, used.key, sibling.key]), true);
+  assert.equal(attributes.get("aria-pressed"), "false");
+  assert.equal(classes.size, 0);
+  assert.equal(state.activeKey, owner.key);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].slice(0, 4), [state.current, owner.key, "relation", owner.children[0]]);
+  assert.deepEqual({ ...calls[0][4] }, { target: "new-sibling", sidePair: "right-right,bottom-bottom" });
+});
+
 test("the multi-selection Inspector stages mixed object edits in selection order with a single undo", () => {
   const xml = `<component size="1200,800"><displayList>
     <image id="divider" name="Divider" xy="622,120" size="1002,20"/>
@@ -244,7 +412,7 @@ test("Skeleton Info resets only the draft geometry and saves validated settings 
     fieldSequence: 0, fieldLabels, sourceChoices, skeletonSourceDimensions, skeletonSourceFormat,
     readSkeletonSourceFile: () => '{"skeleton":{"x":-10,"y":-20,"width":45.7,"height":32.2}}',
     child: (node, name) => node.children.find(({ tag }) => tag === name),
-    assetUrl: (path) => path, apiPath: (path) => path, setBusy() {}, crypto: { randomUUID: () => "edit" },
+    assetUrl: (path) => path, apiPath: (path) => path, setBusy() {}, browserUUID: () => "edit",
     async json(path, body) {
       requests.push({ path, body: body && JSON.parse(JSON.stringify(body)) });
       return path === "/component" ? { root, hash: "registry", revision: 8 } : { applied: true, revision: 9, files: [] };
@@ -756,7 +924,8 @@ function editor(root, renderPreview) {
   const noop = () => {};
   const element = { querySelector: () => null };
   const state = {
-    current, catalog: {}, draft: new Map(), inserts: new Map(), editing: true, playSession: undefined,
+    current, workspace: {}, catalog: {}, draft: new Map(), inserts: new Map(), editing: true, playSession: undefined,
+    openComponents: new Map(), historicalRevision: null, loadComponent: noop,
     drag: undefined, numberEdit: undefined, controllerPreviewOwner: undefined, controllerPreviewTimer: 0,
     numberFrame: 0, numberPreviewPending: false, playbackFrame: 0, renderId: 0,
     controllerChangeOwner: undefined, controllerChanges: [], pages: new Map(), stripMode: "", lastLivePaint: undefined,
@@ -775,6 +944,37 @@ function editor(root, renderPreview) {
   runInNewContext(drawCode, state);
   return state;
 }
+
+test("owner renders read a matching open template draft without replacing the saved snapshot", async () => {
+  const owner = parseXml('<component size="200,100"><displayList><component src="foo" id="child"/></displayList></component>');
+  const templateRoot = parseXml('<component size="40,20"><displayList><text text="Saved" id="name"/></displayList></component>');
+  const [label] = templateRoot.children[0].children;
+  const path = "assets/Test/Child.xml";
+  const template = { path, hash: "same-source", revision: 22, root: templateRoot };
+  const seen = [];
+  const state = editor(owner, async ({ loadComponent }) => {
+    const child = await loadComponent(path);
+    assert.equal(await loadComponent(path), child);
+    seen.push(child);
+    return { committed: true, elements: [], size: [200, 100], diagnostics: [] };
+  });
+  state.loadComponent = async () => template;
+  const view = { hash: template.hash, revision: 21, draft: new Map([[label.key, {
+    type: "set", key: label.key, attribute: "text", value: "Draft",
+  }]]), inserts: new Map() };
+  state.openComponents.set(path, view);
+  await state.drawPreview();
+  await state.drawPreview();
+  assert.equal(seen[0], seen[1], "a stable draft must reuse its resolved template");
+  assert.equal(seen[0].root.children[0].children[0].attrs.text, "Draft");
+  assert.equal(state.lastLivePaint.templateDrafts[0][2].children[0].children[0].attrs.text, "Draft");
+  assert.equal(templateRoot.children[0].children[0].attrs.text, "Saved");
+  state.openComponents.set(path, { ...view, hash: "conflict" });
+  assert.equal(await state.previewComponentLoader(22)(path), template);
+  state.openComponents.set(path, view);
+  state.historicalRevision = 21;
+  assert.equal(await state.previewComponentLoader(21)(path), template);
+});
 
 test("published roots survive Play motion and are replaced only by a successful structural draw", async () => {
   const root = parseXml('<component size="200,100"><displayList><graph id="shape" xy="10,20"/></displayList></component>');
@@ -952,19 +1152,21 @@ test("Inspector resizes aspect-locked Loaders and Graphs with valid FairyGUI pix
 test("resize paints the approved layout once and never publishes the uncorrected or cancelled layout", async () => {
   const root = parseXml('<component size="200,100"><displayList><graph id="shape" xy="40,20" size="20,10"/></displayList></component>');
   const [shape] = root.children[0].children;
-  function preview(tree) {
+  function preview(tree, layoutShift = 0) {
     const { attrs } = tree.children[0].children[0];
-    const [x, y] = attrs.xy.split(",").map(Number);
+    const [sourceX, y] = attrs.xy.split(",").map(Number);
     const [width, height] = attrs.size.split(",").map(Number);
+    const x = sourceX + (width === 20 ? 0 : layoutShift);
     return { sourceSize: [200, 100], controllers: [], elements: [{
       key: shape.key, id: "shape", bounds: { x, y, width, height },
       editTransform: { matrix: [1, 0, 0, 1, x, y], owner: [1, 0, 0, 1], placement: [1, 1] },
     }] };
   }
-  for (const [fixed, cancel, attempted, painted] of [
-    [[0, 0], false, ["40,20"], ["40,20"]],
-    [[1, 0], false, ["40,20", "30,20"], ["30,20"]],
-    [[0, 0], true, ["40,20"], []],
+  for (const [fixed, cancel, layoutShift, attempted, painted] of [
+    [[0, 0], false, 0, ["40,20"], ["40,20"]],
+    [[1, 0], false, 0, ["30,20"], ["30,20"]],
+    [[1, 0], false, 5, ["30,20", "40,20", "25,20"], ["25,20"]],
+    [[1, 0], true, 0, ["30,20"], []],
   ]) {
     const starting = preview(root);
     const drag = { root, preview: starting, item: starting.elements[0] };
@@ -975,16 +1177,23 @@ test("resize paints the approved layout once and never publishes the uncorrected
         const { attrs } = resizing.root.children[0].children[0];
         calls.push(attrs.xy);
         if (cancel) state.drag = null;
-        if (resizing.approveLayout?.(preview(resizing.root)) !== false) frames.push(attrs.xy);
+        const approved = resizing.approveLayout?.(preview(resizing.root, layoutShift)) !== false;
+        if (approved) frames.push(attrs.xy);
+        return approved;
       },
     });
     drag.owner = state.current;
     runInNewContext(section("function resizeIsCurrent(", "function paintResizePreview("), state);
-    const geometry = { extent: [30, 10], fixed };
+    const geometry = { extent: [30.7, 10], fixed, origin: [-10.7 * fixed[0], 0] };
     await state.projectResize(drag, geometry, true);
     assert.deepEqual(calls, attempted);
     assert.deepEqual(frames, painted);
     assert.equal(drag.projection?.geometry, cancel ? undefined : geometry);
+    if (layoutShift) {
+      calls.length = 0;
+      await state.projectResize(drag, geometry, true);
+      assert.deepEqual(calls, ["40,20", "25,20"], "once rejected, prediction is bypassed for the rest of the drag");
+    }
   }
 });
 
@@ -1006,10 +1215,73 @@ test("finishing a resize reuses painted artwork only for the same committed sour
   assert.equal(rendered.length, 1);
   assert.equal(state.previewResult, result);
 
+  state.previewRendering = true;
+  await state.drawPreview({ paintedResize: result, viewOrigin: [15, 30] });
+  assert.equal(rendered.length, 2, "an in-flight preview must be superseded by a real render");
+
   state.draft.set("shape", { ...edit, value: "31,10" });
   await state.drawPreview({ paintedResize: result, viewOrigin: [15, 30] });
-  assert.equal(rendered.length, 2);
+  assert.equal(rendered.length, 3);
   assert.equal(rendered.at(-1).children[0].children[0].attrs.size, "31,10");
+});
+
+test("resize samples that resolve to the same XML and anchor reuse the committed artwork", async () => {
+  const root = parseXml('<component size="200,100"><displayList><graph id="shape" xy="40,20" size="20,10"/></displayList></component>');
+  const [shape] = root.children[0].children;
+  const measure = tree => {
+    const { attrs } = tree.children[0].children[0];
+    const [x, y] = attrs.xy.split(",").map(Number);
+    const [width, height] = attrs.size.split(",").map(Number);
+    return { sourceSize: [200, 100], controllers: [], elements: [{ key: shape.key, id: "shape", bounds: { x, y, width, height },
+      editTransform: { matrix: [1, 0, 0, 1, x, y], owner: [1, 0, 0, 1], placement: [1, 1] } }] };
+  };
+  const initial = measure(root);
+  const drag = { root, preview: initial, item: initial.elements[0] };
+  const state = editor(root, () => assert.fail("only the visible renderer is needed"));
+  const renders = [], outlines = [];
+  let layouts = 0;
+  const art = { append() {} };
+  Object.assign(state, { drag, previewResult: initial, arrangementEdits, resizeAnchorDelta, activeKey: null,
+    opening: false, editable: () => true, objectLocked: () => false, $: () => ({ querySelector: () => art }),
+    applyZoom() { layouts++; }, restoreCanvasOrigin() {}, updateInspectorDetails() {},
+    renderResizeHandles(_layer, matrix, extent) { outlines.push([matrix[4], ...extent]); },
+    async drawPreview({ resizing }) {
+      renders.push(resizing.root.children[0].children[0].attrs);
+      const measured = measure(resizing.root);
+      if (resizing.approveLayout?.(measured) === false) return false;
+      state.previewResult = measured;
+      state.paintResizePreview(drag, measured, resizing.input);
+      return true;
+    },
+  });
+  drag.owner = state.current;
+  runInNewContext(section("function resizeIsCurrent(", "function paintResizeFrame("), state);
+  const sample = (width, anchor = 1) => ({ extent: [width, 10], fixed: [anchor, 0], origin: [(20 - width) * anchor, 0] });
+  for (const width of [30.1, 30.2, 30.3]) {
+    drag.geometry = sample(width);
+    const projection = await state.projectResize(drag, drag.geometry, true);
+    assert.equal(projection.geometry, drag.geometry);
+    assert.equal(drag.paintedProjection, projection);
+  }
+  assert.equal(renders.length, 1);
+  assert.equal(layouts, 1);
+  assert.deepEqual(outlines, [[30, 30, 10], [30, 30, 10], [30, 30, 10]]);
+
+  state.drag = null;
+  const released = await state.projectResize(drag, sample(30.4));
+  assert.equal(drag.paintedProjection, released);
+  assert.equal(released.root.children[0].children[0].attrs.size, "30,10");
+  assert.equal(renders.length, 1);
+
+  state.drag = drag;
+  drag.geometry = sample(30.4, 0);
+  await state.projectResize(drag, drag.geometry, true);
+  assert.equal(renders.length, 2, "a different fixed anchor requires a new paint");
+  assert.equal(renders[1].xy, "40,20");
+  drag.geometry = sample(31.2, 0);
+  await state.projectResize(drag, drag.geometry, true);
+  assert.equal(renders.length, 3, "a different XML size requires a new paint");
+  assert.equal(renders[2].size, "31,10");
 });
 
 test("resize starts in the pointer frame and coalesces moves during an in-flight layout", async () => {

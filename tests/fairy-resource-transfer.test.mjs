@@ -122,11 +122,15 @@ test('component transfer closes cross-package references without colliding ids o
       '<image id="vector" name="Vector.svg" path="/Art/"/>' +
       '<component id="nested" name="Nested.xml"/>' +
       '<font id="font" name="Glyphs.fnt" path="/Fonts/"/>' +
+      '<image id="glyph" name="LetterA.png" path="/Fonts/"/>' +
+      '<image id="glyph2" name="LetterA@2x.png" path="/Fonts/"/>' +
       '<image id="unused" name="Unused.png"/></resources></packageDescription>',
     'assets/Shared/Art/Icon.png': Buffer.from([2, 0, 254]),
     'assets/Shared/Art/Icon@2x.png': Buffer.from([2, 2, 0, 254]),
     'assets/Shared/Art/Vector.svg': '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0L8 8"/></svg>',
-    'assets/Shared/Fonts/Glyphs.fnt': 'info size=8\r\nchar id=65 img="icon" xadvance=8\r\n',
+    'assets/Shared/Fonts/Glyphs.fnt': 'info size=8\r\nchar id=65 img="glyph" xadvance=8\r\n',
+    'assets/Shared/Fonts/LetterA.png': Buffer.from([1, 8, 0, 255]),
+    'assets/Shared/Fonts/LetterA@2x.png': Buffer.from([2, 8, 0, 255]),
     'assets/Shared/Nested.xml': '<component><displayList>' +
       '<image id="local" src="icon" fileName="Art/Icon.png"/>' +
       '<image id="third" src="icon" pkg="third001" fileName="Art/Icon.png"/>' +
@@ -156,6 +160,8 @@ test('component transfer closes cross-package references without colliding ids o
     ['Dependencies/Shared/Art/Icon.png', 'assets/Shared/Art/Icon.png'],
     ['Dependencies/Shared/Art/Icon@2x.png', 'assets/Shared/Art/Icon@2x.png'],
     ['Dependencies/Shared/Art/Vector.svg', 'assets/Shared/Art/Vector.svg'],
+    ['Dependencies/Shared/Fonts/LetterA.png', 'assets/Shared/Fonts/LetterA.png'],
+    ['Dependencies/Shared/Fonts/LetterA@2x.png', 'assets/Shared/Fonts/LetterA@2x.png'],
     ['Dependencies/Third/Art/Icon.png', 'assets/Third/Art/Icon.png'],
   ]);
   assert.deepEqual([...files.keys()].sort(), ['Main.fairy', 'assets/Main/package.xml', componentPath,
@@ -167,8 +173,8 @@ test('component transfer closes cross-package references without colliding ids o
   const reopened = await inspectProject([...files.keys()], path => files.get(path).toString('utf8'));
   assert.equal(reopened.packages.length, 1);
   assert.deepEqual(reopened.warnings, []);
-  assert.equal(reopened.resources.length, 8);
-  assert.equal(new Set(reopened.resources.map(({ id }) => id)).size, 8);
+  assert.equal(reopened.resources.length, 10);
+  assert.equal(new Set(reopened.resources.map(({ id }) => id)).size, reopened.resources.length);
   const byPath = new Map(reopened.resources.map(resource => [resource.path, resource]));
   const pack = reopened.packages[0];
   function assertReference(node, relative) {
@@ -185,9 +191,10 @@ test('component transfer closes cross-package references without colliding ids o
   assertReference(view[3], 'Dependencies/Shared/Nested.xml');
   const sharedIcon = byPath.get('assets/Main/Dependencies/Shared/Art/Icon.png');
   const font = byPath.get('assets/Main/Dependencies/Shared/Fonts/Glyphs.fnt');
+  const glyph = byPath.get('assets/Main/Dependencies/Shared/Fonts/LetterA.png');
   assert.equal(view[4].attrs.url, 'ui://' + pack.id + sharedIcon.id);
   assert.equal(view[5].attrs.font, 'ui://' + pack.id + font.id);
-  assert.equal(files.get(font.path).toString('utf8'), 'info size=8\r\nchar id=65 img="' + sharedIcon.id + '" xadvance=8\r\n');
+  assert.equal(files.get(font.path).toString('utf8'), 'info size=8\r\nchar id=65 img="' + glyph.id + '" xadvance=8\r\n');
   const nested = parseXml(files.get('assets/Main/Dependencies/Shared/Nested.xml').toString('utf8')).children[0].children;
   assertReference(nested[0], 'Dependencies/Shared/Art/Icon.png');
   assertReference(nested[1], 'Dependencies/Third/Art/Icon.png');

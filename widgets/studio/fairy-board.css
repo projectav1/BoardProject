@@ -22,6 +22,7 @@
 .board-card-name small { flex: none; color: var(--muted); font-size: .71rem; white-space: nowrap; }
 .board-status { margin: 20px 27px; }
 .board-groups:empty { display: none; }
+.board-groups[inert] { visibility: hidden; }
 #board-zoom { max-width: 145px; }
 @media (max-width: 680px) {
   .screen-board { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }

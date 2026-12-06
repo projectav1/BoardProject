@@ -76,6 +76,47 @@ test("a whole capturing or noncapturing group applies its existing filter to the
   assert.equal(inputRestriction("(a+)+$"), undefined);
 });
 
+test("input restriction alternatives preserve native leftmost and authored branch order", () => {
+  const fixtures = [
+    ["(a|ab)|b", "ab axb", "abab"],
+    ["ab|a|b", "xabba", "abba"],
+    ["ab|bcd", "xabcd bcd", "abbcd"],
+    ["a|ab", "xab", "a"],
+    ["(?:[A-Z]+|[0-9]+)", "bA2.Z9L\t3", "A2Z9L\t3"],
+    ["[|]|b\\|c|x", "a|b|cxx", "|b|cxx"],
+    ["[a-z-[aeiou]]+|\\d", "ab٢ec", "b٢c"],
+    ["^a|b$", "azbb\n", "ab\n"],
+    ["a|", "ba\t", "a\t"],
+    ["\\A(?:[A-Z]{2}[0-9]{4}|\\d{6})\\z", "AB1234", "AB1234"],
+    ["\\A(?:[A-Z]{2}[0-9]{4}|\\d{6})\\z", "١٢٣٤٥٦", "١٢٣٤٥٦"],
+    ["\\A(?:[A-Z]{2}[0-9]{4}|\\d{6})\\z", "AB1234\n", "\n"],
+    ["^(abc|[0-9]+)$", "0123\n", "0123\n"],
+    ["(?:AB|CD)$", "xABCD\n", "CD\n"],
+    ["a{2}$|b", "baa\n", "baa\n"],
+    ["[A-Z]{2}[0-9]{4}", "xxAB1234\nyyCD5678", "AB1234\nCD5678"],
+    ["[0-9]{2}-[0-9]{2}", "x12-34y", "12-34"],
+  ];
+  for (const [pattern, value, expected] of fixtures) assert.equal(inputRestriction(pattern)?.(value), expected, pattern);
+  for (const pattern of ["(a|b)+$", "(a+|b+)$", "a+$|b", "([a-z]|b)(a|b)", "(?=a)|b", "a|[b", "a|b{4,2}",
+    "a{129}b", "a{129}|b", "a{129,}|b"]) {
+    assert.equal(inputRestriction(pattern), undefined, pattern);
+  }
+});
+
+test(".NET absolute restriction anchors distinguish a final LF from the end of input", () => {
+  const strict = inputRestriction("\\A[0-9]+\\z");
+  const lenient = inputRestriction("\\A[0-9]+\\Z");
+  assert.equal(strict("123"), "123");
+  assert.equal(strict("123\n"), "\n");
+  assert.equal(lenient("123\n"), "123\n");
+  assert.equal(lenient("x\n123"), "\n");
+  assert.equal(inputRestriction("[0-9]+\\z")("x123\n"), "\n");
+  assert.equal(inputRestriction("[0-9]+\\z")("x123\n456"), "\n456");
+  assert.equal(inputRestriction("[0-9]+\\Z")("x123\n"), "123\n");
+  assert.equal(inputRestriction("\\A[A-Z]{2}[0-9]{4}\\z")("AB1234"), "AB1234");
+  assert.equal(inputRestriction("\\\\A[0-9]\\\\z")("x\\A1\\zy"), "\\A1\\z");
+});
+
 test("input edits retain the selected range and reject boundaries inside surrogate pairs", () => {
   assert.deepEqual(inputFieldEdit("111", "1111", [1, 1]), { before: "111", start: 1, end: 1, text: "1" });
   const edit = inputFieldEdit("A😀B", "A😁B");
@@ -327,6 +368,50 @@ test("Play input filters only the selected replacement and keeps surrounding aut
   ]);
 });
 
+test("Play places the caret after native maxLength truncation in local and followed inputs", async () => {
+  const cases = [
+    ["12345", [0, 1], "ABC", 5, "ABC23", 1],
+    ["😀1234", [2, 3], "AB", 4, "😀AB2", 2],
+    ["123😀5", [0, 1], "ABC", 4, "ABC2", 0],
+    ["😀😀😀", [0, 0], "AB", 1, "A", 0],
+    ["1234", [0, 1], "😀B", 5, "😀B234", 3],
+    ["AB\nCD", [0, 1], "XY", 5, "XYB\nC", 1],
+    ["12345", [0, 1], "e\u0301Z", 5, "e\u0301Z23", 1],
+  ];
+  for (const following of [false, true]) for (const restrict of ["", 'restrict="."']) {
+    for (const [before, [start, end], paste, maximum, expected, caret] of cases) {
+      const { actions, control } = await inputFixture(`maxLength="${maximum}" ${restrict}`, following,
+        { text: before.replaceAll("\n", "&#10;") });
+      typeAt(control, start, end, paste, "insertFromPaste");
+      assert.equal(control.value, expected, before);
+      assert.deepEqual([control.selectionStart, control.selectionEnd], [caret, caret], before);
+      assert.deepEqual(actions.map(({ value }) => value), [expected]);
+    }
+  }
+});
+
+test("maxLength adjusts the caret once on composition commit and preserves an active host selection", async () => {
+  const attrs = 'maxLength="5" singleLine="true" restrict="."';
+  const guest = await inputFixture(attrs, true, { text: "12345" });
+  guest.control.setSelectionRange(0, 1);
+  guest.control.emit("compositionstart");
+  guest.control.value = "ĞİŞ2345";
+  guest.control.setSelectionRange(3, 3);
+  guest.control.emit("input", { isComposing: true });
+  assert.deepEqual(guest.actions, []);
+  guest.control.emit("compositionend");
+  assert.equal(guest.control.value, "ĞİŞ23");
+  assert.equal(guest.control.selectionStart, 1);
+  assert.deepEqual(guest.actions.map(({ value }) => value), ["ĞİŞ23"]);
+
+  const host = await inputFixture(attrs, false, { text: "12345" });
+  host.control.focus();
+  host.control.setSelectionRange(2, 4, "backward");
+  assert.equal(setPreviewInputValue(host.control, guest.actions[0].edit), true);
+  assert.equal(host.control.value, guest.control.value);
+  assert.deepEqual([host.control.selectionStart, host.control.selectionEnd, host.control.selectionDirection], [2, 4, "backward"]);
+});
+
 test("an anchored Play restriction checks each typed or pasted chunk independently", async () => {
   const { actions, control } = await inputFixture('restrict="^[0-9]+$" singleLine="true"', false, { text: "x" });
   typeAt(control, 1, 1, "1");
@@ -340,9 +425,9 @@ test("an anchored Play restriction checks each typed or pasted chunk independent
 });
 
 test("fixed repetitions in an anchored restriction work in local and followed Play inputs", async () => {
-  const pattern = "^[A-Z]{2}[0-9]{4}$";
+  const pattern = "\\A[A-Z]{2}[0-9]{4}\\z";
   const filter = inputRestriction(pattern);
-  assert.equal(filter("AB1234\n"), "AB1234\n");
+  assert.equal(filter("AB1234\n"), "\n");
   assert.equal(filter("aAB1234"), "");
   assert.equal(inputRestriction("^\\p{L}{2}-\\d{2}$")("Çİ-2٣"), "Çİ-2٣");
   assert.equal(inputRestriction("^A{2147483648}B$"), undefined);
@@ -355,6 +440,23 @@ test("fixed repetitions in an anchored restriction work in local and followed Pl
     assert.equal(control.value, "AB1234");
     assert.deepEqual(actions.map(({ value }) => value), ["AB1234"]);
   }
+});
+
+test("a grouped restriction with two code formats filters the same pasted edit in both Play sessions", async () => {
+  const attrs = 'restrict="\\A(?:[A-Z]{2}[0-9]{4}|\\d{6})\\z" singleLine="true"';
+  const source = { text: "X______Y" };
+  const host = await inputFixture(attrs, false, source);
+  const guest = await inputFixture(attrs, true, source);
+  for (const view of [host, guest]) assert.equal(view.control.readOnly, false);
+  typeAt(guest.control, 1, 1, "AB12cd", "insertFromPaste");
+  assert.equal(guest.control.value, "X______Y");
+  assert.deepEqual(guest.actions, []);
+  typeAt(guest.control, 1, 7, "AB1234", "insertFromPaste");
+  typeAt(guest.control, 1, 7, "١٢٣٤٥٦", "insertFromPaste");
+  assert.deepEqual(guest.actions.map(action => action.value), ["XAB1234Y", "X١٢٣٤٥٦Y"]);
+  for (const { edit } of guest.actions) assert.equal(setPreviewInputValue(host.control, edit), true);
+  assert.equal(host.control.value, guest.control.value);
+  assert.equal(guest.control.selectionStart, 7);
 });
 
 test("a subtracted class remains writable and filters the same replacement on both sides of Play", async () => {

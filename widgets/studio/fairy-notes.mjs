@@ -1,3 +1,4 @@
+import { browserUUID } from "./fairy-uuid.mjs";
 import { t } from "./fairy-i18n.mjs";
 
 let popoverCount = 0;
@@ -109,13 +110,13 @@ export function installCanvasNotes({ viewport, scene, stage = () => scene.queryS
   }
 
   function position() {
-    if (!layer.isConnected) return;
+    if (!layer.isConnected || !markers.size) return;
     const svg = stage();
     const transform = svg?.getScreenCTM();
     if (!transform) return;
     const origin = layer.getBoundingClientRect();
-    for (const { marker, note } of markers.values()) {
-      const { x, y } = screenPoint(note, svg, transform);
+    const positions = [...markers.values()].map(({ marker, note }) => ({ marker, point: screenPoint(note, svg, transform) }));
+    for (const { marker, point: { x, y } } of positions) {
       marker.style.left = x - origin.left + "px";
       marker.style.top = y - origin.top + "px";
     }
@@ -262,7 +263,7 @@ export function installCanvasNotes({ viewport, scene, stage = () => scene.queryS
       actions.prepend(remove);
     }
     form.append(input, error, actions);
-    const id = note.id || crypto.randomUUID();
+    const id = note.id || browserUUID();
     async function persist(deleting = false) {
       submit.disabled = true;
       if (remove) remove.disabled = true;

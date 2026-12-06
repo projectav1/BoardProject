@@ -87,12 +87,15 @@ function element(tag, className = "", textContent = "") {
     tag, className, textContent, children: [], dataset: {},
     classList: { add() {} }, style: { setProperty() {} },
     append(...children) { this.children.push(...children); },
+    prepend(...children) { this.children.unshift(...children); },
     replaceChildren(...children) { this.children = children; },
     setAttribute(name, value) { attrs.set(name, value); },
     getAttribute(name) { return attrs.get(name); },
+    removeAttribute(name) { attrs.delete(name); },
+    contains(node) { return node === this || [...descendants(this)].includes(node); },
     get options() { return this.children; },
     addEventListener(name, callback) { events.set(name, [...(events.get(name) ?? []), callback]); },
-    fire(name) { for (const callback of events.get(name) ?? []) callback(); },
+    fire(name, event) { for (const callback of events.get(name) ?? []) callback(event); },
     focus() {},
     querySelector(selector) {
       const match = /^\[data-list-item-(key|text)="([^"]*)"\]$/.exec(selector);
@@ -108,6 +111,96 @@ function* descendants(node) {
     yield* descendants(child);
   }
 }
+
+test("pending list submission freezes editing, announces progress, blocks discard and stale pickers, and recovers for retry", async () => {
+  const previousDocument = globalThis.document;
+  globalThis.document = { body: element("body") };
+  try {
+    const list = parseXml('<list defaultItem="ui://fixture00row"><item title="Before"/></list>');
+    const submissions = [];
+    const picks = [];
+    const panel = element("div");
+    panel.replaceWith = () => {};
+    const resource = element("button");
+    resource.dataset.listItemResourceSource = "assets/Row.xml";
+    resource.closest = () => resource;
+    panel.append(resource);
+    let resolve, reject;
+    const modal = openListItemsDialog({ list, canEdit: true, element,
+      button: (text, click) => Object.assign(element("button", "", text), { click }),
+      resourceFor: () => undefined,
+      library: { panel, render() {}, resolve: () => "ui://fixture00drag" },
+      pickResource(_title, _field, _value, picked) { picks.push(picked); },
+      submit(value) {
+        submissions.push(structuredClone(value));
+        return new Promise((done, fail) => { resolve = done; reject = fail; });
+      },
+    });
+    let closes = 0, focusRestored = 0;
+    modal.close = () => { closes++; modal.open = false; };
+    const controls = [...descendants(modal)];
+    const [header, body, footer] = modal.children;
+    const [flags, feedback, actions] = footer.children;
+    const locked = [header, body, flags, actions];
+    const namedButton = (names) => controls.find((node) => node.tag === "button" && names.includes(node.textContent));
+    const title = controls.find((node) => node.dataset.listItemText === "title");
+    title.focus = () => { focusRestored++; };
+    globalThis.document.activeElement = title;
+    const template = controls.find((node) => node.dataset.listItemChoice === "list-template");
+    template.click();
+    const transfer = { types: ["application/x-atolye-list-resource"], setData() {}, getData: () => "assets/Row.xml" };
+    const cell = element("td");
+    cell.closest = () => ({ dataset: { listItemKey: list.children[0].key } });
+    panel.fire("dragstart", { target: resource, dataTransfer: transfer, preventDefault() {} });
+    modal.fire("dragover", { target: { closest: () => cell }, dataTransfer: transfer, preventDefault() {} });
+    assert.equal(modal.getAttribute("data-list-item-drag"), "");
+    assert.equal(cell.getAttribute("data-list-item-drop"), "");
+    title.value = "Saved";
+    title.fire("input");
+    const save = namedButton(["Save", "Kaydet"]);
+    const pending = save.click();
+    assert.ok(locked.every(region => region.inert));
+    assert.equal(body.getAttribute("aria-busy"), "true");
+    assert.ok(!modal.inert && !feedback.inert && !footer.inert);
+    assert.match(feedback.textContent, /^(Saving|Kaydediliyor)/);
+    assert.equal(modal.getAttribute("data-list-item-drag"), undefined);
+    assert.equal(cell.getAttribute("data-list-item-drop"), undefined);
+    for (const labels of [["Close", "Kapat"], ["Cancel", "İptal"]]) namedButton(labels).click();
+    let cancelPrevented = false;
+    modal.fire("cancel", { preventDefault() { cancelPrevented = true; } });
+    assert.equal(cancelPrevented, true);
+    assert.equal(closes, 0);
+    template.click();
+    assert.equal(picks.length, 1);
+    picks[0]("ui://fixture00stale");
+    await save.click();
+    assert.equal(submissions.length, 1);
+    reject(new Error("Retry this save"));
+    await pending;
+    assert.equal(modal.open, true);
+    assert.ok(locked.every(region => !region.inert));
+    assert.equal(body.getAttribute("aria-busy"), undefined);
+    assert.equal(focusRestored, 1);
+    assert.equal(title.value, "Saved");
+    assert.ok([...descendants(modal)].some((node) => node.textContent === "Retry this save"));
+    picks[0]("ui://fixture00late");
+    modal.fire("drop", { target: { closest: () => cell }, dataTransfer: transfer, preventDefault() {} });
+    const retry = save.click();
+    assert.equal(submissions.length, 2);
+    assert.deepEqual(submissions[1], submissions[0]);
+    assert.equal(submissions[1].defaultItem, "ui://fixture00row");
+    assert.equal(submissions[1].rows[0].attrs.title, "Saved");
+    resolve();
+    await retry;
+    assert.equal(closes, 1);
+    assert.equal(modal.open, false);
+    assert.ok(locked.every(region => !region.inert));
+    assert.equal(focusRestored, 1);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});
 
 test("Edit Items preserves NPC-style line breaks and accepts new lines when saving list text", async () => {
   const source = `<list name="listDefaultDescription" defaultItem="ui://dvek2qrmub611bc">

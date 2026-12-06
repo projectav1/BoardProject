@@ -79,6 +79,74 @@ test('backend forwards duration and remains compatible with the previous service
   }
 });
 
+test('backend canonicalizes IPv6 HTTPS origins without a workflow URL global and matches the bridge', () => {
+  const variants = [
+    'https://[2001:db8::10]:8443',
+    ' HTTPS://[2001:0DB8:0000:0000:0000:0000:0000:0010]:08443/ ',
+    'https://[0:0:0:0:0:0:0:1]:443/',
+    'https://[::]',
+    'https://[2001:0:0:1:0:0:1:1]',
+    'https://[::ffff:192.0.2.128]:8443',
+    'https://[1:2:3:4:5:6:7:8]',
+    'https://ATOLYE.example.test:0443/',
+  ];
+  for (const configured of variants) {
+    const canonical = new URL(configured.trim()).origin;
+    const bridge = createYouTrackBridge({ origin: configured.trim(), secret: 's'.repeat(43),
+      workspaces: { PROJECT: '11111111-1111-4111-8111-111111111111' } }, () => ({}));
+    let output, requests = 0;
+    const exports = {};
+    class Connection {
+      constructor(address) { assert.equal(address, canonical); }
+      bearerAuth(secret) { assert.equal(secret, 's'.repeat(43)); }
+      addHeader() {}
+      postSync(path, params, body) {
+        requests++;
+        assert.equal(path, '/api/youtrack/launch');
+        return { code: 201, json: () => bridge.launch(JSON.parse(body)) };
+      }
+    }
+    runInNewContext(backendSource, { exports, require: () => ({ Connection }) });
+    exports.httpHandler.endpoints.find(endpoint => endpoint.path === 'fairySession').handle({
+      settings: { fairyServiceOrigin: configured, fairyBridgeSecret: 's'.repeat(43) }, project: { key: 'PROJECT' },
+      currentUser: { login: 'user', hasPermission: () => false }, response: { json: value => { output = value; } },
+    });
+    assert.equal(requests, 1, configured);
+    assert.equal(new URL(output.url).origin, canonical);
+    assert.equal(output.expiresInMs, 60000);
+  }
+});
+
+test('backend rejects malformed or non-origin IPv6 configuration and foreign launch results', () => {
+  const invalid = ['http://[::1]', 'https://user@[::1]', 'https://[::1]/path', 'https://[::1]?q=1',
+    'https://[::1]#hash', 'https://[::1]:0', 'https://[::1]:65536', 'https://[1:2:3]',
+    'https://[1:2:3:4:5:6:7:8:9]', 'https://[1:2:3:4:5:6:7:8::]', 'https://[::1::2]',
+    'https://[:::1]', 'https://[::gg]', 'https://[::ffff:192.0.2.256]', 'https://[::ffff:192.00.2.1]',
+    'https://[fe80::1%25eth0]', 'https://[::1]evil.test', 'https://[::1]/@evil.test'];
+  const results = ['https://[2001:db8::11]:8443/fairy/connect#' + 'a'.repeat(43),
+    'https://[2001:db8::10]:8444/fairy/connect#' + 'a'.repeat(43),
+    'https://[2001:db8::10]:8443.evil.test/fairy/connect#' + 'a'.repeat(43),
+    'https://[2001:db8::10]:8443/fairy/connect/extra#' + 'a'.repeat(43)];
+  for (const [configured, responseUrl, expected, count] of [
+    ...invalid.map(value => [value, url, 'fairy_not_configured', 0]),
+    ...results.map(value => ['https://[2001:db8::10]:8443', value, 'fairy_unavailable', 1]),
+  ]) {
+    let output, requests = 0;
+    const exports = {};
+    class Connection {
+      bearerAuth() {} addHeader() {}
+      postSync() { requests++; return { code: 201, json: () => ({ url: responseUrl }) }; }
+    }
+    runInNewContext(backendSource, { exports, require: () => ({ Connection }) });
+    exports.httpHandler.endpoints.find(endpoint => endpoint.path === 'fairySession').handle({
+      settings: { fairyServiceOrigin: configured, fairyBridgeSecret: 'secret' }, project: { key: 'PROJECT' },
+      currentUser: { login: 'user', hasPermission: () => false }, response: { json: value => { output = value; } },
+    });
+    assert.equal(requests, count, configured);
+    assert.equal(output.error, expected, configured);
+  }
+});
+
 test('fresh links keep top navigation and language; timer offers preparation again', async () => {
   const f = widget({ url, expiresInMs: 30000 }, 2000);
   await f.launcher.click();

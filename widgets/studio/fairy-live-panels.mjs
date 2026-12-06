@@ -1,3 +1,4 @@
+import { browserUUID } from "./fairy-uuid.mjs";
 import { t } from "./fairy-i18n.mjs";
 
 const panes = {
@@ -17,6 +18,8 @@ const presentation = /^(?:(?:library|property|pivot|state|selection|asset|field|
 const allowedData = ["data-fairy-type", "data-image-ready", "data-error", "data-open", "data-scrubbing", "data-active"];
 const accessible = ["aria-label", "aria-hidden", "aria-pressed", "aria-expanded", "aria-checked", "aria-selected", "aria-current", "aria-valuemin",
   "aria-valuemax", "aria-valuenow", "aria-valuetext", "aria-orientation"];
+const htmlCopyAttributes = [...accessible, ...allowedData, "role", "title", "hidden"];
+const svgCopyAttributes = [...htmlCopyAttributes, ...svgAttributes];
 const interactionKinds = new Set(["activate", "select", "edit-select", "filter", "scroll"]);
 const tokenPattern = /^(?:view|edit)-[a-z0-9-]{1,70}$/;
 const stateCursorPattern = /^state:0(?::\d{1,7}){1,12}:[a-z\d_-]{1,40}$/i;
@@ -93,10 +96,11 @@ function imageAddress(value, document) {
     const url = new URL(value, document.baseURI);
     const keys = [...url.searchParams.keys()];
     const path = url.searchParams.get("path");
+    const direct = keys.length === 2 && /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i.test(path);
+    const tga = keys.length === 3 && url.searchParams.get("view") === "png" && /\.tga$/i.test(path);
     if (url.origin === document.location.origin && /^\/api\/workspaces\/[a-f\d-]{36}\/file$/i.test(url.pathname) &&
-        keys.length === 2 && keys.includes("path") && keys.includes("rev") && /^\d{1,12}$/.test(url.searchParams.get("rev")) &&
-        /^assets(?:_[^/]+)?\//.test(path) && !path.split("/").some((part) => !part || part === "." || part === "..") &&
-        /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i.test(path)) return url.pathname + url.search;
+        (direct || tga) && keys.includes("path") && keys.includes("rev") && /^\d{1,12}$/.test(url.searchParams.get("rev")) &&
+        /^assets(?:_[^/]+)?\//.test(path) && !path.split("/").some((part) => !part || part === "." || part === "..")) return url.pathname + url.search;
   } catch {}
 }
 
@@ -114,11 +118,11 @@ function safeTree(source, document, { control, viewport, read = false, maxNodes 
     const svg = node.namespaceURI === svgNS;
     if (!(svg ? svgTags : htmlTags).has(tag)) return;
     const result = svg ? document.createElementNS(svgNS, tag) : document.createElement(tag);
-    const classes = (node.getAttribute("class") || "").split(/\s+/).filter((name) => name.length <= 45 && presentation.test(name));
+    const classes = (node.getAttribute("class") || "").split(/\s+/).filter((name) => name.length <= 45 && (presentation.test(name) || name === "object-toggle"));
     if (classes.length) result.setAttribute("class", classes.join(" "));
-    const attributes = [...accessible, ...allowedData, "role", "title", "hidden"];
-    if (svg) attributes.push(...svgAttributes);
-    for (const name of attributes) {
+    const objectControl = node.getAttribute("data-object-control");
+    if (tag === "button" && ["visible", "locked"].includes(objectControl)) result.setAttribute("data-object-control", objectControl);
+    for (const name of svg ? svgCopyAttributes : htmlCopyAttributes) {
       const value = node.getAttribute(name);
       if (value === null) continue;
       if (svg && svgAttributes.includes(name) && !svgValue(name, value)) continue;
@@ -211,7 +215,12 @@ function safeTree(source, document, { control, viewport, read = false, maxNodes 
     for (const child of node.childNodes) {
       if (tag === "details" && !node.open && child.nodeType === 1 && child.localName !== "summary") continue;
       if (windowed && child.nodeType === 1) {
-        const { top, bottom, height } = child.getBoundingClientRect();
+        let box = viewport.rects.get(child);
+        if (!box) {
+          box = child.getBoundingClientRect();
+          viewport.rects.set(child, box);
+        }
+        const { top, bottom, height } = box;
         if (height && (bottom < viewport.top || top > viewport.bottom)) { gap += height; continue; }
       }
       if (gap) { result.append(spacer(gap)); gap = 0; }
@@ -241,11 +250,16 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   const parts = new Map();
   const tokens = new WeakMap();
   const restoredScroll = new WeakMap();
-  const salt = win.crypto.randomUUID().slice(0, 8);
+  const salt = browserUUID(win.crypto).slice(0, 8);
   let nextToken = 0, menu, authorPopup, followedPopup, dismissedPopup, pendingOpen, searchTimer;
   let mirroredLayout;
   let measuredLayout;
   let capturedPanels;
+  let presentedPanels;
+  const panelOpen = new Map();
+  const panelWidths = new Map();
+  const sideOf = (name) => name === "library" || name === "hierarchy" ? "library" : name === "inspector" ? "inspector" : undefined;
+  const sideOpen = (side, layout) => panelOpen.get(side) ?? layout?.[side + "Open"] ?? true;
 
   function dirty(part) {
     part.dirty = true;
@@ -280,15 +294,18 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     if (!layout || ![layout.library, layout.inspector, layout.packages].every((value) => Number.isFinite(value) && value >= 0) ||
         layout.library > 10000 || layout.inspector > 10000 || layout.packages > 100 ||
         typeof layout.libraryOpen !== "boolean" || typeof layout.inspectorOpen !== "boolean") layout = undefined;
-    const key = layout && JSON.stringify(layout);
+    const key = layout && JSON.stringify([layout, [...panelOpen]]);
     if (key === mirroredLayout) return;
     mirroredLayout = key;
     measuredLayout = undefined;
     if (layout) {
-      workspace.dataset.fairyLayoutLibrary = layout.libraryOpen ? "open" : "closed";
-      workspace.dataset.fairyLayoutInspector = layout.inspectorOpen ? "open" : "closed";
-      workspace.style.setProperty("--live-library-width", layout.library + "px");
-      workspace.style.setProperty("--live-inspector-width", layout.inspector + "px");
+      for (const side of ["library", "inspector"]) {
+        if (layout[side] > 0) panelWidths.set(side, layout[side]);
+        workspace.dataset[side === "library" ? "fairyLayoutLibrary" : "fairyLayoutInspector"] = sideOpen(side, layout) ? "open" : "closed";
+        const width = panelWidths.get(side);
+        if (width) workspace.style.setProperty("--live-" + side + "-width", width + "px");
+        else workspace.style.removeProperty("--live-" + side + "-width");
+      }
       libraryPanel.style.setProperty("--live-packages-height", layout.packages + "%");
     } else {
       delete workspace.dataset.fairyLayoutLibrary;
@@ -298,6 +315,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
       libraryPanel.style.removeProperty("--live-packages-height");
     }
     onLayout?.();
+    return true;
   }
 
   function bind(part, element, kind) {
@@ -340,7 +358,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   function capture(part) {
     if (!part.dirty || part.mirror && part.html !== undefined) return;
     const box = part.scroller && part.target?.getBoundingClientRect();
-    const viewport = box?.height ? { target: part.target, top: box.top - 180, bottom: box.bottom + 180 } : undefined;
+    const viewport = box?.height ? { target: part.target, top: box.top - 180, bottom: box.bottom + 180, rects: new WeakMap() } : undefined;
     for (const maxNodes of [900, 420, 160, 64]) {
       const controls = new Map();
       const root = safeTree(part.source, document, { viewport, maxNodes, control(element) {
@@ -393,10 +411,13 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   function drop(part) {
     if (!part.mirror) return;
     win.clearTimeout(part.scrollTimer);
+    win.clearTimeout(part.scrollEchoTimer);
     part.scrollTimer = part.scrollRequest = undefined;
+    part.scrollEchoTimer = undefined;
     part.mirror.remove();
     part.mirror = undefined;
     part.mirrorHTML = undefined;
+    part.receiver = part.mirrorScroll = part.scrollClamped = undefined;
     part.source.removeAttribute("data-fairy-panel-origin");
     part.source.inert = part.ownInert;
     if (part.ownScroll) part.target?.scrollTo(...part.ownScroll);
@@ -404,12 +425,31 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     dirty(part);
   }
 
+  function restoreMirrorScroll(part) {
+    win.clearTimeout(part.scrollEchoTimer);
+    part.scrollEchoTimer = undefined;
+    const { receiver, mirrorScroll } = part;
+    if (!receiver || !mirrorScroll) return;
+    const before = scrollAt(receiver);
+    if (mirrorScroll.every((axis, index) => axis === before[index])) {
+      part.scrollClamped = false;
+      return;
+    }
+    receiver.scrollTo(...mirrorScroll);
+    const after = scrollAt(receiver);
+    part.scrollClamped = mirrorScroll.some((axis, index) => axis !== after[index]);
+    if (after.some((axis, index) => axis !== before[index])) restoredScroll.set(receiver, after.join(","));
+  }
+
   function show(payload) {
     if (!payload) return hide();
-    showLayout(payload.layout);
+    presentedPanels = payload;
+    const changedLayout = showLayout(payload.layout);
     if (menu?.origin === "author") closeMenu();
-    let transferFocus;
+    let transferFocus, scrollUpdates;
     for (const [name, part] of parts) {
+      const side = sideOf(name);
+      if (side && !sideOpen(side, payload.layout)) { drop(part); continue; }
       const markup = payload[name];
       if (typeof markup !== "string" || markup.length > maxMarkup) { drop(part); continue; }
       if (markup !== part.mirrorHTML) {
@@ -435,16 +475,20 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
         }
         part.mirror = mirror;
         part.mirrorHTML = markup;
+        part.receiver = part.scroller ? mirror.querySelector(part.scroller) : mirror;
+        part.mirrorScroll = part.scrollClamped = undefined;
       }
       const scroll = payload.scroll?.[name];
       if (Array.isArray(scroll) && scroll.length === 2 && scroll.every((axis) => Number.isFinite(axis) && axis >= 0)) {
-        const receiver = part.scroller ? part.mirror.querySelector(part.scroller) : part.mirror;
-        if (receiver) {
-          if (receiver.scrollLeft !== scroll[0] || receiver.scrollTop !== scroll[1]) receiver.scrollTo(...scroll);
-          restoredScroll.set(receiver, scrollAt(receiver).join(","));
+        // A canvas update can repeat the presenter’s old offset while the follower is scrolling.
+        if (changedLayout || scroll.some((axis, index) => axis !== part.mirrorScroll?.[index])) {
+          part.mirrorScroll = scroll;
+          (scrollUpdates ??= []).push(part);
         }
-      }
+      } else part.mirrorScroll = part.scrollClamped = undefined;
     }
+    // Each pane's scroll limit depends on the final layout of the mirrored panels.
+    scrollUpdates?.forEach(restoreMirrorScroll);
     transferFocus?.focus({ preventScroll: true });
     const key = tokenPattern.test(payload.popup ?? "") ? payload.popup : null;
     if (key !== followedPopup) dismissedPopup = undefined;
@@ -456,12 +500,25 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     else if (!anchor && menu?.origin === "mirror") closeMenu();
   }
 
-  function hide() {
+  function hide({ preserveVisibility = false } = {}) {
+    presentedPanels = undefined;
+    if (!preserveVisibility) {
+      panelOpen.clear();
+      panelWidths.clear();
+    }
     if (menu?.origin === "mirror") closeMenu();
     followedPopup = dismissedPopup = pendingOpen = undefined;
     win.clearTimeout(searchTimer);
     for (const part of parts.values()) drop(part);
     showLayout(undefined);
+  }
+
+  function setPanelOpen(side, open) {
+    if (!presentedPanels || !["library", "inspector"].includes(side) || typeof open !== "boolean") return false;
+    panelOpen.set(side, open);
+    win.clearTimeout(searchTimer);
+    show(presentedPanels);
+    return true;
   }
 
   function send(interaction) {
@@ -596,6 +653,8 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   function bindingAt(target) {
     const mirror = target?.closest?.("[data-fairy-live-panel]");
     if (mirror) {
+      const name = mirror.dataset?.fairyLivePanel;
+      if (name && parts.get(name)?.mirror !== mirror) return;
       const control = target.closest("[data-fairy-panel-key]");
       return { mirror, control, key: control?.dataset.fairyPanelKey, kind: control?.dataset.fairyPanelControl };
     }
@@ -664,7 +723,10 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
       searchTimer = win.setTimeout(() => send({ kind: "choose", key: binding.key, value }), 60);
     }
   }, true);
-  win.addEventListener("resize", positionMenu);
+  win.addEventListener("resize", () => {
+    for (const part of parts.values()) if (part.scrollClamped) restoreMirrorScroll(part);
+    positionMenu();
+  });
   document.addEventListener("scroll", (event) => {
     const scroller = event.target;
     const mirror = scroller.closest?.("[data-fairy-live-panel]");
@@ -674,16 +736,23 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     const key = scroller.dataset?.fairyPanelKey;
     if (scroller.dataset?.fairyPanelControl !== "scroll" || !tokenPattern.test(key ?? "") || part?.mirror !== mirror) return;
     const value = scrollAt(scroller).join(",");
-    if (value === restoredScroll.get(scroller)) return;
+    const restored = restoredScroll.get(scroller);
+    restoredScroll.delete(scroller);
+    if (value === restored) return;
     // The sender holds the full pane. Update its viewport to request a new section from a windowed mirror.
+    win.clearTimeout(part.scrollEchoTimer);
+    part.scrollEchoTimer = undefined;
     part.scrollRequest = { kind: "choose", key, value };
     part.scrollTimer ??= win.setTimeout(() => {
       part.scrollTimer = undefined;
       const request = part.scrollRequest;
       part.scrollRequest = undefined;
-      if (request) send(request);
+      if (request) {
+        part.scrollEchoTimer = win.setTimeout(() => restoreMirrorScroll(part), 4500);
+        send(request);
+      }
     }, 60);
   }, { capture: true, passive: true });
 
-  return { snapshot, show, hide, apply };
+  return { snapshot, show, hide, apply, setPanelOpen };
 }

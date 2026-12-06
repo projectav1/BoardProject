@@ -86,7 +86,7 @@ const shadowColor = "rgba(64,32,16,0.5019607843137255)";
 const inkColor = "rgba(170,187,204,1)";
 const outlineColor = "rgba(16,32,48,1)";
 
-function textMount() {
+function textMount({ gradientTextures } = {}) {
   return Object.assign(element("div"), {
     ownerDocument: {
       baseURI: origin + "/", location: { origin },
@@ -100,9 +100,17 @@ function textMount() {
         FontFace: class { async load() {} },
       },
       createElement(tag) {
-        if (tag === "canvas") return { getContext: () => ({ measureText() {
-          return { width: 12, fontBoundingBoxAscent: 24, fontBoundingBoxDescent: 6 };
-        } }) };
+        if (tag === "canvas") return {
+          getContext: () => ({
+            measureText() {
+              return { width: 12, fontBoundingBoxAscent: 24, fontBoundingBoxDescent: 6,
+                actualBoundingBoxLeft: 0, actualBoundingBoxAscent: 20, actualBoundingBoxRight: 12, actualBoundingBoxDescent: 4 };
+            },
+            createImageData: (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
+            putImageData(image) { gradientTextures?.push(image); },
+          }),
+          toDataURL: () => "data:image/png;base64,gradient-" + (gradientTextures?.length ?? 0),
+        };
         if (tag === "img") return { naturalWidth: 16, naturalHeight: 16, async decode() {} };
         assert.equal(tag, "input");
         return Object.assign(element(tag), { scrollWidth: 0, clientWidth: 0, scrollLeft: 0, scrollTop: 0 });
@@ -187,6 +195,100 @@ test("native UBB and RichText restore nested scripts and recognize FairyGUI stri
     assert.equal(glyphs[4][2], "line-through");
     const legacy = read(await fixture(ubb.replace(/A\[sup\].*?C/, "A[s]B[/s]C"), playing));
     assert.deepEqual(legacy, [["A[s]B[/s]C", null, null]]);
+  }
+});
+
+function texturePixel(image, u, v) {
+  const offset = (Math.round(v * (image.height - 1)) * image.width + Math.round(u * (image.width - 1))) * 4;
+  return Array.from(image.data.slice(offset, offset + 4));
+}
+
+test("native two-color UBB and HTML paint each glyph from top to bottom without changing text layout", async () => {
+  for (const [tag, attrs, text] of [
+    ["text", 'ubb="true"', "[color=#ff0000,#0000ff]AB[/color]"],
+    ["richtext", "", "&lt;font color=&quot;#ff0000,#0000ff&quot;&gt;AB&lt;/font&gt;"],
+  ]) {
+    const gradientTextures = [], mount = textMount({ gradientTextures });
+    const source = `<${tag} id="caption" size="120,42" fontSize="24" ${attrs} text="${text}"/>`;
+    const colored = await fixture(source, true, { mount });
+    const plain = await fixture(`<${tag} id="caption" size="120,42" fontSize="24" ${attrs} text="AB"/>`, true);
+    assert.deepEqual(colored.bounds, plain.bounds);
+    assert.equal(gradientTextures.length, 1, "both glyphs reuse the same native color texture");
+    const image = gradientTextures[0];
+    assert.deepEqual([texturePixel(image, 0, 0), texturePixel(image, 1, 0), texturePixel(image, 0, 1), texturePixel(image, 1, 1)],
+      [[255, 0, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 255, 255]]);
+    const glyphs = glyphPaints(mount).filter(({ text }) => text);
+    assert.deepEqual(glyphs.map(({ text }) => text), ["A", "B"]);
+    assert.ok(glyphs.every(({ fill }) => /^url\(#/.test(fill)), "each glyph samples its own positioned pattern");
+    const patterns = [...descendants(mount)].filter(node => node.tag === "pattern" && node.hasAttribute("data-fairy-text-gradient"));
+    assert.equal(patterns.length, 2);
+    assert.ok(patterns.every(node => Number(node.getAttribute("width")) > 0 && Number(node.getAttribute("height")) > 0));
+    assert.notEqual(patterns[0].getAttribute("x"), patterns[1].getAttribute("x"));
+  }
+});
+
+test("four native corner colors use the triangle diagonal and restore nested scalar formats", async () => {
+  const gradientTextures = [], mount = textMount({ gradientTextures });
+  await fixture(`<richtext id="caption" size="180,42" fontSize="24" color="#aabbcc"
+    text="&lt;font color=&quot;#ff0000,#0000ff,#00ff00,#ffffff&quot;&gt;A&lt;font color=&quot;#123456&quot;&gt;B&lt;/font&gt;C&lt;/font&gt;D"/>`, true, { mount });
+  assert.equal(gradientTextures.length, 1);
+  const image = gradientTextures[0];
+  assert.deepEqual([texturePixel(image, 0, 0), texturePixel(image, 1, 0), texturePixel(image, 1, 1), texturePixel(image, 0, 1), texturePixel(image, .5, .5)],
+    [[255, 0, 0, 255], [0, 255, 0, 255], [255, 255, 255, 255], [0, 0, 255, 255], [0, 128, 128, 255]]);
+  const glyphs = glyphPaints(mount).filter(({ text }) => text);
+  assert.deepEqual(glyphs.map(({ text }) => text), ["A", "B", "C", "D"]);
+  assert.match(glyphs[0].fill, /^url\(#/);
+  assert.equal(glyphs[1].fill, "rgba(18,52,86,1)");
+  assert.match(glyphs[2].fill, /^url\(#/);
+  assert.equal(glyphs[3].fill, inkColor);
+});
+
+test("native gradient ink preserves scalar outlines and shadows and the authored bounds", async () => {
+  const gradientTextures = [], mount = textMount({ gradientTextures });
+  const attrs = 'id="caption" size="120,42" fontSize="24" color="#aabbcc" strokeSize="2" strokeColor="#102030" shadowColor="#80402010" shadowOffset="6,-4"';
+  const colored = await fixture(`<text ${attrs} ubb="true" text="[color=#ff0000,#0000ff]AB[/color]"/>`, true, { mount });
+  const baseline = await fixture(`<text ${attrs} text="AB"/>`, true);
+  assert.deepEqual(colored.bounds, baseline.bounds);
+  const paints = glyphPaints(mount).filter(({ text }) => text);
+  assert.equal(paints.filter(({ fill }) => fill === shadowColor).length, 10);
+  assert.equal(paints.filter(({ fill }) => fill === outlineColor).length, 8);
+  assert.deepEqual(paints.slice(-2).map(({ text }) => text), ["A", "B"]);
+  assert.ok(paints.slice(-2).every(({ fill }) => /^url\(#/.test(fill)));
+  assert.equal(gradientTextures.length, 1);
+});
+
+test("three-color text expands the final corner and quantizes inherited alpha per vertex", async () => {
+  const gradientTextures = [], mount = textMount({ gradientTextures });
+  await fixture(`<text id="caption" size="120,42" fontSize="24" ubb="true" alpha=".5"
+    shadowColor="#80402010" shadowOffset="1,1" text="[color=#80ff0000,#400000ff,#ff00ff00]A[/color]"/>`, true,
+  { mount, parentAlpha: .5 });
+  assert.equal(gradientTextures.length, 1);
+  const image = gradientTextures[0];
+  assert.deepEqual([texturePixel(image, 0, 0), texturePixel(image, 1, 0), texturePixel(image, 1, 1), texturePixel(image, 0, 1)],
+    [[255, 0, 0, 32], [0, 255, 0, 63], [0, 255, 0, 63], [0, 0, 255, 16]]);
+});
+
+test("bitmap gradients tint only fonts that permit tinting and multiply their glyph coverage", async () => {
+  for (const canTint of [false, true]) {
+    const gradientTextures = [], mount = textMount({ gradientTextures });
+    mount.ownerDocument.defaultView.fetch = async (href) => {
+      assert.equal(href, assetUrl(bitmap.path));
+      return new Response(`info creator=UIBuilder size=24 colored=${canTint}\nchar id=65 img=icon xadvance=12`);
+    };
+    const { bounds } = await fixture(`<text id="caption" font="ui://fixture1bitmap" fontSize="24"
+      ubb="true" text="[color=#ff0000,#0000ff]A[/color]"/>`, true, { mount });
+    const baseline = await fixture(`<text id="caption" font="ui://fixture1bitmap" fontSize="24" text="A"/>`, true);
+    assert.deepEqual(bounds, baseline.bounds);
+    assert.equal(gradientTextures.length, canTint ? 1 : 0);
+    const gradients = [...descendants(mount)].filter(node => node.hasAttribute("data-fairy-text-gradient"));
+    assert.equal(gradients.length, canTint ? 1 : 0);
+    if (canTint) {
+      const filter = [...descendants(mount)].find(node => node.tag === "filter" && `url(#${node.id})` === gradients[0].getAttribute("filter"));
+      assert.ok(filter);
+      assert.deepEqual(filter.children.map(node => node.tag), ["feImage", "feComposite"]);
+      assert.equal(filter.children[1].getAttribute("operator"), "arithmetic");
+      assert.equal(filter.children[1].getAttribute("k1"), "1");
+    }
   }
 });
 

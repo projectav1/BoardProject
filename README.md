@@ -12,15 +12,35 @@ Node.js 24 veya daha yeni bir Node.js sürümüyle proje klasöründe çalışt�
 
 Paketler panelinden bileşeni aç. Hiyerarşi araması örneğin **buttonCannonSwitch** öğesini bulur. **Normal ikon** ve **Seçili ikon** paket kaynaklarından seçilebilir. **Durumlar** önizlemeyi, **Kaydet** kaynak XML revizyonunu değiştirir. **Tuvalde taşı** aracı bağımsız öğelerin konumuna yeni bir taslak değer verir.
 
-Servis ortak revizyonları **.fairyboard** dizininde tutar. Aynı dosya iki oturumda değiştirilirse çakışmayı gösterir. Yerel imleçleri denemek için aynı proje adresini aynı portta iki ayrı tarayıcı penceresinde aç. **?user=Ayse** ve **?user=Deniz** ile yerel imleçlere isim verebilirsin. **?role=viewer** salt okunur oturumu açar. Yerel servis bu makinenin loopback adresinden çalışır.
+Servis ortak revizyonları **.fairyboard** dizininde tutar. Aynı dosya iki oturumda değiştirilirse çakışmayı gösterir. Yerel imleçleri denemek için aynı proje adresini aynı portta iki ayrı tarayıcı penceresinde aç. **?user=Ayse** ve **?user=Deniz** ile yerel imleçlere isim verebilirsin. **?role=viewer** salt okunur oturumu açar. Varsayılan başlatma bu makinenin loopback adresini kullanır.
 
 Aynı projedeki kullanıcıların renkli imleçleri editör panellerinde görünür. Tuvalde imleçler aynı bileşen ve revizyon eşleştiğinde görünür. Ekipte biri kaydettiğinde taslaksız oturum yeni revizyonu alır, açık taslağı olan oturumda revizyon bildirimi görünür.
+
+**Çalışma dalları** menüsü, seçili kayıtlı revizyondan ayrı bir Atölye çalışma alanı oluşturur. Her dalın revizyonları, notları ve canlı oturumları ayrıdır. Dalı oluşturan kişi, proje adının yanındaki göz düğmesiyle o dalın ekip izlemesini yönetebilir. YouTrack kipinde dalı oluşturan ad doğrulanmış oturumdan alınır ve kaynak projenin erişim yetkileri dala da uygulanır.
+
+Üst bileşen, açık sekmelerdeki ilgili şablon taslaklarını önizlemede kullanır. İlişkilerde hedefi büyüteçle seçebilir ve çöp kutusuyla hedefe bağlı kuralları tek işlemde kaldırabilirsin. **Kaydet** XML değişikliklerini revizyona ekler.
+
+**Cihaz ve durum testi** paketin bileşenlerini seçili açar. Aramayla görünümü daraltabilir, bileşenleri tek tek seçebilir veya seçimi topluca değiştirebilirsin. Her bileşen kendi Controller durumlarını gösterir. Controller sayfası olmayan bileşenler Varsayılan durumla açılır. Seçilen cihazlar her durumun altında Safe Area ile gösterilir. Cihaz kartları kullanılabilir genişliğe göre alt sıraya geçer. Aynı çıktıyı veren durumlar sayfa adları korunarak birleştirilir. Bir karta tıkladığında düzenleyici ilgili bileşeni, cihazı ve durumu açar. **Yenile**, en son kaydedilen revizyonu mevcut pano seçimleriyle yükler.
+
+AlargaUI karşılaştırmasında Excel’de adlandırılan durumlar kullanılır. GamePackage `pageMainHud`, LoadingPackage `pageLoading`, LobbyPackage `pageHome` üzerinden çizilir. Açılan panelin ana ekrandaki boyutu, ilişkileri, Safe Area’sı ve Controller durumu önizlemeye uygulanır.
 
 Web ve YouTrack aynı Atölye canlı aktarım yolunu kullanır. Gzip destekleyen izleyiciler, sahne güncellemelerini sıkıştırılmış akışta tek tek alır. Play komutları düz akışta iletilir. Ters vekilin her iki akışı da yanıtın tamamlanmasını beklemeden iletmesi gerekir.
 
 **Ekip görünümü** menüsünden bir ekip üyesi seçerek tuvalini, bileşen sekmelerini, panel ölçülerini ve açtığı seçenek listelerini canlı izle. Sağ üstte açık bileşen ve revizyondaki etkin kişiler görünür. Katılımcılar paylaşılan görünümde klasörleri, sekmeleri ve hiyerarşiyi gezebilir, görünürlük denemeleri yapabilir ve **Play** kontrollerine tıklayabilir. Özellik değeri seçmek düzenleyici yetkisi gerektirir. Paylaşılan tıklamalar gösterimi ve gösterenin taslağını etkiler. Ortak revizyonu gösterenin **Kaydet** işlemi oluşturur. **Kendi tuvaline dön** düğmesi yerel sekmeleri ve panel düzenini geri getirir.
 
+Takip sırasında sağ ve sol paneli ayrı ayrı kapatabilirsin. Kapalı panel paylaşılan işlemleri almayı durdurur. Yeniden açtığında gösterenin güncel paneli yüklenir. İki panel kapalıyken tuvali ve tuval imleçlerini izlemeye devam edebilirsin.
+
 **Düzenleme** kipinde tuvale sağ tıklayarak çerçevenin içine veya dışına not ekle. İşaretçinin üzerine gelerek kısa önizlemeyi, tıklayarak tam metni aç. Ekip görünümünde gösterilen düzenleme tuvalinin notları salt okunur açılır. Bir öğeye bağlı not, cihaz profili veya yön değiştiğinde öğeyi izler. Bağlantısız eski notlar ve hedefi o anda görünmeyen notlar kayıtlı tuval koordinatında açılır.
+
+## Yerel ağda ekip kullanımı
+
+Atölye’yi çalıştıracak bilgisayarda proje klasöründen `node server.mjs --lan` komutunu çalıştır. Birden fazla özel IPv4 adresi varsa terminalde verilen adreslerden ekip ağındakini seçerek `node server.mjs --lan 192.168.1.25` biçiminde başlat. Gerekirse `--port 4190` ile farklı bir port seç.
+
+Aynı alt ağdaki herkes terminalde yazan **/fairy.html** adresini, `atolye` kullanıcı adını ve başlatma sırasında üretilen parolayı kullanır. Açık bir projenin bağlantısını paylaşarak aynı çalışma alanına gir. Sunucuyu çalıştıran kişi de ortak imleçleri ve Ekip görünümünü görmek için ekip ile aynı ağ adresini kullanır. Önceden içe alınan projeler mevcut **.fairyboard** dizininden açılır. Yeni projeler tarayıcıdan içe alınabilir.
+
+Bağlantı HTTP üzerinden kurulur ve parola, bu oturumdaki tüm projelere ortak düzenleme erişimi verir. Bu kipi güvendiğin özel ağda kullan. Windows Güvenlik Duvarı bağlantıyı engellerse Node.js için yalnızca özel ağda izin ver. Terminali `Ctrl+C` ile kapatmak paylaşımı sonlandırır. Sonraki başlatmada yeni bir parola üretilir. [Windows Güvenlik Duvarı izinleri](https://support.microsoft.com/en-us/windows/security/firewall/risks-of-allowing-apps-through-windows-firewall)
+
+Yerel ağ kipinde tarayıcıdan FairyGUI kaynak ZIP’i indirilebilir. Sunucudaki bir klasörden içe aktarma, yerel FairyGUI yayın ve Lua seçenekleri ile YouTrack ayarları ayrı başlatma kiplerinde kullanılabilir.
 
 ## YouTrack dağıtımı
 
@@ -43,7 +63,9 @@ YouTrack proje sekmesindeki **FairyGUI** düğmesi, kullanıcının o projedeki 
 
 Canlı sahne ve Play komutları `GET /api/workspaces/<id>/presence` yanıtından akış halinde gelir. Ters vekilin bu yanıtı bağlantı açıkken istemciye ilettiğini doğrula. Atölye, tamponlamayı kapatmak için `X-Accel-Buffering: no` başlığını gönderir. Nginx kuralı bu başlığı göz ardı ediyorsa presence yolu için `proxy_buffering off` kullan. [Nginx yanıt tamponlama belgeleri](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering)
 
-YouTrack oturumu sona erdiğinde taslağın bulunduğu Atölye sekmesini açık tut. Aynı hesapla YouTrack proje sekmesinden Atölye’yi ayrı bir sekmede açıp taslağına dön. Atölye döndüğünde oturumu yeniden kontrol eder. **Yeniden bağlan** düğmesiyle kontrolü başlatabilirsin.
+YouTrack oturumu sona erdiğinde taslağın bulunduğu Atölye sekmesini veya Ekran Panosu’nu açık tut. Aynı hesapla YouTrack proje sekmesinden Atölye’yi ayrı bir sekmede açıp önceki sekmeye dön. Atölye, sekme yeniden görünür olduğunda veya ağ bağlantısı geri geldiğinde oturumu kontrol eder. **Yeniden bağlan** düğmesiyle kontrolü elle de başlatabilirsin. Düzenleyicide önceki Ekip Görünümü seçimi güncel yayına yeniden bağlanır. Ekipte yeni bir revizyon varsa Atölye taslağını korur ve yeni revizyonu bildirir. Ekran Panosu açık revizyonu, filtreleri ve yakınlaştırmayı koruyarak önizlemeleri yeniden yükler.
+
+Ortak bağlantı anahtarını değiştirirken yeni değeri hem `FAIRYBOARD_YOUTRACK_SECRET` hem de YouTrack’teki `fairyBridgeSecret` ayarına gir. Açık taslakların aynı hesapla yeniden bağlanabilmesi için önceki değeri servis ortamında geçici olarak `FAIRYBOARD_YOUTRACK_PREVIOUS_SECRET` değişkeninde tut. Yeni oturum yalnızca güncel anahtarla açılır. Açık sekmeler yeniden bağlandıktan sonra önceki değeri servis ortamından kaldır. Servis yeniden başlatıldığında kullanıcıların Atölye’yi YouTrack üzerinden yeniden açması gerekir.
 
 ## FairyGUI Editor’a aktarım
 

@@ -1,5 +1,8 @@
+import { browserUUID } from "./fairy-uuid.mjs";
+import { matchesYouTrackSubject, youTrackSessionError } from "./fairy-youtrack-session.mjs";
+import { assetPreviewUrl } from "./fairy-image-binary.mjs";
 import {
-  advancePreviewPositions, applyPreviewScrollGesture, cancelPreviewScrollGesture, controllerKey, dismissPreviewPopup, graphCornerRadii, groupFlag, numericResizeEdits, previewControllerPage, previewObservation, previewViewport,
+  advancePreviewPositions, applyPreviewScrollGesture, cancelPreviewRender, cancelPreviewScrollGesture, controllerKey, dismissPreviewPopup, graphCornerRadii, groupFlag, numericResizeEdits, previewControllerPage, previewObservation, previewViewport,
   previewSliderControl, previewSoundTarget, readEditorControllerView, refreshPreviewClips, refreshPreviewSafeArea, renderPreview, roundToEven, setPreviewInputValue, stopPreviewStageSounds, storeEditorControllerView,
 } from "./fairy-preview.mjs";
 import { previewColorSpaceKey, readPreviewColorSpace } from "./fairy-blend.mjs";
@@ -14,7 +17,7 @@ import {
   listLayoutFields, listPropertyFields, nativeNumberLimits, numericField, numericLiteral, patchSafeArea, propertyFields, safeAreaChoices, safeAreaData,
   sourceChoices, sourceColor, textInputFields, textLayoutFields, textSourceFlags, textStyleFields, treeSettingsFields, tupleFields,
 } from "./fairy-fields.mjs";
-import { alignmentGuides, arrangementEdits, arrangementTargets, groupResizeFromHandle, measureGrid, movePositions, resizeAnchorDelta, resizeFromHandle, solveCanvasMove } from "./fairy-positions.mjs";
+import { arrangementEdits, arrangementTargets, createAlignmentGuides, groupResizeFromHandle, measureGrid, movePositions, resizeAnchorDelta, resizeFromHandle, solveCanvasMove } from "./fairy-positions.mjs";
 import { buildCanvasGroups, buildObjectHierarchy, canvasGroupOrderEdits, remapDisplayKeys } from "./fairy-hierarchy.mjs";
 import { listItemOperations, openListItemsDialog, readListItems, showListItemDraft } from "./fairy-list-items.mjs";
 import { isTreeList, treeBranch, treeRows } from "./fairy-tree.mjs";
@@ -26,6 +29,7 @@ import { installCanvasPresence, isLatestPlaySample } from "./fairy-presence.mjs"
 import { installFairyLivePanels } from "./fairy-live-panels.mjs";
 import { installFairyLiveView } from "./fairy-live-view.mjs";
 import { createLiveSceneSnapshot } from "./fairy-live-scene.mjs";
+import { createMatrixScenes } from "./fairy-matrix-scenarios.mjs";
 import { durationlessTransition, readTransition, readTransitionAnimation, singleTransitionFields, transitionBoundaryEdits,
   transitionSupportsTween, transitionTweenEdit, writeTransitionAnimation } from "./fairy-transition.mjs";
 import { defaultEaseCurve, readCurveKnots, seedMotionPath, writeCurveKnots } from "./fairy-curve.mjs";
@@ -153,6 +157,7 @@ let current;
 let historicalRevision = null;
 let editorObjects = {};
 let objectViews = new Map();
+let visibilityByScope;
 let activeKey = "0";
 let selectedKeys = new Set([activeKey]);
 let groupScope;
@@ -184,6 +189,7 @@ let controllerChangeOwner, controllerChanges = [];
 let controllerView = {};
 let moveTool = true, canvasTool = "select", drag = null, previewResult;
 let placementTool, placementPath, spacePan = false;
+let relationTargetPick;
 let parentComponents = [];
 const openComponents = new Map();
 const groupScopePaints = new WeakMap();
@@ -226,7 +232,7 @@ const canvasNotes = installCanvasNotes({
 });
 const canvasPresence = installCanvasPresence({
   viewport: $("canvas-viewport"), scene: $("scene"), request: api,
-  context: () => !youTrackProblem && workspace && historicalRevision === null && !$("workspace").hidden
+  context: () => !youTrackProblem && workspace && workspace.teamVisible !== false && historicalRevision === null && !$("workspace").hidden
     ? apiPath("/presence", { path: current?.path, rev: current?.revision ?? workspace.revision }) : null,
   followedCanvas: () => canvasLiveView.followedCanvas(),
   onRevision: (revision) => void refreshTeamRevision(revision),
@@ -246,7 +252,7 @@ const livePanels = installFairyLivePanels({
 });
 const canvasLiveView = installFairyLiveView({
   viewport: $("canvas-viewport"), roster: $("active-people"),
-  context: () => !youTrackProblem && workspace && current && historicalRevision === null ? {
+  context: () => !youTrackProblem && workspace && workspace.teamVisible !== false && current && historicalRevision === null ? {
     workspaceId: workspace.id, path: current.path, revision: current.revision,
   } : null,
   watch: (id) => { canvasPresence.watchLive(id); queueLiveCanvas(); },
@@ -254,9 +260,12 @@ const canvasLiveView = installFairyLiveView({
   sendInteraction: (id, action) => canvasPresence.interact(id, action),
   render: renderLiveCanvas,
   move: paintLiveGesture,
-  onCanvasChange: () => {
-    paintGroupScope();
-    if (canvasLiveView.followedCanvas()) canvasNotes.close();
+  onCanvasChange: (kind) => {
+    if (kind !== "gesture") {
+      paintPlay();
+      paintGroupScope();
+      if (canvasLiveView.followedCanvas()) canvasNotes.close();
+    }
     canvasPresence.position();
   },
   notes: { request: api, url: (path, rev) => apiPath("/notes", { path, rev }) },
@@ -265,7 +274,7 @@ const actors = new URLSearchParams(location.search);
 const actor = actors.get("user");
 let role = actors.get("role");
 let youTrackSession = false;
-let youTrackSubject, youTrackProblem;
+let youTrackSubject, youTrackProblem, youTrackFollowTarget;
 let youTrackGeneration = 0;
 
 function apiPath(part = "", query = {}) {
@@ -286,8 +295,7 @@ async function api(url, { checkYouTrack = false, speculative = false, ...options
   if (!response.ok) {
     const details = await response.json().catch(() => ({}));
     const error = Object.assign(new Error(details.message || details.error || t(`İşlem başarısız (${response.status}).`, `Request failed (${response.status}).`)), { status: response.status, details });
-    if (!speculative && generation === youTrackGeneration && (response.status === 401 && details.error === "youtrack_session_required" ||
-      response.status === 403 && details.error === "youtrack_account_changed")) pauseYouTrack(error);
+    if (!speculative && generation === youTrackGeneration && youTrackSessionError(response.status, details.error)) pauseYouTrack(error);
     throw error;
   }
   return response;
@@ -305,6 +313,7 @@ function status(message = "", error = false) {
 
 function pauseYouTrack(error) {
   const first = !youTrackProblem;
+  if (first && youTrackSubject) youTrackFollowTarget = canvasLiveView.followTarget();
   youTrackProblem = error;
   const switched = error.details.error === "youtrack_account_changed";
   $("youtrack-session-title").textContent = switched ? t("YouTrack hesabı değişti", "The YouTrack account changed")
@@ -322,11 +331,17 @@ function pauseYouTrack(error) {
   for (const origin of livePlayPresses.keys()) releaseLivePlayPress(origin, true);
   canvasPresence.refresh();
   updateActions();
+  if (youTrackSubject) void reconnectYouTrack();
 }
 
 function paintPlay() {
   const button = $("play-mode");
-  const running = Boolean(playSession);
+  const followed = canvasLiveView.followedCanvas();
+  const running = followed ? followed.playing : Boolean(playSession);
+  $("canvas-mode").hidden = Boolean(followed);
+  $("followed-canvas-mode").hidden = !followed;
+  if (followed) $("followed-canvas-mode").value = followed.editing ? "edit" : "preview";
+  button.disabled = Boolean(followed) || !current || busy || opening;
   button.setAttribute("aria-pressed", running);
   button.firstElementChild.replaceChildren(icon(running ? "stop" : "play").firstElementChild);
   $("play-mode-label").textContent = running ? t("Durdur", "Stop") : t("Oynat", "Play");
@@ -401,6 +416,11 @@ function updateCanvasTools() {
   $("canvas-create-tools").hidden = !editing;
   $("canvas-arrange-tools").hidden = !editing;
   if (!editing || current?.path !== placementPath) placementTool = undefined;
+  if (relationTargetPick && (!editing || unavailable || canvasTool !== "select" || placementTool ||
+      relationTargetPick.owner !== current || relationTargetPick.key !== activeKey)) {
+    cancelRelationTargetPick();
+    status();
+  }
   for (const control of rail.querySelectorAll("button")) {
     const { canvasTool: tool, createTool, arrangeTool, groupTool } = control.dataset;
     const minimum = arrangeTool === "rows" || arrangeTool === "columns" ? 3 : arrangeTool === "grid" ? 2 : 1;
@@ -424,6 +444,8 @@ function updateCanvasTools() {
 
 function updateActions() {
   for (const id of ["settings", "versions", "download"]) $(id).disabled = busy || Boolean(youTrackProblem);
+  $("workspace-branches").disabled = busy || opening || Boolean(youTrackProblem);
+  $("workspace-view").disabled = busy || opening || !workspace?.canManageView || Boolean(youTrackProblem);
   $("projects").disabled = Boolean(youTrackProblem);
   $("language").disabled = busy || opening || languageSwitching || Boolean(youTrackProblem);
   $("save").disabled = busy || opening || Boolean(youTrackProblem) || !editable() || !hasDraft() && !numberEdit?.hasValue();
@@ -431,7 +453,7 @@ function updateActions() {
   $("redo").disabled = busy || opening || !current || !editable() || !draftRedo.length && (hasDraft() || !redo.length);
   $("new-component").disabled = busy || opening || !editable();
   $("add-node").disabled = !current || busy || opening || !editable() || !isCanvasEdit();
-  $("play-mode").disabled = !current || busy || opening;
+  $("play-mode").disabled = Boolean(canvasLiveView.followedCanvas()) || !current || busy || opening;
   $("move-tool").disabled = !current || busy || opening || !editable() || !isCanvasEdit();
   $("alignment-guides").disabled = $("move-tool").disabled;
   $("canvas-viewport").classList.toggle("is-moving", !busy && !opening && canvasTool === "select" && moveTool && editable() && isCanvasEdit());
@@ -547,20 +569,20 @@ const removalEdits = (state = draft) => [...state.values()].filter(({ type }) =>
 const listItemDrafts = (state = draft) => [...state.values()].filter(({ type }) => type === "listItems");
 const listDraftKey = (key) => "list-items:" + key;
 
-function rootWithFields(adapters = true, temporary = []) {
-  const root = structuredClone(current.root);
-  for (const { key, rows } of listItemDrafts()) {
+function rootWithFields(adapters = true, temporary = [], source = current.root, fields = draft, added = inserts) {
+  const root = structuredClone(source);
+  for (const { key, rows } of listItemDrafts(fields)) {
     const list = findNode(root, key);
     if (list) showListItemDraft(list, rows);
   }
-  for (const { type, key, attribute, value } of draft.values()) {
+  for (const { type, key, attribute, value } of fields.values()) {
     if (type !== "set") continue;
     const node = findNode(root, key);
     if (!node) continue;
     if (value === null) delete node.attrs[attribute];
     else node.attrs[attribute] = value;
   }
-  if (adapters) for (const { key, tag, attrs, childKey = key + ":draft" } of inserts.values()) {
+  if (adapters) for (const { key, tag, attrs, childKey = key + ":draft" } of added.values()) {
     const node = findNode(root, key);
     if (node && Object.keys(attrs).length) node.children.push({ key: childKey, tag, attrs: { ...attrs }, children: [] });
   }
@@ -582,7 +604,7 @@ function rootWithFields(adapters = true, temporary = []) {
       node.children = node.children.filter((entry) => entry !== target);
     }
   }
-  const removed = new Set(removalEdits().map(({ key }) => key));
+  const removed = new Set(removalEdits(fields).map(({ key }) => key));
   if (removed.size) {
     function prune(node) {
       node.children = node.children.filter(({ key }) => !removed.has(key));
@@ -803,7 +825,7 @@ function pendingOperations(plan = pendingControllerPlan()) {
 }
 
 function assetUrl(path, revision = current?.revision ?? workspace.revision) {
-  return apiPath("/file", { path, rev: revision });
+  return assetPreviewUrl(workspace.id, path, revision);
 }
 
 async function loadComponent(path, rev = workspace.revision, { direct = false } = {}) {
@@ -829,6 +851,32 @@ async function loadComponent(path, rev = workspace.revision, { direct = false } 
     cache.set(cacheKey, reading);
   }
   return cache.get(cacheKey);
+}
+
+const previewDraftRoots = new WeakMap();
+
+function previewComponentLoader(revision, sharedDrafts) {
+  const owner = workspace;
+  const drafts = historicalRevision === null && new Map([...openComponents].filter(([, view]) => tabHasDraft(view)));
+  const projected = new Map();
+  return (path) => {
+    if (workspace !== owner) throw new Error(t("Çalışma alanı değişti.", "The workspace has changed."));
+    const view = drafts && drafts.get(path);
+    if (!view) return loadComponent(path, revision);
+    if (!projected.has(path)) projected.set(path, loadComponent(path, revision).then((component) => {
+      if (component.hash !== view.hash) return component;
+      let cached = previewDraftRoots.get(view);
+      if (cached?.source !== component) {
+        const root = rootWithFields(true, [], component.root, view.draft, view.inserts);
+        const edits = controllerEdits(view.draft);
+        cached = { source: component, preview: { ...component, root: edits.length ? controllerPatch(root, edits).root : root } };
+        previewDraftRoots.set(view, cached);
+      }
+      if (sharedDrafts) sharedDrafts.set(path, cached.shared ??= [path, component.hash, liveXml(cached.preview.root)]);
+      return cached.preview;
+    }));
+    return projected.get(path);
+  };
 }
 
 function loadEditorMetadata(path, rev) {
@@ -914,9 +962,12 @@ function applyZoom(viewportSize) {
   paintResizeHandles();
   const control = $("zoom-level");
   const computed = control.options[control.options.length - 1];
-  computed.textContent = zoomPercent.format(zoom);
-  computed.hidden = !previewFit && Array.from(control.options).some((option) => Number(option.value) === zoom);
-  control.value = computed.hidden ? String(zoom).replace(/^0\./, ".") : "current";
+  const label = zoomPercent.format(zoom);
+  if (computed.textContent !== label) computed.textContent = label;
+  const hidden = !previewFit && Array.from(control.options).some((option) => Number(option.value) === zoom);
+  if (computed.hidden !== hidden) computed.hidden = hidden;
+  const value = hidden ? String(zoom).replace(/^0\./, ".") : "current";
+  if (control.value !== value) control.value = value;
 }
 
 function zoomCanvas(next, clientX, clientY) {
@@ -991,7 +1042,7 @@ function canvasLayoutOptions(component, editing) {
     branch: $("branch").value || currentResource()?.branch || "",
     transition: timeline, sampleValues: testValues,
     hiddenIds: editing ? new Set(Object.keys(editorObjects).filter((id) => editorObjects[id]?.hidden)) : undefined,
-    objectVisibility: objectViews, interactions: previewInteractions,
+    objectVisibility: objectViews, visibilityByScope, interactions: previewInteractions,
   };
 }
 
@@ -1006,19 +1057,19 @@ function liveXml({ tag, key, attrs, children }) {
 
 function hasLiveChanges() {
   const branch = $("branch").value;
-  return hasDraft() || Boolean(numberEdit?.hasValue() || liveGesture || pages.size || playSession || timeline ||
+  return hasDraft() || Boolean(lastLivePaint?.templateDrafts?.length || numberEdit?.hasValue() || liveGesture || pages.size || playSession || timeline ||
     isCanvasEdit() && groupScope ||
     $("device").value || branch && branch !== currentResource()?.branch ||
-    safeArea.mode !== "device" || !safeArea.show || objectViews.size || Object.keys(testValues).length);
+    safeArea.mode !== "device" || !safeArea.show || objectViews.size || visibilityByScope || Object.keys(testValues).length);
 }
 
 function shareCanvas() {
-  if (youTrackProblem || !lastLivePaint || lastLivePaint.owner !== current || !workspace || !editable() || $("workspace").hidden) return;
+  if (youTrackProblem || !lastLivePaint || lastLivePaint.owner !== current || !workspace || workspace.teamVisible === false || !editable() || $("workspace").hidden) return;
   if (canvasLiveView.followedCanvas()) {
     cancelPreviewScrollGesture($("scene"));
     return [null];
   }
-  const { root, layout, editing, playing, playToken } = lastLivePaint;
+  const { root, layout, editing, playing, playToken, templateDrafts } = lastLivePaint;
   const { device, orientation, safeArea, showSafeArea, branch, transition, sampleValues, hiddenIds, objectVisibility, colorSpace } = layout;
   const views = new Map(objectVisibility);
   if (editing) for (const id of Object.keys(editorObjects)) {
@@ -1028,9 +1079,10 @@ function shareCanvas() {
     root, editing, selection: [...$("scene").querySelectorAll("[data-fairy-selected]")].map(({ dataset }) => dataset.fairyKey),
     panels: livePanels.snapshot(),
     options: { device, orientation, safeArea, showSafeArea, branch, transition, sampleValues, playing, colorSpace,
-      playSession: playToken,
+      playSession: playToken, templateDrafts,
       groupScope: editing ? groupScope : undefined,
       pages: [...layout.pages], hiddenIds: [...hiddenIds ?? []], objectVisibility: [...views],
+      visibilityByScope: layout.visibilityByScope && Array.from(layout.visibilityByScope, ([scope, items]) => [scope, [...items]]),
       observation: previewObservation($("scene")),
       interactions: playing ? [...previewInteractions].filter(([key]) => !privatePlayFields.has(key)) : [],
     },
@@ -1153,7 +1205,7 @@ function applyLivePlay(action) {
     }
     return;
   }
-  const target = livePlayTarget(key);
+  let target = livePlayTarget(key);
   const template = target?.getAttribute("data-fairy-button-template");
   const arrow = target?.getAttribute("data-fairy-scrollbar-arrow");
   const press = livePlayPresses.get(origin);
@@ -1177,14 +1229,22 @@ function applyLivePlay(action) {
   const shiftKey = action.value?.shiftKey === true;
   const ctrlKey = action.value?.ctrlKey === true;
   const metaKey = action.value?.metaKey === true;
+  const doubleClick = kind === "play-release" && action.value?.doubleClick === true;
   if (kind === "play-release") {
     if (press && press.key !== key) return;
-    const click = (action.value === "click" || shiftKey || ctrlKey || metaKey) &&
+    const click = (action.value === "click" || doubleClick || shiftKey || ctrlKey || metaKey) &&
       (!press || !press.suppressClick && press.template === template && press.arrow === arrow);
     releaseLivePlayPress(origin, !click);
     if (!click) return;
+    // Unpressing can replace a nested control as the parent restores its artwork.
+    if (target && !target.isConnected) {
+      target = livePlayTarget(key);
+      if (!target || target.getAttribute("data-fairy-button-template") !== template ||
+          target.getAttribute("data-fairy-scrollbar-arrow") !== arrow) return;
+    }
   }
-  const detail = kind === "play-release" && (press?.combo || arrow) ? 1 : 0;
+  const detail = doubleClick && target?.hasAttribute("data-fairy-tree-double-click") ? 2
+    : kind === "play-release" && (press?.combo || arrow) ? 1 : 0;
   target?.dispatchEvent(new MouseEvent("click", { button: 0, bubbles: true, cancelable: true, detail, shiftKey, ctrlKey, metaKey }));
 }
 
@@ -1210,18 +1270,19 @@ function clipLivePreview(svg) {
   const { x, y, width, height } = svg.viewBox.baseVal;
   const ns = svg.namespaceURI;
   const clip = document.createElementNS(ns, "clipPath");
-  clip.id = "fairy-live-clip-" + crypto.randomUUID();
+  clip.id = "fairy-live-clip-" + browserUUID();
   const bounds = document.createElementNS(ns, "rect");
   for (const [attribute, value] of Object.entries({ x, y, width, height })) bounds.setAttribute(attribute, value);
   clip.append(bounds);
   const group = document.createElementNS(ns, "g");
   group.setAttribute("clip-path", `url(#${clip.id})`);
+  group.dataset.fairyLiveFrame = "";
   group.append(...[...svg.children].filter((child) => child.localName !== "defs"));
   svg.querySelector(":scope > defs").append(clip);
   svg.append(group);
 }
 
-async function renderLiveCanvas(mount, view, onSharedInput) {
+async function renderLiveCanvas(mount, view, onSharedInput, assetsFrom) {
   const project = workspace?.id;
   if (!project) return false;
   const { path, revision, scene } = view;
@@ -1238,14 +1299,22 @@ async function renderLiveCanvas(mount, view, onSharedInput) {
     sourceCatalog = await liveCatalogs.get(catalogKey);
   }
   if (workspace?.id !== project || !mount.isConnected) return false;
-  const fileUrl = (file) => "/api/workspaces/" + encodeURIComponent(project) + "/file?" + new URLSearchParams({ path: file, rev: revision });
-  const { pages, hiddenIds, objectVisibility, interactions, playing, groupScope: scope, ...options } = scene.options;
+  const fileUrl = (file) => assetPreviewUrl(project, file, revision);
+  const { pages, hiddenIds, objectVisibility, interactions, playing, groupScope: scope, templateDrafts,
+    visibilityByScope: scopedVisibility, ...options } = scene.options;
+  const templates = new Map(templateDrafts?.map(([path, hash, root]) => [path, { hash, root }]));
   const result = await renderPreview({
-    mount, catalog: sourceCatalog, component: { path, revision, root: scene.root },
-    assetUrl: fileUrl, loadComponent: (file) => loadComponent(file, revision), selection: new Set(scene.selection),
+    mount, assetsFrom, catalog: sourceCatalog, component: { path, revision, root: scene.root },
+    assetUrl: fileUrl, loadComponent: async (file) => {
+      if (workspace?.id !== project || !mount.isConnected) return;
+      const component = await loadComponent(file, revision);
+      const draft = templates.get(file);
+      return draft && draft.hash === component.hash ? { ...component, root: draft.root } : component;
+    }, selection: new Set(scene.selection),
     onSelect: scene.editing ? () => {} : undefined,
     options: {
       ...options, pages: new Map(pages), hiddenIds: new Set(hiddenIds), objectVisibility: new Map(objectVisibility),
+      visibilityByScope: scopedVisibility && new Map(scopedVisibility.map(([key, items]) => [key, new Map(items)])),
       interactions: new Map(interactions), onInteraction: playing ? () => {} : undefined, onSharedInput,
       movieAge: (at) => canvasPresence.movieAge(at, view.movieClock),
     },
@@ -1262,42 +1331,52 @@ async function renderLiveCanvas(mount, view, onSharedInput) {
 }
 
 function paintLiveGesture(mount, gesture) {
-  const previous = liveLayerMoves.get(mount);
-  if (previous) {
-    for (const [group, transform] of previous.transforms) group.setAttribute("transform", transform);
-    previous.outline?.remove();
+  let state = liveLayerMoves.get(mount);
+  const resize = Boolean(gesture?.resize);
+  if (state && (!gesture || resize !== state.resize || gesture.keys.length !== state.keys.length ||
+      gesture.keys.some((key, index) => key !== state.keys[index]))) {
+    for (const [group, transform] of state.transforms) group.setAttribute("transform", transform);
+    state.outline?.remove();
     liveLayerMoves.delete(mount);
+    state = undefined;
   }
   if (!gesture) return;
-  const transforms = new Map();
-  let outline;
-  for (const key of gesture.keys) {
-    const group = mount.querySelector(`[data-fairy-key="${CSS.escape(key)}"]`);
-    if (!group) continue;
-    if (gesture.resize) {
-      outline = document.createElementNS(group.namespaceURI, "rect");
-      for (const [index, attr] of ["width", "height"].entries()) outline.setAttribute(attr, gesture.resize.extent[index]);
-      for (const [index, attr] of ["x", "y"].entries()) outline.setAttribute(attr, gesture.resize.origin[index]);
-      outline.setAttribute("class", "fairy-alignment-guides");
-      outline.setAttribute("vector-effect", "non-scaling-stroke");
-      group.append(outline);
-      break;
+  if (!state) {
+    state = { keys: gesture.keys, resize, transforms: new Map(), outline: undefined };
+    for (const key of gesture.keys) {
+      const group = mount.querySelector(`[data-fairy-key="${CSS.escape(key)}"]`);
+      if (!group) continue;
+      if (resize) {
+        state.outline = document.createElementNS(group.namespaceURI, "rect");
+        state.outline.setAttribute("class", "fairy-alignment-guides");
+        state.outline.setAttribute("vector-effect", "non-scaling-stroke");
+        group.append(state.outline);
+        break;
+      }
+      state.transforms.set(group, group.getAttribute("transform") || "");
     }
-    const transform = group.getAttribute("transform") || "";
-    transforms.set(group, transform);
-    group.setAttribute("transform", `translate(${gesture.offset.join(" ")}) ${transform}`);
+    liveLayerMoves.set(mount, state);
   }
-  liveLayerMoves.set(mount, { transforms, outline });
+  if (state.outline) {
+    const [width, height] = gesture.resize.extent;
+    const [x, y] = gesture.resize.origin;
+    for (const [attr, value] of Object.entries({ width, height, x, y })) state.outline.setAttribute(attr, value);
+  } else if (!resize) {
+    const prefix = `translate(${gesture.offset.join(" ")}) `;
+    for (const [group, transform] of state.transforms) group.setAttribute("transform", prefix + transform);
+  }
 }
 
-function restoreCanvasOrigin(origin) {
+function restoreCanvasOrigin(origin, measuredFrame) {
   if (!origin) return;
   const art = $("scene").querySelector(":scope > svg");
   if (!art) return;
   const viewport = $("canvas-viewport");
-  const { left, top } = art.getBoundingClientRect();
-  viewport.scrollLeft += left - origin[0];
-  viewport.scrollTop += top - origin[1];
+  const { left, top } = measuredFrame ?? art.getBoundingClientRect();
+  const dx = left - origin[0], dy = top - origin[1];
+  if (!dx && !dy) return;
+  if (dx) viewport.scrollLeft += dx;
+  if (dy) viewport.scrollTop += dy;
   const frame = art.getBoundingClientRect();
   const offset = [origin[0] - frame.left, origin[1] - frame.top];
   if (offset.some(Boolean)) {
@@ -1330,8 +1409,8 @@ function refreshSafeAreaPreview(viewCenter) {
   updateSafeAreaMeasure(previewResult);
   applyZoom();
   if (viewCenter) {
-    const { width, height } = $("scene").firstElementChild.getBoundingClientRect();
-    restoreCanvasOrigin([viewCenter[0] - width / 2, viewCenter[1] - height / 2]);
+    const frame = $("scene").firstElementChild.getBoundingClientRect();
+    restoreCanvasOrigin([viewCenter[0] - frame.width / 2, viewCenter[1] - frame.height / 2], frame);
   }
   queueLiveCanvas();
   return true;
@@ -1368,7 +1447,7 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
   const iteration = ++renderId;
   const component = { ...owner, root };
   let publishedRoot = lastPaint?.sourceRoot === root ? lastPaint.root : undefined;
-  const reuseResize = paintedResize && paintedResize === previewResult && !playing && !steps.length &&
+  const reuseResize = paintedResize && paintedResize === previewResult && !previewRendering && !playing && !steps.length &&
     lastPaint && (publishedRoot === lastPaint.root ||
       JSON.stringify(lastPaint.root) === JSON.stringify(publishedRoot ??= liveXml(root)));
   const batch = playing?.events.slice();
@@ -1382,10 +1461,11 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
   if (!motionFrame && !numbersOnly && !resizing) previewResult = undefined;
   let committed = false;
   let reuseFit;
+  const sharedDrafts = workspace?.teamVisible === false ? null : new Map();
   try {
     const result = reuseResize ? paintedResize : await renderPreview({
       mount: $("scene"), component, catalog, selection: selectedKeys, assetUrl,
-      loadComponent: (path) => loadComponent(path, component.revision),
+      loadComponent: previewComponentLoader(component.revision, sharedDrafts),
       onSelect: editing ? selectCanvasNode : undefined,
       onOpen: editing ? openCanvasReference : undefined,
       options: {
@@ -1429,8 +1509,10 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
     committed = true;
     const loaderResources = new Map(result.elements?.filter(({ tag }) => tag === "loader")
       .map(({ key, id, resourcePath }) => [key, { id, path: resourcePath }]));
+    const templateDrafts = reuseResize ? lastPaint.templateDrafts : sharedDrafts?.size ?
+      [...sharedDrafts.values()].sort(([left], [right]) => left.localeCompare(right)) : undefined;
     lastLivePaint = { owner, layout, sourceRoot: root, root: publishedRoot ?? liveXml(root), editing, playing: Boolean(playing),
-      playToken: playing?.token, loaderResources };
+      playToken: playing?.token, loaderResources, templateDrafts };
     if (steps.length) controllerChanges.splice(0, steps.length);
     if (playing === playSession && batch?.length) playing.events.splice(0, batch.length);
     previewResult = result;
@@ -1449,7 +1531,7 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
     }
     if (resizing) {
       paintGroupScope();
-      paintResizePreview(resizing.state, result);
+      paintResizePreview(resizing.state, result, resizing.input);
       queueLiveCanvas();
       return true;
     }
@@ -1486,10 +1568,9 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
     updateInspectorDetails();
     if (previewFit && !viewOrigin) fitCanvas(reuseFit); else applyZoom();
     if (!previewFit && viewCenter && art) {
-      const { width, height } = art.getBoundingClientRect();
-      viewOrigin = [viewCenter[0] - width / 2, viewCenter[1] - height / 2];
-    }
-    restoreCanvasOrigin(viewOrigin);
+      const frame = art.getBoundingClientRect();
+      restoreCanvasOrigin([viewCenter[0] - frame.width / 2, viewCenter[1] - frame.height / 2], frame);
+    } else restoreCanvasOrigin(viewOrigin);
     updateWarnings();
     return true;
   } catch (error) {
@@ -1872,7 +1953,7 @@ async function openSkeletonSource(resource, revision = current?.revision ?? hist
       setBusy(true);
       save.disabled = true;
       try {
-        const result = await json(apiPath("/edits"), { baseRevision: registry.revision, mutationId: crypto.randomUUID(),
+        const result = await json(apiPath("/edits"), { baseRevision: registry.revision, mutationId: browserUUID(),
           message: (t("İskelet kaynağı · ", "Skeleton resource · ") + resource.name).slice(0, 300),
           files: [{ path, hash: registry.hash, operations }] });
         if (size.isConnected) $("dialog").close();
@@ -1967,6 +2048,7 @@ async function closeComponentTab(path) {
       previewResult = undefined;
       clearDraft();
       objectViews = new Map();
+      visibilityByScope = undefined;
       parentComponents = [];
       diagnostics = [];
       $("preview-strip").hidden = true;
@@ -2166,16 +2248,30 @@ function canvasGroupRoot() {
   return current?.root;
 }
 
-function selectHierarchyNode(key, extend = false) {
+function selectHierarchyNode(key, extend = false, { reveal = false } = {}) {
   if (!current) return;
+  if (!reveal && pickRelationTarget([key])) return;
   const root = hasDraft() ? effectiveRoot() : current.root;
+  const findRow = () => $("object-tree").querySelector(`[data-key="${CSS.escape(key)}"]`);
+  if (reveal && (objectPane !== "hierarchy" || $("node-search").value.trim() && !findRow())) {
+    objectPane = "hierarchy";
+    $("node-search").value = "";
+    renderTree();
+  }
   const scope = buildCanvasGroups(root).ownerOf(key)?.attrs.id;
   const sameScope = scope === groupScope;
   groupScope = scope;
   selectNode(key, extend && sameScope);
+  if (reveal) {
+    const row = findRow();
+    row?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    row?.focus({ preventScroll: true });
+    $("inspector").scrollTop = 0;
+  }
 }
 
 function selectCanvasNode(key, extend = false) {
+  if (pickRelationTarget([key])) return;
   const root = canvasGroupRoot();
   if (root) selectNode(canvasGroupTarget(buildCanvasGroups(root, groupScope), key)?.key ?? "0", extend);
 }
@@ -2269,8 +2365,9 @@ function selectNode(key, extend = false) {
     renderTree();
   }
   for (const item of $("object-tree").querySelectorAll("[data-key]")) {
-    item.setAttribute("aria-pressed", selectedKeys.has(item.dataset.key));
-    item.parentElement.classList.toggle("selected", selectedKeys.has(item.dataset.key));
+    const selected = selectedKeys.has(item.dataset.key);
+    if (item.getAttribute("aria-pressed") !== String(selected)) item.setAttribute("aria-pressed", selected);
+    item.parentElement.classList.toggle("selected", selected);
   }
   renderInspector();
   paintSelection();
@@ -2292,8 +2389,9 @@ function paintSelection() {
   for (const entry of entries) {
     const selected = selectedObjects.has(entry.dataset.fairyKey);
     entry.toggleAttribute("data-fairy-selected", selected);
-    entry.setAttribute("aria-pressed", selected);
-    entry.setAttribute("tabindex", entry.dataset.fairyKey === activeObject ? "0" : "-1");
+    const tabindex = entry.dataset.fairyKey === activeObject ? "0" : "-1";
+    if (entry.getAttribute("aria-pressed") !== String(selected)) entry.setAttribute("aria-pressed", selected);
+    if (entry.getAttribute("tabindex") !== tabindex) entry.setAttribute("tabindex", tabindex);
   }
   paintGroupScope();
   queueLiveCanvas();
@@ -4003,22 +4101,104 @@ const relationRules = [
   "topext-top", "topext-bottom", "bottomext-top", "bottomext-bottom",
 ].flatMap((rule) => [[rule, rule], [rule + "%", rule + " %"]]);
 
-function relationsSection(node, root, canEdit) {
-  const relations = node.children.filter(({ tag }) => tag === "relation");
+function relationTargets(node, root) {
   const siblings = child(root, "displayList")?.children ?? [];
-  const targets = siblings.filter((entry) => entry !== node && entry.attrs.id).map(({ attrs }) => [attrs.id, attrs.name || attrs.id]);
-  if (node.key !== "0") targets.unshift(["", t("Kapsayıcı", "Container")]);
-  const available = canEdit && (node.key === "0" || siblings.includes(node))
-    ? targets.filter(([id]) => !relations.some((relation) => (relation.attrs.target ?? "") === id)) : [];
+  if (node !== root && !siblings.includes(node)) return [];
+  const entries = siblings.filter((entry) => entry !== node && entry.attrs.id)
+    .map(({ key, attrs }) => ({ key, id: attrs.id, name: attrs.name || attrs.id }));
+  if (node !== root) entries.unshift({ key: root.key, id: "", name: t("Kapsayıcı", "Container") });
+  return entries;
+}
+
+function availableRelationTargets(targets, relations, currentRelation) {
+  return targets.filter(({ id }) => !relations.some((relation) => relation !== currentRelation && (relation.attrs.target ?? "") === id));
+}
+
+function cancelRelationTargetPick() {
+  if (!relationTargetPick) return;
+  relationTargetPick.control.setAttribute("aria-pressed", "false");
+  relationTargetPick = undefined;
+  $("canvas-viewport").classList.remove("is-picking-relation");
+}
+
+function pickRelationTarget(keys) {
+  const picking = relationTargetPick;
+  if (!picking) return false;
+  const { owner, key, relationKey } = picking;
+  if (current !== owner || activeKey !== key || busy || opening || !editable() || !isCanvasEdit() || canvasLiveView.followedCanvas()) {
+    cancelRelationTargetPick();
+    return true;
+  }
+  const root = effectiveRoot();
+  const node = findNode(root, key);
+  const relations = node?.children.filter(({ tag }) => tag === "relation");
+  const relation = relations?.find((entry) => entry.key === relationKey);
+  if (!relation) {
+    cancelRelationTargetPick();
+    status();
+    return true;
+  }
+  const targets = availableRelationTargets(relationTargets(node, root), relations, relation);
+  const targetKey = keys.find((candidate) => targets.some((entry) => entry.key === candidate));
+  const target = targets.find((entry) => entry.key === targetKey);
+  if (!target) {
+    status(t("Bu öğe bu ilişki için geçerli bir hedef değil.", "This item is not a valid target for this relation."), true);
+    return true;
+  }
+  cancelRelationTargetPick();
+  status();
+  if (target.id !== (relation.attrs.target ?? "")) {
+    stageComponentProperty(owner, key, "relation", relation, { ...relation.attrs, target: target.id });
+  }
+  return true;
+}
+
+function relationsSection(node, root, canEdit) {
+  const owner = current;
+  const relations = node.children.filter(({ tag }) => tag === "relation");
+  const targets = relationTargets(node, root);
+  const available = canEdit ? availableRelationTargets(targets, relations).map(({ id, name }) => [id, name]) : [];
   if (!relations.length && !available.length) return null;
   const rows = relations.map((relation) => {
     const row = element("div", "relation-fields");
+    const write = (attrs) => stageComponentProperty(owner, node.key, "relation", relation, attrs);
     const setRules = (rules) => {
-      prepareSet(relation.key, "sidePair", [...new Set(rules.filter(Boolean))].join(","));
-      renderInspector();
+      const sidePair = [...new Set(rules.filter(Boolean))].join(",");
+      write(sidePair ? { ...relation.attrs, sidePair } : null);
     };
     const label = t("Hedef", "Target");
-    row.append(choiceInput(label, targets, relation.attrs.target ?? "", (value) => prepareSet(relation.key, "target", value), null, canEdit));
+    const targetId = relation.attrs.target ?? "";
+    const target = targets.find(({ id }) => id === targetId);
+    const choices = availableRelationTargets(targets, relations, relation).map(({ id, name }) => [id, name]);
+    const targetField = choiceInput(label, choices, targetId, (value) => write({ ...relation.attrs, target: value }), null, canEdit);
+    const actions = element("div", "relation-target-actions");
+    if (canEdit && choices.length) {
+      const control = button(t("İlişki hedefini seç", "Select relation target"), () => {
+        const same = relationTargetPick?.owner === owner && relationTargetPick.relationKey === relation.key;
+        cancelRelationTargetPick();
+        if (same) { status(); return; }
+        if (current !== owner || activeKey !== node.key || busy || opening || !editable() || !isCanvasEdit() ||
+            canvasLiveView.followedCanvas()) return;
+        finishDrag(null, true, false);
+        if (polygonEdit) closePolygonEditor(false);
+        placementTool = undefined;
+        canvasTool = "select";
+        relationTargetPick = { owner, key: node.key, relationKey: relation.key, control };
+        control.setAttribute("aria-pressed", "true");
+        $("canvas-viewport").classList.add("is-picking-relation");
+        updateActions();
+        status(t("Yeni hedefi tuvalden veya hiyerarşiden seçin. İptal için Esc.", "Pick a new target on the canvas or in the hierarchy. Press Esc to cancel."));
+      }, "search", "icon");
+      const armed = relationTargetPick?.owner === owner && relationTargetPick.relationKey === relation.key;
+      control.setAttribute("aria-pressed", String(armed));
+      if (armed) relationTargetPick.control = control;
+      actions.append(control);
+    } else if (target) actions.append(button(t("İlişki hedefine git", "Go to relation target"), () => {
+      if (current === owner) selectHierarchyNode(target.key, false, { reveal: true });
+    }, "search", "icon"));
+    if (canEdit) actions.append(button(t("İlişkiyi sil", "Remove relation"), () => write(null), "delete", "icon"));
+    targetField.append(actions);
+    row.append(targetField);
     const rules = (relation.attrs.sidePair ?? "").split(",").filter(Boolean);
     rules.forEach((rule, index) => row.append(choiceInput(t("Bağlantı", "Relation"), relationRules, rule, (value) => {
       setRules(rules.map((entry, position) => position === index ? value : entry));
@@ -4031,15 +4211,13 @@ function relationsSection(node, root, canEdit) {
     return row;
   });
   if (available.length) rows.push(button(t("İlişki ekle", "Add relation"), () => {
-    const owner = current;
     const target = options(available, available[0][0]);
     const rules = node.key === "0" ? relationRules.filter(([rule]) => /^(?:width|height|[a-z]+ext)-/.test(rule)) : relationRules;
     const rule = options(rules, node.key === "0" ? "height-height" : "left-left");
     const title = t("İlişki ekle", "Add relation");
     const submit = button(title, () => {
       $("dialog").close();
-      if (current !== owner) return;
-      structural({ type: "insert", key: node.key, xml: xmlTag("relation", { target: target.value, sidePair: rule.value }) });
+      stageComponentProperty(owner, node.key, "relation", null, { target: target.value, sidePair: rule.value });
     }, "plus", "primary");
     dialog(title, [field(t("Hedef", "Target"), target), field(t("Bağlantı", "Relation"), rule), submit]);
   }, "plus", "quiet"));
@@ -4111,7 +4289,7 @@ function setInspectorSize(node, size, baseline, basePreview) {
     changed = prepareSet(key, attribute, value, undefined, false) || changed;
   }
   if (!changed) return false;
-  recordDraft(before);
+  recordDraft(before, { paintedResize: previewResult });
   renderInspector();
   if (axis !== undefined) $("inspector").querySelector(`[data-live-number="size"][data-number-axis="${axis}"]`)?.focus({ preventScroll: true });
   return true;
@@ -4124,7 +4302,7 @@ async function fitComponentContent(node) {
   try {
     const projected = await renderPreview({
       mount: element("div"), measureFrom: $("scene"), component, catalog, assetUrl,
-      loadComponent: (path) => loadComponent(path, owner.revision), onSelect: () => {},
+      loadComponent: previewComponentLoader(owner.revision), onSelect: () => {},
       options: { ...canvasLayoutOptions(component, true), device: undefined, safeArea: false, transition: undefined, measureFitSize: true },
     });
     if (current !== owner || renderId !== frame || activeKey !== node.key || !editable() || !isCanvasEdit()) return;
@@ -5532,7 +5710,7 @@ function captureComponentView() {
   const viewport = $("canvas-viewport");
   return {
     revision: current.revision, hash: current.hash, draft, inserts, draftUndo, draftRedo,
-    activeKey, selectedKeys, groupScope, collapsed, parentComponents, testValues, previewFit, zoom, objectViews,
+    activeKey, selectedKeys, groupScope, collapsed, parentComponents, testValues, previewFit, zoom, objectViews, visibilityByScope,
     canvasOffset: canvasPan.offset(), canvasScroll: [viewport.scrollLeft, viewport.scrollTop],
     pages: playSession?.pages ?? pages, controllerView, mode: playSession?.mode ?? $("canvas-mode").value,
     controllerChanges: !playSession && controllerChangeOwner === current ? controllerChanges.slice() : [],
@@ -5547,6 +5725,7 @@ function restoreComponentView(view) {
   controllerChangeOwner = current;
   controllerChanges = view.controllerChanges?.slice() ?? [];
   objectViews = view.objectViews ?? new Map();
+  visibilityByScope = view.visibilityByScope;
   const transition = view.transitionView;
   timeline = transition?.applied ? { name: transition.name, time: transition.time, ...(transition.reverse && { reverse: true }) } : undefined;
   $("node-search").value = view.search;
@@ -5571,7 +5750,91 @@ function restoreCanvasView({ canvasOffset, canvasScroll, transitionView }) {
   canvasPresence.position();
 }
 
-async function openComponent(path, { revision = historicalRevision ?? workspace?.revision, preserve = false, internal = false } = {}) {
+async function applyMatrixView(value, { internal = false } = {}) {
+  if (typeof value !== "string" || !value) return false;
+  let view;
+  try { view = JSON.parse(value); } catch { return false; }
+  const { controller, page, device, branch, scenario, target } = view ?? {};
+  if (![...$("device").options].some((option) => option.value === device) ||
+      ![...$("branch").options].some((option) => option.value === branch)) return false;
+  let scene;
+  const defaultView = controller === null && page === null;
+  if (scenario !== undefined) {
+    if (typeof scenario !== "string" || typeof target !== "string") return false;
+    const owner = current, project = workspace, request = openId;
+    const stillCurrent = () => owner === current && project === workspace && request === openId && (internal || !busy) && !youTrackProblem;
+    try {
+      const root = effectiveRoot();
+      const load = previewComponentLoader(owner.revision);
+      const source = catalog.revision === owner.revision ? catalog : await json(apiPath("/catalog", { rev: owner.revision }));
+      if (!stillCurrent()) return false;
+      const host = source.resources.find(({ path }) => path === owner.path);
+      const planner = createMatrixScenes(source, host?.packageName, branch,
+        (path) => path === owner.path ? { ...owner, root } : load(path));
+      if (planner?.host.path === owner.path) scene = await planner.scene(target, scenario);
+      if (!stillCurrent()) return false;
+      if (scene?.editorView.scenario !== scenario) throw new Error(t("Senaryo bu sürümde bulunamadı.", "This scenario was not found in the current revision."));
+    } catch (error) {
+      if (stillCurrent()) status(error.message, true);
+      return false;
+    }
+  } else if (!defaultView) {
+    if (typeof controller !== "string" || !controller || typeof page !== "string") return false;
+    const node = effectiveRoot().children.find(({ tag, attrs }) => tag === "controller" && attrs.name === controller);
+    if (!readController(node).pages.some(({ id }) => id === page)) return false;
+  }
+
+  if (canvasLiveView.followedCanvas()) canvasLiveView.showOwn();
+  finishDrag(null, true, false);
+  stopPlay();
+  pauseTimeline({ clearPreview: true, reset: true });
+  $("canvas-mode").value = editable() ? "edit" : "preview";
+  $("device").value = device;
+  $("branch").value = branch;
+  safeArea = { ...safeArea, mode: "device", orientation: "", show: true };
+  pages = new Map();
+  controllerChanges = [];
+  controllerView = {};
+  previewInteractions.clear();
+  if (scene || visibilityByScope) {
+    const views = new Map(scene?.options.objectVisibility);
+    for (const [id, { locked }] of objectViews) if (locked !== undefined) views.set(id, { ...views.get(id), locked });
+    objectViews = views;
+  }
+  visibilityByScope = scene && new Map([...scene.options.visibilityByScope].filter(([scope]) => scope !== "root"));
+  if (scene) {
+    for (const [name, id] of scene.options.pages) selectControllerPage(name, id);
+    for (const [name, selection, button, scope] of scene.options.controllerSteps) selectControllerPage(name, selection.value, button, scope);
+    activeKey = scene.targetKey ?? "0";
+    selectedKeys = new Set([activeKey]);
+    status(scene.name);
+  } else if (!defaultView) selectControllerPage(controller, page);
+  stripMode = "";
+  $("preview-strip").hidden = true;
+  groupScope = undefined;
+  previewFit = true;
+  canvasPan.reset();
+  return true;
+}
+
+async function openCurrentMatrixView(matrixView) {
+  const owner = current;
+  const request = ++openId;
+  const finishingNumber = finishNumberEdit(true, false);
+  if (finishingNumber?.then) await finishingNumber;
+  if (request !== openId || owner !== current || busy || opening || youTrackProblem) return;
+  if (!await applyMatrixView(matrixView) || request !== openId || owner !== current || busy || opening || youTrackProblem) return;
+  updateBackLink();
+  updateDeviceArrows();
+  updateWorkspaceLinks();
+  renderLibrary(true);
+  renderTree();
+  renderInspector();
+  updateActions();
+  await drawPreview();
+}
+
+async function openComponent(path, { revision = historicalRevision ?? workspace?.revision, preserve = false, internal = false, matrixView } = {}) {
   if (!workspace || !path || !internal && (busy || opening)) return false;
   const request = ++openId;
   const oldPath = current?.path;
@@ -5613,6 +5876,7 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
       controllerView = {};
       previewInteractions.clear();
       objectViews = new Map();
+      visibilityByScope = undefined;
       testValues = {};
       parentComponents = [];
       $("node-search").value = "";
@@ -5639,6 +5903,9 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
       }
       if (savedView) restoreComponentView(savedView);
     }
+    if (oldPath !== path) status();
+    const matrixApplied = !preserve && matrixView && await applyMatrixView(matrixView, { internal });
+    if (request !== openId) return false;
     if (groupScope && !buildCanvasGroups(current.root, groupScope).group) groupScope = undefined;
     if (!findNode(current.root, activeKey)) activeKey = "0";
     selectedKeys = new Set([...selectedKeys].filter((key) => findNode(current.root, key)));
@@ -5656,9 +5923,8 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
     renderComponentTabs();
     updateActions();
     renderStates();
-    if (oldPath !== path) status();
     // The saved scroll range is available once the component is drawn at its saved zoom.
-    if (await drawPreview() && request === openId && current === snapshot && savedView) restoreCanvasView(savedView);
+    if (await drawPreview() && request === openId && current === snapshot && savedView && !matrixApplied) restoreCanvasView(savedView);
     void canvasNotes.refresh();
     return request === openId;
   } catch (error) {
@@ -5694,6 +5960,7 @@ function storeComponentView(view) {
   const pack = (state) => ({ draft: [...state.draft], inserts: [...state.inserts] });
   return { ...view, ...pack(view), draftUndo: view.draftUndo.map(pack), draftRedo: view.draftRedo.map(pack),
     selectedKeys: [...view.selectedKeys], collapsed: [...view.collapsed], objectViews: [...view.objectViews],
+    visibilityByScope: view.visibilityByScope && Array.from(view.visibilityByScope, ([scope, items]) => [scope, [...items]]),
     pages: [...view.pages], controllerView: storeEditorControllerView(view.controllerView, view.pages) };
 }
 
@@ -5703,6 +5970,7 @@ function readComponentView(view) {
   const pages = new Map(pageEntries);
   return { ...view, ...unpack(view), draftUndo: view.draftUndo.map(unpack), draftRedo: view.draftRedo.map(unpack),
     selectedKeys: new Set(view.selectedKeys), collapsed: new Set(view.collapsed), objectViews: new Map(view.objectViews),
+    visibilityByScope: view.visibilityByScope && new Map(view.visibilityByScope.map(([scope, items]) => [scope, new Map(items)])),
     pages, controllerView: readEditorControllerView(view.controllerView, pages) };
 }
 
@@ -5712,7 +5980,7 @@ function switchLanguage(next) {
     reloadLanguage(next, { workspace: workspace?.id, path: null, rev: null, resume: null });
     return;
   }
-  const token = crypto.randomUUID();
+  const token = browserUUID();
   try {
     sessionStorage.setItem(languageResumeKey, JSON.stringify({
       token, subject: youTrackSubject, workspace: workspace.id, path: current.path, active: storeComponentView(captureComponentView()),
@@ -5793,6 +6061,7 @@ async function restoreLanguageView(view) {
 
 function updateWorkspaceLinks() {
   const address = new URL(location.href);
+  if (address.searchParams.has("matrixView")) address.searchParams.delete("matrixView");
   for (const [key, value] of Object.entries({ workspace: workspace?.id, path: current?.path, rev: workspace && historicalRevision })) {
     if (value == null) {
       if (address.searchParams.has(key)) address.searchParams.delete(key);
@@ -5811,15 +6080,21 @@ function updateWorkspaceLinks() {
     if (value) query.set(key, value);
   }
   $("screen-board").href = "fairy-board.html?" + query;
+  if (current?.path) query.set("component", current.path);
+  if ($("device").value) query.set("device", $("device").value);
+  $("controller-matrix").href = "fairy-matrix.html?" + query;
 }
 
-async function openWorkspace(project, requestedPath, requestedRevision, pendingCatalog) {
+async function openWorkspace(project, requestedPath, requestedRevision, pendingCatalog, matrixView) {
   if (!permitLeave()) return;
   setBusy(true);
   try {
     if (youTrackSession && project.role) role = project.role === "editor" ? "editor" : "viewer";
     workspace = project;
     current = undefined;
+    ++openId;
+    ++renderId;
+    cancelPreviewRender($("scene"));
     openComponents.clear();
     historicalRevision = Number.isSafeInteger(requestedRevision) && requestedRevision > 0 && requestedRevision < project.revision ? requestedRevision : null;
     parentComponents = [];
@@ -5847,7 +6122,7 @@ async function openWorkspace(project, requestedPath, requestedRevision, pendingC
     $("landing").hidden = true;
     $("workspace").hidden = false;
     canvasPresence.refresh();
-    for (const id of ["revision", "versions", "settings", "save", "download", "screen-board"]) $(id).hidden = false;
+    for (const id of ["revision", "versions", "settings", "save", "download", "screen-board", "controller-matrix", "workspace-branches"]) $(id).hidden = false;
     showWorkspaceControls();
     const trunk = catalog.resources.filter((resource) => resource.kind === "component" && !resource.branch);
     const linked = catalog.resources.find((resource) => resource.kind === "component" && resource.path === requestedPath);
@@ -5858,6 +6133,7 @@ async function openWorkspace(project, requestedPath, requestedRevision, pendingC
     if (entry) await openComponent(entry.path, {
       internal: true,
       revision: savedDraft && entry.path === requestedPath ? languageView.active.revision : undefined,
+      matrixView: linked && !languageView ? matrixView : undefined,
     });
     else { updateWorkspaceLinks(); renderComponentTabs(); }
     status(t("Revizyon ", "Revision ") + (historicalRevision ?? workspace.revision) + t(" açıldı.", " opened."));
@@ -5874,6 +6150,91 @@ function showStartError(error) {
 
 function showWorkspaceControls() {
   for (const id of ["save", "add-node", "new-component", "move-tool"]) $(id).hidden = role === "viewer";
+  paintWorkspaceView();
+}
+
+function paintWorkspaceView() {
+  const control = $("workspace-view");
+  control.hidden = !workspace || !(workspace.canManageView || workspace.sourceWorkspaceId);
+  if (control.hidden) return;
+  const visible = workspace.teamVisible !== false;
+  const label = visible ? t("Ekip görünümü açık", "Team View is on") : t("Ekip görünümü kapalı", "Team View is off");
+  if (control.title !== label) {
+    control.title = label;
+    control.setAttribute("aria-label", label);
+    control.setAttribute("aria-pressed", String(visible));
+    control.replaceChildren(icon(visible ? "eye" : "hidden"));
+  }
+}
+
+function syncWorkspaceView(project) {
+  if (!project || workspace?.id !== project.id) return;
+  const changed = (workspace.teamVisible !== false) !== (project.teamVisible !== false);
+  workspace.teamVisible = project.teamVisible;
+  workspace.canManageView = project.canManageView;
+  paintWorkspaceView();
+  if (changed) {
+    canvasPresence.refresh();
+    if (project.teamVisible !== false) {
+      if (current && [...openComponents.values()].some(tabHasDraft)) void drawPreview();
+      else queueLiveCanvas();
+    }
+  }
+}
+
+function workspaceSummary(project) {
+  return [t("Revizyon ", "Revision ") + project.revision,
+    project.creatorName, project.teamVisible === false ? t("Ekip görünümü kapalı", "Team View off") : null].filter(Boolean).join(" · ");
+}
+
+async function showWorkspaceBranches() {
+  const owner = workspace;
+  if (!owner) return;
+  try {
+    const { workspaces } = await json(workspacesUrl(owner.id));
+    if (workspace !== owner) return;
+    const byId = new Map(workspaces.map((item) => [item.id, item]));
+    const family = (project) => {
+      while (byId.has(project.sourceWorkspaceId)) project = byId.get(project.sourceWorkspaceId);
+      return project.id;
+    };
+    const root = family(owner);
+    const list = element("div", "property-stack");
+    for (const branch of workspaces.filter((project) => family(project) === root)) {
+      const item = button([branch.name, workspaceSummary(branch)].join(" · "), () => {
+        if (workspace !== owner || branch.id === owner.id) return;
+        $("dialog").close();
+        void openWorkspace(branch, current?.path);
+      }, "folder", "quiet");
+      item.disabled = branch.id === owner.id;
+      list.append(item);
+    }
+    const content = [list];
+    if (role !== "viewer") {
+      const revision = historicalRevision ?? owner.revision;
+      const form = element("form", "property-stack");
+      const name = element("input");
+      name.required = true;
+      name.maxLength = 120;
+      const create = element("button", "button primary", t(`R${revision} kopyasını oluştur`, `Create copy of R${revision}`));
+      create.type = "submit";
+      const feedback = element("p", "muted");
+      feedback.setAttribute("role", "status");
+      form.append(field(t("Dal adı", "Branch name"), name), create, feedback);
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (workspace !== owner || create.disabled || !name.value.trim()) return;
+        create.disabled = true;
+        try {
+          await json(apiPath("/copy"), { name: name.value.trim(), revision });
+          if (workspace === owner && form.isConnected) await showWorkspaceBranches();
+        } catch (error) { feedback.textContent = error.message; }
+        finally { create.disabled = false; }
+      });
+      content.push(form);
+    }
+    dialog(t("Çalışma dalları", "Workspace branches"), content);
+  } catch (error) { status(error.message, true); }
 }
 
 function rememberYouTrackSession(session) {
@@ -5888,24 +6249,35 @@ function rememberYouTrackSession(session) {
 
 const workspacesUrl = (id) => "/api/workspaces" + (id ? "?" + new URLSearchParams({ workspace: id }) : "");
 
+let reconnectYouTrackQueued = false;
 async function reconnectYouTrack() {
+  if (!youTrackProblem || document.hidden) return;
   const button = $("youtrack-reconnect");
-  if (!youTrackProblem || button.disabled) return;
+  if (button.disabled) {
+    reconnectYouTrackQueued = true;
+    return;
+  }
   button.disabled = true;
   const feedback = $("youtrack-session-status");
   feedback.textContent = t("YouTrack oturumu doğrulanıyor…", "Checking your YouTrack session…");
   feedback.hidden = false;
-  const id = workspace?.id ?? actors.get("workspace");
+  const workspaceId = workspace?.id;
+  const id = workspaceId ?? actors.get("workspace");
+  const expectedSubject = youTrackSubject;
+  const generation = youTrackGeneration;
   try {
     const response = await api(workspacesUrl(id), { checkYouTrack: true, signal: AbortSignal.timeout(5000) });
     const data = await response.json();
+    if (workspace?.id !== workspaceId || youTrackGeneration !== generation || youTrackSubject !== expectedSubject) return;
     const { youTrack, workspaces } = data;
-    if (!youTrack?.subject || youTrackSubject && youTrack.subject !== youTrackSubject) {
+    if (!matchesYouTrackSubject(youTrack, expectedSubject, id)) {
       throw new Error(t("Devam etmek için Atölye’yi önceki YouTrack hesabınızla açın.", "Open Atölye with your previous YouTrack account to continue."));
     }
     const project = workspaces.find((item) => item.id === id);
     if (id && !project) throw new Error(t("Bu çalışma alanına erişilemiyor.", "This workspace is unavailable."));
     const previousRole = role;
+    const followTarget = youTrackFollowTarget;
+    youTrackFollowTarget = undefined;
     rememberYouTrackSession(youTrack);
     youTrackProblem = undefined;
     youTrackGeneration++;
@@ -5918,6 +6290,7 @@ async function reconnectYouTrack() {
       return;
     }
     workspace.role = role;
+    syncWorkspaceView(project);
     if (role !== previousRole) {
       showWorkspaceControls();
       renderTree();
@@ -5925,14 +6298,22 @@ async function reconnectYouTrack() {
       renderInspector();
     }
     canvasPresence.refresh();
+    canvasLiveView.restoreFollow(followTarget);
     queueLiveCanvas();
     void canvasNotes.refresh();
-    void refreshTeamRevision(project.revision);
     status(t("YouTrack oturumu yeniden bağlandı.", "YouTrack session reconnected."));
+    teamRevisionNotice = undefined;
+    void refreshTeamRevision(project.revision);
   } catch (error) {
     if (youTrackProblem) feedback.textContent = error.message || t("YouTrack oturumu doğrulanamadı.", "Could not verify your YouTrack session.");
     else status(error.message, true);
-  } finally { button.disabled = false; }
+  } finally {
+    button.disabled = false;
+    if (reconnectYouTrackQueued) {
+      reconnectYouTrackQueued = false;
+      void reconnectYouTrack();
+    }
+  }
 }
 
 async function listWorkspaces(fromUrl = false, recovered) {
@@ -5953,7 +6334,7 @@ async function listWorkspaces(fromUrl = false, recovered) {
     nativePublish = Boolean(data.nativePublish);
     nativeLua = Boolean(data.nativeLua);
     nativeColorSpace = data.nativeColorSpace;
-    const cards = data.workspaces.map((project) => projectCard(project.name, t("Revizyon ", "Revision ") + project.revision, () => openWorkspace(project)));
+    const cards = data.workspaces.map((project) => projectCard(project.name, workspaceSummary(project), () => openWorkspace(project)));
     if (canImport && data.preset && !data.preset.imported && !data.workspaces.some((project) => project.name === data.preset.name)) {
       cards.unshift(projectCard(data.preset.name, t("FairyGUI kaynağını içe aktar", "Import FairyGUI source"), importPreset));
     }
@@ -5963,7 +6344,7 @@ async function listWorkspaces(fromUrl = false, recovered) {
     $("project-cards").replaceChildren(...cards);
     if (fromUrl) {
       const linked = data.workspaces.find((project) => project.id === requested);
-      if (linked) await openWorkspace(linked, actors.get("path"), revision, pendingCatalog);
+      if (linked) await openWorkspace(linked, actors.get("path"), revision, pendingCatalog, actors.get("matrixView"));
     }
     return data;
   } catch (error) { showStartError(error); }
@@ -6121,7 +6502,7 @@ async function applyEdits(path, hash, operations, message, revision = current?.r
     const plan = () => referenceChanges.length ? controllerSaveRequest(edited, message, referenceChanges) :
       { baseRevision: revision, message, files: [edited] };
     const prepare = async () => {
-      retrySave = { signature, mutationId: crypto.randomUUID(), request: await plan() };
+      retrySave = { signature, mutationId: browserUUID(), request: await plan() };
     };
     if (retrySave?.signature !== signature) await prepare();
     const send = () => json(apiPath("/edits"), { ...retrySave.request, mutationId: retrySave.mutationId });
@@ -6252,7 +6633,7 @@ async function replay(redoing) {
       baseRevision,
       ...(entry.linkedPrimary && { requireCurrentBase: true }),
       sourceRevision: redoing ? entry.after : entry.before,
-      mutationId: crypto.randomUUID(),
+      mutationId: browserUUID(),
       message: redoing ? t("Yinele", "Redo") : t("Geri al", "Undo"),
       files: entry.files.map((file) => ({ path: file.path, hash: redoing ? file.beforeHash : file.afterHash })),
     });
@@ -6532,7 +6913,7 @@ function canvasGroupLayer(art, layer, groups) {
 function canvasLayersAt(event, art, groups) {
   const hits = document.elementsFromPoint(event.clientX, event.clientY);
   const layers = hits.map((hit) => hit.closest("[data-fairy-key]")).filter((layer) => layer && art.contains(layer));
-  return [...new Set(layers.map((layer) => canvasGroupLayer(art, layer, groups)).filter(Boolean))];
+  return [...new Set(groups ? layers.map((layer) => canvasGroupLayer(art, layer, groups)).filter(Boolean) : layers)];
 }
 
 function toolPoint(event, layer) {
@@ -6694,9 +7075,45 @@ async function projectResize(state, geometry, paint = false) {
   if (!resizeIsCurrent(state)) return null;
   const locked = (node) => objectLocked(node.attrs.id);
   const draft = resizeEdits(state, geometry, locked);
+  const input = { fixed: geometry.fixed, edits: JSON.stringify(draft.changes.map(({ key, attribute }) =>
+    [key, attribute, findNode(draft.root, key)?.attrs[attribute]])) };
+  const previous = state.paintedInput;
+  if (state.painted && state.painted === previewResult && !previewRendering && state.paintedProjection &&
+      previous?.edits === input.edits && input.fixed.every((axis, index) => axis === previous.fixed[index])) {
+    // Pointer samples can differ while resolving to the same FairyGUI XML size and anchor.
+    const projection = { ...state.paintedProjection, geometry };
+    state.projection = state.paintedProjection = projection;
+    if (paint) paintResizePreview(state, state.painted, input);
+    return projection;
+  }
   if (paint) {
+    const { item, preview } = state;
+    const size = draft.changes.length === 1 && draft.changes[0];
+    const authoredSize = size?.key === item.key && size.attribute === "size" && findNode(draft.root, item.key)?.attrs.size;
+    if (!state.anchorPredictionFailed && authoredSize && item.tag !== "group" &&
+        item.editTransform.pivot === undefined && !item.measureResponsive && geometry.origin.some(Boolean)) {
+      const [width, height] = authoredSize.split(",").map(Number);
+      const estimate = { ...item, bounds: { ...item.bounds, width, height } };
+      const anticipated = alignResize(state, draft, { ...preview,
+        elements: preview.elements.map((element) => element.key === item.key ? estimate : element),
+      }, locked);
+      if (anticipated && anticipated !== draft) {
+        const painted = await drawPreview({ resizing: { state, input, root: anticipated.root, approveLayout(projected) {
+          const after = projected.elements.find(({ key }) => key === item.key);
+          if (drag !== state || !resizeIsCurrent(state) || !after?.editTransform ||
+              after.bounds.width !== width || after.bounds.height !== height ||
+              !resizeAnchorDelta(item, after, geometry.fixed).every((delta) => Math.abs(delta) < .005)) return false;
+          state.projection = anticipated;
+          return true;
+        } } });
+        if (painted) return anticipated;
+        if (drag !== state) return null;
+        // Retry from the unshifted draft so a failed prediction cannot influence the committed coordinates.
+        state.anchorPredictionFailed = true;
+      }
+    }
     let projection;
-    await drawPreview({ resizing: { state, root: draft.root, approveLayout(projected) {
+    await drawPreview({ resizing: { state, input, root: draft.root, approveLayout(projected) {
       if (drag !== state) return false;
       projection = draft.changes.length ? alignResize(state, draft, projected, locked) : draft;
       if (projection) state.projection = projection;
@@ -6704,7 +7121,7 @@ async function projectResize(state, geometry, paint = false) {
       return projection === draft;
     } } });
     if (projection && projection !== draft && drag === state) {
-      await drawPreview({ resizing: { state, root: projection.root } });
+      await drawPreview({ resizing: { state, input, root: projection.root } });
     }
     return projection;
   }
@@ -6714,22 +7131,25 @@ async function projectResize(state, geometry, paint = false) {
   // Measure the resized pivot and relations before aligning the stationary handle.
   const projected = await renderPreview({
     mount: state.measure, measureFrom: $("scene"), component, catalog, assetUrl,
-    loadComponent: (path) => loadComponent(path, owner.revision), onSelect: () => {}, options: state.layout,
+    loadComponent: previewComponentLoader(owner.revision), onSelect: () => {}, options: state.layout,
   });
   return alignResize(state, draft, projected, locked);
 }
 
-function paintResizePreview(state, preview) {
+function paintResizePreview(state, preview, input) {
+  const redraw = state.painted !== preview;
   state.painted = preview;
   state.paintedProjection = state.projection;
+  state.paintedInput = input;
   const art = $("scene").querySelector(":scope > svg");
   const resized = preview.elements.find(({ key }) => key === state.item.key);
   if (art && drag === state) {
-    art.append(state.layer);
+    if (redraw) art.append(state.layer);
     if (resized?.editTransform && state.geometry === state.projection?.geometry) {
       renderResizeHandles(state.layer, resized.editTransform.matrix, [resized.bounds.width, resized.bounds.height]);
     } else renderResizeHandles(state.layer, state.item.editTransform.matrix, state.geometry.extent, state.geometry.origin);
   }
+  if (!redraw) return;
   applyZoom();
   restoreCanvasOrigin(state.viewOrigin);
   updateInspectorDetails();
@@ -6941,8 +7361,10 @@ function applyDragMove(state, finishing = false) {
   const point = toolPoint(event, state.layer);
   if (!point) return;
   const offset = [point.x - state.start.x, point.y - state.start.y];
-  const enabled = state.geometry && !event.altKey && $("alignment-guides").getAttribute("aria-pressed") === "true";
-  const aligned = enabled ? alignmentGuides(state.geometry.bounds, offset, state.geometry.targets, 6 / zoom) : { offset, lines: [] };
+  const geometry = state.geometry;
+  const enabled = geometry && !event.altKey && $("alignment-guides").getAttribute("aria-pressed") === "true";
+  if (enabled) geometry.snap ??= createAlignmentGuides(geometry.bounds, geometry.targets);
+  const aligned = enabled ? geometry.snap(offset, 6 / zoom) : { offset, lines: [] };
   state.offset = aligned.offset;
   for (const [index, coordinates] of aligned.lines.entries()) {
     let line = state.guideLayer.children[index];
@@ -6955,11 +7377,13 @@ function applyDragMove(state, finishing = false) {
   }
   while (state.guideLayer.childElementCount > aligned.lines.length) state.guideLayer.lastElementChild.remove();
   for (const [group, transform] of state.groups) group.setAttribute("transform", "translate(" + state.offset.join(" ") + ") " + transform);
+  canvasNotes.position();
   shareGesture({ keys: [...state.groups.keys()].map(({ dataset }) => dataset.fairyKey), offset: state.offset });
 }
 
 function restoreMovedLayers(state) {
   for (const [group, transform] of state.groups) if (group.isConnected) group.setAttribute("transform", transform);
+  canvasNotes.position();
   paintResizeHandles();
 }
 
@@ -6996,7 +7420,7 @@ async function commitMove(state) {
           const component = { ...owner, root: edits.length ? effectiveRoot(false, edits) : root };
           const projected = await renderPreview({
             mount, measureFrom: $("scene"), component, catalog, assetUrl, options, onSelect: () => {},
-            loadComponent: (path) => loadComponent(path, owner.revision),
+            loadComponent: previewComponentLoader(owner.revision),
           });
           if (!valid()) return null;
           const points = new Map(projected.elements.map(({ key, bounds }) => [key, [bounds.x, bounds.y]]));
@@ -7068,7 +7492,7 @@ function finishDrag(event, cancel = false, redraw = true) {
   void commitMove(state);
 }
 
-const newNodeId = () => "n_" + crypto.randomUUID().replaceAll("-", "").slice(0, 10);
+const newNodeId = () => "n_" + browserUUID().replaceAll("-", "").slice(0, 10);
 
 function newDefinition(type, title) {
   const buttonType = ["Common", "Check", "Radio"].includes(type);
@@ -7113,10 +7537,10 @@ function showNewComponent() {
       if (!resources) throw new Error(t("Paketin kaynak kaydı bulunamadı.", "Could not find the package resource registry."));
       const file = label + ".xml";
       const path = pkg.path.slice(0, pkg.path.lastIndexOf("/") + 1) + file;
-      const id = crypto.randomUUID().replaceAll("-", "").slice(0, 8);
+      const id = browserUUID().replaceAll("-", "").slice(0, 8);
       const result = await json(apiPath("/edits"), {
         baseRevision: revision,
-        mutationId: crypto.randomUUID(),
+        mutationId: browserUUID(),
         message: t("Bileşen oluştur · ", "Create component · ") + label,
         files: [
           { path, hash: null, operations: [{ type: "create-xml", text: newDefinition(type.value, label) }] },
@@ -7352,7 +7776,7 @@ async function openControllerPanel(key, proposedName) {
   let name = proposedName || "controller";
   for (let number = 2; controllers.some((entry) => entry.attrs.name === name); number++) name = (proposedName || "controller") + number;
   const model = key ? controllers.find((entry) => entry.key === key) : {
-    key: "0:controller-" + crypto.randomUUID(), attrs: { name }, pages: [{ id: "0", name: t("Sayfa 1", "Page 1"), remark: "" }],
+    key: "0:controller-" + browserUUID(), attrs: { name }, pages: [{ id: "0", name: t("Sayfa 1", "Page 1"), remark: "" }],
     actions: [], selectedId: "0",
   };
   if (!model) return;
@@ -7468,7 +7892,7 @@ function renderStates(root = current && effectiveRoot()) {
     previewInteractions.clear();
     if (playSession) {
       stopPreviewSounds();
-      playSession = { ...playSession, token: crypto.randomUUID(), events: [], controllerView: undefined };
+      playSession = { ...playSession, token: browserUUID(), events: [], controllerView: undefined };
     }
     void drawPreview();
   }, "undo", "quiet"));
@@ -7751,11 +8175,24 @@ if (role === "viewer") {
   $("import-resource").hidden = true;
 }
 $("dialog-close").addEventListener("click", () => $("dialog").close());
+$("workspace-branches").addEventListener("click", showWorkspaceBranches);
+$("workspace-view").addEventListener("click", async () => {
+  const owner = workspace;
+  const control = $("workspace-view");
+  if (!owner?.canManageView || control.disabled) return;
+  control.disabled = true;
+  try {
+    const project = await json(apiPath("/view"), { teamVisible: owner.teamVisible === false });
+    if (workspace === owner) syncWorkspaceView(project);
+  } catch (error) { if (workspace === owner) status(error.message, true); }
+  finally { updateActions(); }
+});
 $("projects").addEventListener("click", () => {
   if (!permitLeave()) return;
   stopPlay();
   pauseTimeline({ clearPreview: true, reset: true });
   workspace = undefined; current = undefined; clearDraft(); openComponents.clear(); ++openId; ++renderId;
+  cancelPreviewRender($("scene"));
   updateWorkspaceLinks();
   renderComponentTabs();
   renderStates();
@@ -7763,7 +8200,7 @@ $("projects").addEventListener("click", () => {
   canvasPresence.refresh();
   $("landing").hidden = false;
   $("project-name").textContent = "FairyGUI";
-  for (const id of ["revision", "versions", "settings", "save", "download", "screen-board"]) $(id).hidden = true;
+  for (const id of ["revision", "versions", "settings", "save", "download", "screen-board", "controller-matrix", "workspace-branches", "workspace-view"]) $(id).hidden = true;
   listWorkspaces();
 });
 $("import-folder").addEventListener("click", () => $("folder-input").click());
@@ -7797,6 +8234,7 @@ $("library-view").addEventListener("change", () => {
 });
 $("device").addEventListener("change", () => {
   updateDeviceArrows();
+  updateWorkspaceLinks();
   const viewCenter = preserveCanvasZoom();
   if (stripMode === "safe") showStrip("safe", { refresh: true, viewCenter });
   else drawPreview({ viewCenter });
@@ -7849,6 +8287,16 @@ let doubleClickSelection;
 $("canvas-viewport").addEventListener("click", (event) => {
   if (event.detail < 2) doubleClickSelection = undefined;
   if (event.target.closest(".canvas-note-marker")) return;
+  if (relationTargetPick && !handToolActive() && event.button === 0) {
+    const art = $("scene").querySelector(":scope > svg");
+    if (!art?.contains(event.target)) return;
+    const keys = canvasLayersAt(event, art).filter((layer) => !layer.hasAttribute("data-fairy-alpha-zero"))
+      .map((layer) => layer.dataset.fairyKey);
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    pickRelationTarget(keys.length ? keys : ["0"]);
+    return;
+  }
   if (skipCanvasClick && event.detail) {
     skipCanvasClick = false;
     event.preventDefault();
@@ -7923,6 +8371,13 @@ $("canvas-viewport").addEventListener("dblclick", (event) => {
 const sharedViewHasFocus = (event) => canvasLiveView.followedCanvas() &&
   event.target?.closest?.("[data-fairy-live-panel], .fairy-live-stage, .fairy-live-select-popup");
 window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && relationTargetPick) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    cancelRelationTargetPick();
+    status();
+    return;
+  }
   if (sharedViewHasFocus(event) || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey ||
       !current || opening || document.querySelector("dialog[open]") ||
       event.target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
@@ -8011,6 +8466,7 @@ $("component-back").addEventListener("click", async () => {
   selectHierarchyNode(parent.key);
 });
 $("canvas-mode").addEventListener("change", () => {
+  if (canvasLiveView.followedCanvas()) return;
   finishNumberEdit(false, false);
   pauseTimeline({ clearPreview: true });
   if (playSession) {
@@ -8024,7 +8480,7 @@ $("canvas-mode").addEventListener("change", () => {
   drawPreview();
 });
 $("play-mode").addEventListener("click", async () => {
-  if (!current || busy || opening || playStartRequest === openId) return;
+  if (canvasLiveView.followedCanvas() || !current || busy || opening || playStartRequest === openId) return;
   pauseTimeline({ clearPreview: true });
   if (playSession) stopPlay();
   else {
@@ -8042,7 +8498,7 @@ $("play-mode").addEventListener("click", async () => {
         const painted = await drawPreview();
         if (!canStart() || (!painted && !previewRendering && controllerChanges.length)) return;
       }
-      playSession = { mode: $("canvas-mode").value, pages, controllerView, token: crypto.randomUUID(), events: [], sounds: new Set() };
+      playSession = { mode: $("canvas-mode").value, pages, controllerView, token: browserUUID(), events: [], sounds: new Set() };
     } finally {
       if (playStartRequest === request) playStartRequest = undefined;
     }
@@ -8087,6 +8543,9 @@ $("alignment-guides").addEventListener("click", (event) => {
 for (const [type, action] of [["pointerdown", startDrag], ["pointermove", moveDrag], ["pointerup", finishDrag], ["pointercancel", (event) => finishDrag(event, true)], ["lostpointercapture", (event) => finishDrag(event, true)]]) {
   $("canvas-viewport").addEventListener(type, action);
 }
+$("canvas-viewport").addEventListener("pointerdown", (event) => {
+  if (relationTargetPick && !handToolActive() && event.button === 0) event.stopImmediatePropagation();
+}, true);
 $("canvas-viewport").addEventListener("pointerdown", startPolygonDrag, true);
 $("canvas-viewport").addEventListener("pointermove", movePolygonDrag, true);
 $("canvas-viewport").addEventListener("pointerup", finishPolygonDrag, true);
@@ -8140,7 +8599,7 @@ function updatePanelToggles() {
     const presented = workspacePanel.getAttribute("data-fairy-layout-" + side);
     const open = presented === null ? (collapsedPanels.matches
       ? workspacePanel.classList.contains("show-" + side) : !workspacePanel.classList.contains("hide-" + side)) : presented === "open";
-    $(toggle).disabled = presented !== null;
+    $(toggle).disabled = false;
     $(toggle).setAttribute("aria-expanded", open);
   }
 }
@@ -8186,6 +8645,12 @@ function attachPanelResize(grip, target, { axis, direction = 1, limits, apply })
 }
 for (const { side, toggle, edge, panel, opposite, direction, fraction } of panelSettings) {
   $(toggle).addEventListener("click", () => {
+    const presented = workspacePanel.getAttribute("data-fairy-layout-" + side);
+    if (presented !== null && livePanels.setPanelOpen(side, presented !== "open")) {
+      updatePanelToggles();
+      canvasPresence.position();
+      return;
+    }
     if (collapsedPanels.matches) {
       const open = !workspacePanel.classList.contains("show-" + side);
       workspacePanel.classList.remove("show-library", "show-inspector");
@@ -8216,11 +8681,13 @@ collapsedPanels.addEventListener("change", updatePanelToggles);
 updatePanelToggles();
 window.addEventListener("atolye:open-component", (event) => {
   const request = event.detail;
-  if (!workspace || request?.workspace !== workspace.id || request.revision !== historicalRevision || busy || opening) return;
-  const { path } = request;
+  if (!workspace || request?.workspace !== workspace.id || request.revision !== historicalRevision || busy || opening ||
+      youTrackProblem || youTrackSession && request.subject !== youTrackSubject) return;
+  const { path, matrixView } = request;
   if (path && !catalog.resources.some((resource) => resource.kind === "component" && resource.path === path)) return;
   event.preventDefault();
-  if (path && path !== current?.path) void openComponent(path);
+  if (path && path !== current?.path) void openComponent(path, { matrixView });
+  else if (path && matrixView) void openCurrentMatrixView(matrixView);
 });
 window.addEventListener("beforeunload", (event) => {
   if (hasOpenDrafts() && !languageSwitching) { event.preventDefault(); event.returnValue = ""; }
@@ -8303,11 +8770,18 @@ window.setInterval(async () => {
   }
   try {
     const { workspaces } = await json(workspacesUrl(id));
-    if (workspace?.id === id) void refreshTeamRevision(workspaces.find((item) => item.id === id)?.revision);
+    if (workspace?.id === id) {
+      const project = workspaces.find((item) => item.id === id);
+      syncWorkspaceView(project);
+      void refreshTeamRevision(project?.revision);
+    }
   } catch { if (!youTrackProblem && workspace?.id === id) status(t("Ortak servis şu anda yanıt vermiyor.", "The shared service is not responding."), true); }
 }, 4500);
 
 $("youtrack-reconnect").addEventListener("click", reconnectYouTrack);
 window.addEventListener("focus", reconnectYouTrack);
+window.addEventListener("online", reconnectYouTrack);
+window.addEventListener("pageshow", reconnectYouTrack);
+document.addEventListener("visibilitychange", reconnectYouTrack);
 initLanguage(switchLanguage);
 listWorkspaces(true);

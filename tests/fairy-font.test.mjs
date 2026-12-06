@@ -737,6 +737,19 @@ test("ordinary Edit text paints a shared FreeType tile with exact coverage and p
   assert.ok(unspecified.copies[0].getAttribute("filter"), "An empty authored color uses the default black tint");
   assert.equal(fixture.tiles.length, 1);
   assert.equal(fixture.fetches, 1);
+
+  const { rendered, sample } = await fixture.renderDocument(`<component size="150,80"><displayList>
+    <text id="caption" font="ui://fixture1font" fontSize="24" ubb="true" text="[color=#ff0000,#0000ff]AAA[/color]"/>
+  </displayList></component>`);
+  assert.equal(sample.elements[0].bounds.width, frame.width);
+  assert.equal(rendered.filter((node) => node.tag === "g" && node.hasAttribute("data-fairy-text-gradient")).length, 3);
+  const masks = rendered.filter((node) => node.tag === "mask" && node.getAttribute("mask-type") === "alpha");
+  assert.equal(masks.length, 3);
+  assert.equal(new Set(masks.map(({ children }) => children[0].getAttribute("href"))).size, 1);
+  assert.equal(fixture.tiles.length, 2, "the glyph coverage and gradient are each rasterized once");
+  const gradient = fixture.tiles[1];
+  assert.deepEqual(Array.from(gradient.data.slice(0, 4)), [255, 0, 0, 255]);
+  assert.deepEqual(Array.from(gradient.data.slice(-4)), [0, 0, 255, 255]);
 });
 
 test("the font atlas retries an unavailable asset and shares a successful load", async () => {

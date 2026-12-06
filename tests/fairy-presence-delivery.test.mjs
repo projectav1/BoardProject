@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import { gunzipSync } from "node:zlib";
 import { diffLiveScene, patchLiveScene } from "../widgets/studio/fairy-live-scene.mjs";
 import { toolbarCursorArea } from "../widgets/studio/fairy-cursor-controls.mjs";
+import { browserUUID } from "../widgets/studio/fairy-uuid.mjs";
 
 const moduleSource = readFileSync(new URL("../widgets/studio/fairy-presence.mjs", import.meta.url), "utf8")
   .replace(/^import [^\n]+\n/gm, "").replace(/^export /gm, "");
@@ -22,7 +23,8 @@ function session(respond, rejectCompressed = false, openStream, timeOrigin) {
       documentElement: { get clientWidth() { appReads++; return 1000; }, clientHeight: 800, addEventListener() {} },
     },
     window: { addEventListener: (name, callback) => listeners.set(name, callback) },
-    crypto, AbortController, AbortSignal, Blob, CompressionStream, Response, URLSearchParams, TextEncoder, TextDecoderStream, toolbarCursorArea,
+    crypto, browserUUID: () => browserUUID({ getRandomValues: bytes => crypto.getRandomValues(bytes) }),
+    AbortController, AbortSignal, Blob, CompressionStream, Response, URLSearchParams, TextEncoder, TextDecoderStream, toolbarCursorArea,
     diffLiveScene, patchLiveScene,
     performance: { now: () => clock, timeOrigin },
     setTimeout: (callback, delay) => { timer = { callback, delay }; },
@@ -96,6 +98,54 @@ test("a streamed Play batch applies once, shares its POST acknowledgement, and s
   stream.close();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(received.length, 2, "an old stream must stop delivering after pagehide");
+});
+
+test("a tree double-click is relayed as a single release and stays compatible with older servers", async () => {
+  for (const supportsDoubleClick of [false, true]) {
+    const { presence, sent, poll } = session(() => ({ playDoubleClick: supportsDoubleClick }));
+    presence.watchLive("presenter");
+    await poll();
+    const value = { doubleClick: true, shiftKey: false, ctrlKey: false, metaKey: false };
+    assert.ok(presence.interact("presenter", { kind: "play-release", key: "root/folder", value }));
+    await poll();
+    assert.deepEqual(sent[1].interaction, { kind: "play-release", key: "root/folder", value: supportsDoubleClick ? value : "click" });
+  }
+});
+
+test("cursor packets and layout changes share one placement using the latest geometry", async () => {
+  const frames = [], requests = [];
+  let left = 80, measurements = 0, point = [0.25, 0.5];
+  const box = (left, width, height) => ({ left, top: 0, width, height });
+  const element = () => ({ children: [], style: { setProperty() {} }, setAttribute() {}, toggleAttribute() {},
+    append(...nodes) { this.children.push(...nodes); }, remove() {}, namespaceURI: "svg", scrollWidth: 70, offsetHeight: 18 });
+  const viewport = { clientLeft: 0, clientTop: 0, clientWidth: 800, clientHeight: 600,
+    getBoundingClientRect() { measurements++; return box(0, 800, 600); } };
+  const body = element();
+  const install = runInNewContext(moduleSource + "\ninstallCanvasPresence", {
+    document: { body, createElement: element, createElementNS: element, querySelector() {}, getElementById() {}, addEventListener() {},
+      documentElement: { clientWidth: 800, clientHeight: 600, addEventListener() {} } },
+    window: { requestAnimationFrame(callback) { return frames.push(callback); }, addEventListener() {} },
+    crypto, browserUUID, AbortController, AbortSignal, URLSearchParams, toolbarCursorArea, performance,
+    setTimeout(callback) { return requests.push(callback); }, clearTimeout() {},
+  });
+  const presence = install({ viewport, context: () => "/presence", scene: { querySelector: () => ({
+    getScreenCTM: () => ({ a: 1, d: 1, e: left, f: 0 }), viewBox: { baseVal: { x: 0, y: 0, width: 200, height: 100 } },
+  }) }, request: async () => ({ json: async () => ({ peers: [{ id: "presenter", name: "Presenter", color: "#112233", point }] }) }) });
+  presence.refresh();
+  await requests.shift()();
+  point = [0.5, 0.5];
+  await requests.shift()();
+  left = 140;
+  presence.position();
+  presence.position();
+  assert.equal(frames.length, 1);
+  assert.equal(measurements, 0);
+  frames.shift()();
+  assert.equal(measurements, 1);
+  assert.equal(body.children[0].children[0].style.transform, "translate(240px, 50px)");
+  presence.position();
+  frames.shift()();
+  assert.equal(measurements, 2, "a later layout change can schedule a fresh placement");
 });
 
 test("followed scenes retain independent delta chains and ignore delayed absence or a switched stream", async () => {
@@ -261,6 +311,47 @@ test("the publisher bases queued changes on the confirmed scene and resends a fu
   assert.equal(sent[4].live.delta, undefined);
 });
 
+test("the publisher sends compact root attributes only after the server advertises them", async () => {
+  const initial = { root: { tag: "component", key: "0", attrs: { size: "200,100" }, children: [] }, options: {} };
+  const resized = { ...initial, root: { ...initial.root, attrs: { size: "210,100" } } };
+  for (const presenceRootAttrs of [undefined, true]) {
+    const { presence, sent, poll } = session(input => ({ presenceSceneDelta: true, presenceRootAttrs,
+      publishedVersion: input.live?.version ?? 1 }));
+    presence.publishLive(initial);
+    await poll();
+    presence.publishLive(resized);
+    await poll();
+    assert.deepEqual(sent[0].live.scene, initial);
+    assert.deepEqual(sent[1].live.delta, { base: sent[0].live.version, changes: presenceRootAttrs
+      ? { rootAttrs: [["0", "size", "210,100"]] } : { root: resized.root } });
+  }
+});
+
+test("the follower negotiates compact root attributes on both paths and recovers a lost base", async () => {
+  const id = "presenter";
+  const scene = { root: { tag: "component", key: "0", attrs: { size: "200,100" }, children: [] }, options: {} };
+  const updates = [
+    { id, version: 1, sceneVersion: 1, scene },
+    { id, version: 2, sceneVersion: 2, delta: { base: 1, changes: { rootAttrs: [["0", "size", "210,100"]] } } },
+    { id, version: 4, sceneVersion: 4, delta: { base: 3, changes: { rootAttrs: [["0", "size", "230,100"]] } } },
+  ];
+  let opened;
+  const { presence, sent, views, poll } = session((_body, call) => ({ presenceVersion: call, presenceSceneStream: true,
+    presenceSceneDelta: true, presenceRootAttrs: true, livePeers: [{ id }], liveView: updates[call - 1] }), false,
+  url => { opened = new URL(url, "http://fixture.invalid"); return new Response(null, { status: 204 }); });
+  presence.watchLive(id);
+  await poll();
+  assert.equal(opened.searchParams.get("rootAttrs"), "1");
+  await poll();
+  assert.equal(sent[1].watch.rootAttrs, true);
+  assert.equal(views.at(-1).scene.root.attrs.size, "210,100");
+  await poll();
+  assert.equal(views.at(-1).version, 2);
+  await poll();
+  assert.equal(sent[3].watch.sceneVersion, undefined);
+  assert.equal(sent[3].watch.rootAttrs, undefined);
+});
+
 test("the follower merges cumulative panel changes while retaining the prior canvas", async () => {
   const scene = { root: { tag: "component" }, options: {}, panels: { library: "initial", popup: "open" } };
   const id = "presenter";
@@ -360,6 +451,84 @@ test("continued cursor motion coalesces while a request already carrying motion 
 });
 
 const click = (key) => ({ kind: "play", key, path: "assets/Test/Board.xml", revision: 1 });
+
+test("a scene update can use its send slot while the initial or moving-cursor response is held", async () => {
+  for (const negotiated of [false, true]) {
+    let release, blockedSignal;
+    const blocked = negotiated ? 2 : 1;
+    const client = session((input, call, signal) => {
+      if (call === blocked) return new Promise(resolve => { release = resolve; blockedSignal = signal; });
+      return { presenceVersion: call, publishedVersion: input.live?.version };
+    });
+    const { presence, poll, sent, advance } = client;
+    if (negotiated) { await poll(); client.move(40); }
+    const pending = poll();
+    await new Promise(setImmediate);
+    advance(10);
+    const scene = { root: { tag: "component" }, options: {} };
+    presence.publishLive(scene);
+    assert.equal(blockedSignal.aborted, true);
+    assert.equal(client.delay, 0);
+    await poll();
+    assert.deepEqual(sent.at(-1).live.scene, scene);
+    release({ presenceVersion: blocked });
+    await pending;
+    presence.publishLive({ ...scene, options: { playing: true } });
+    assert.equal(client.delay, 50, "an actual publication still consumes its slot");
+  }
+});
+
+test("new Play commands bypass a failed read's network retry while server rate limits still apply", async () => {
+  for (const status of [undefined, 429]) {
+    const id = "abcdefgh";
+    let fail;
+    const client = session((input, call) => {
+      if (call === 2) return new Promise((_, reject) => { fail = reject; });
+      return { presenceVersion: call, interactionReliable: true, interactionBatch: true,
+        interactionSequence: input.interactionSequence, livePeers: [{ id }] };
+    });
+    const { presence, poll, sent, advance } = client;
+    presence.watchLive(id);
+    await poll();
+    client.move(40);
+    const pending = poll();
+    await new Promise(setImmediate);
+    advance(350);
+    fail(Object.assign(new Error("Read request failed"), { status }));
+    await pending;
+    assert.equal(client.delay, 2000);
+
+    advance(1);
+    const action = click("root/play");
+    assert.equal(presence.interact(id, action), true);
+    assert.equal(client.delay, status ? 1999 : 0);
+    await poll();
+    assert.deepEqual(sent.at(-1).interaction, action);
+    await poll();
+    assert.equal(sent.at(-1).interaction, undefined, "the acknowledged command is not replayed");
+  }
+});
+
+test("a failed background read keeps the confirmed scene delta base", async () => {
+  const client = session((input, call) => {
+    if (call === 2) throw new Error("Read response lost");
+    return { presenceVersion: call, presenceSceneDelta: true, publishedVersion: input.live?.version ?? 1 };
+  });
+  const { presence, poll, sent, advance } = client;
+  const scene = { root: { tag: "component" }, options: {}, panels: { library: "large markup".repeat(400) } };
+  presence.publishLive(scene);
+  await poll();
+  const base = sent.at(-1).live.version;
+  await poll();
+  assert.equal(sent.at(-1).live, undefined);
+  advance(1);
+  const options = { playing: true };
+  presence.publishLive({ ...scene, options });
+  assert.equal(client.delay, 0);
+  await poll();
+  assert.deepEqual(sent.at(-1).live.delta, { base, changes: { options } });
+  assert.equal(sent.at(-1).live.scene, undefined);
+});
 
 test("an idle poll yields immediately to panel changes without raising the publication rate", async () => {
   const client = session((input, call) => ({ presenceVersion: call, publishedVersion: input.live?.version }));

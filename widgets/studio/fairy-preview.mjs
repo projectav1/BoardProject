@@ -10,7 +10,8 @@ import { readOpenTypeFont } from "./fairy-font.mjs";
 import { loadFontAtlas } from "./fairy-font-atlas.mjs";
 import { commitPreviewTooltips } from "./fairy-tooltips.mjs";
 import { expandTextTemplate, externalGlyphQuad, externalGlyphRasterBounds, externalTextDecoration, fairyTextLayout, fairyTextOutline, projectFairyText, textGutter, textMeshVertexLimit, trueTypeGlyphInk, trueTypeGlyphQuad } from "./fairy-text.mjs";
-import { inputFieldEdit, inputFieldValue, inputRestriction, inputSelectionGeometry, validSharedInputEdit, validSharedInputRestore, validSharedInputText } from "./fairy-input.mjs";
+import { gradientTexture, textGradient } from "./fairy-text-gradient.mjs";
+import { inputFieldEdit, inputFieldReplacement, inputFieldValue, inputRestriction, inputSelectionGeometry, validSharedInputEdit, validSharedInputRestore, validSharedInputText } from "./fairy-input.mjs";
 import { isTreeList, treeRows } from "./fairy-tree.mjs";
 import { polygonMesh, polygonPoints, regularPolygonGeometry } from "./fairy-polygon.mjs";
 import { pixelHitPath, pixelHitRuns } from "./fairy-hit-test.mjs";
@@ -18,7 +19,7 @@ import { canCombineSkeletonPatches, isSkeletonLoader, readSkeletonAsset, skeleto
   unpremultiplyAtlas, usesImageShader } from "./fairy-skeleton.mjs";
 import { createRectPaintBranches, paintingClipPoints, viewportBoundsIn } from "./fairy-rect-paint.mjs";
 import { composeBlend, createColorTransfer, toLinearColor, toLinearVertexColor, toScreenColor } from "./fairy-blend.mjs";
-import { opaquePng } from "./fairy-image-binary.mjs";
+import { opaquePng, svgRasterSize, withinImagePreviewLimit } from "./fairy-image-binary.mjs";
 import { blurClipPredicate, fairyBlurPixels } from "./fairy-blur.mjs";
 
 const svgNamespace = "http://www.w3.org/2000/svg";
@@ -38,6 +39,8 @@ const positionRelationModels = new WeakMap();
 const observedHover = new WeakSet();
 const clipPixelRefresh = new WeakMap();
 const clipPixelDocuments = new WeakSet();
+const clipPixelFrames = new WeakMap();
+const thumbnailFontsByArt = new WeakMap();
 const artworkCopies = new WeakMap();
 const rectangularClipExempt = new WeakSet();
 const rectangularPaintBoundaries = new WeakMap();
@@ -89,17 +92,33 @@ export function dismissPreviewPopup(art) {
   return previewPopupClosers.get(art)?.() ?? false;
 }
 
-export function trackPlayClick(art, { clientX, clientY, pointerType }) {
+function playClickDistance(art, { clientX, clientY }) {
   const stage = previewStage.get(art);
   const units = art?.getScreenCTM ? scrollScreenScale(art) : [1, 1];
   const scale = units.map((unit, axis) => stage ? stage.physicalSize[axis] / stage.size[axis] / unit : 1);
+  return (event) => Math.max(Math.abs((event.clientX - clientX) * scale[0]), Math.abs((event.clientY - clientY) * scale[1]));
+}
+
+export function trackPlayClick(art, event) {
+  const distanceFromPress = playClickDistance(art, event);
+  const { pointerType } = event;
   const threshold = pointerType === "touch" ? 50 : 10;
   let cancelled = false;
   return (event) => {
-    const distance = Math.max(Math.abs((event.clientX - clientX) * scale[0]), Math.abs((event.clientY - clientY) * scale[1]));
+    const distance = distanceFromPress(event);
     cancelled ||= distance > 50;
     return !cancelled && distance <= threshold;
   };
+}
+
+export function treeClickCount(clicks, art, event) {
+  const previous = clicks.last;
+  const { pointerType, timeStamp } = event;
+  const elapsed = timeStamp - previous?.timeStamp;
+  const double = previous && previous.pointerType === pointerType && elapsed >= 0 && elapsed < 350 &&
+    previous.distance(event) < (pointerType === "touch" ? 50 : 10);
+  clicks.last = double ? undefined : { pointerType, timeStamp, distance: playClickDistance(art, event) };
+  return double ? 2 : 1;
 }
 
 export function setPreviewInputValue(control, value, { publish = true, origin } = {}) {
@@ -121,7 +140,7 @@ export function preservePreviewInputFocus(control) {
 
 const tags = new Set(["image", "loader", "component", "text", "richtext", "inputtext", "graph", "group", "list", "tree", "movieclip", "jta", "loader3d", "loader3D"]);
 const isFittedLoader = (tag) => tag === "loader" || isSkeletonLoader(tag);
-const imageTypes = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif"]);
+const imageTypes = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif", "tga"]);
 const catalogPixelSize = (resource) => Array.isArray(resource?.pixelSize) && resource.pixelSize.length === 2 &&
   resource.pixelSize.every((axis) => Number.isSafeInteger(axis) && axis > 0) ? resource.pixelSize : undefined;
 const supportsTiledSvg = new WeakMap();
@@ -159,10 +178,39 @@ const inputText = (node, attrs) => node.tag === "inputtext" || node.tag === "tex
 const axisAligned = (a, b, c, d) => Math.abs(b) < 1e-8 && Math.abs(c) < 1e-8 || Math.abs(a) < 1e-8 && Math.abs(d) < 1e-8;
 export const controllerKey = (scope, name) => scope + ":controller:" + name;
 
+export function setPreviewClipMounts(surface, mounts) {
+  clipPixelRefresh.set(surface, () => {
+    for (const mount of mounts) clipPixelRefresh.get(mount.firstElementChild)?.();
+  });
+}
+
 export function refreshPreviewClips(surface) {
   const refresh = clipPixelRefresh.get(surface);
   if (refresh) refresh();
   else for (const art of surface?.querySelectorAll?.("svg[data-fairy-pixel-clips]") ?? []) clipPixelRefresh.get(art)?.();
+}
+
+function queueClipPixelRefresh(view, read) {
+  let pending = clipPixelFrames.get(view);
+  if (!pending) {
+    pending = new Set();
+    clipPixelFrames.set(view, pending);
+    view.requestAnimationFrame(() => {
+      clipPixelFrames.delete(view);
+      const writes = [];
+      for (const read of pending) read(writes);
+      for (const write of writes) write();
+    });
+  }
+  pending.add(read);
+}
+
+function sameClipPixels(previous, matrix, ratio) {
+  if (!previous || previous.ratio !== ratio) return false;
+  const old = previous.matrix;
+  if (old.a !== matrix.a || old.b !== matrix.b || old.c !== matrix.c || old.d !== matrix.d) return false;
+  const x = (matrix.e - old.e) * ratio, y = (matrix.f - old.f) * ratio;
+  return Math.abs(x - Math.round(x)) < 1e-6 && Math.abs(y - Math.round(y)) < 1e-6;
 }
 
 function wholePixelViewport(bounds, { a, b, c, d, e, f }, pixelRatio) {
@@ -264,14 +312,28 @@ export function cancelPreviewScrollGesture(mount) {
   previewScroll.get(mount)?.playback?.cancelRemote(true);
 }
 
+export function cancelPreviewRender(mount) {
+  renderRequests.delete(mount);
+}
+
 export function advancePreviewPositions(mount, root, session, time) {
   const runtime = previewControllers.get(mount);
   return runtime && runtime.session === session ? runtime.advancePositions?.(root, time) : undefined;
 }
 
-export function applyObservedPreviewPositions(mount, root, session, observation) {
+export function applyObservedPreviewPositions(mount, root, session, observation, canAdvance) {
   const runtime = previewControllers.get(mount);
-  return runtime && runtime.session === session ? runtime.applyObservedPositions?.(root, observation) : undefined;
+  return runtime && runtime.session === session ? runtime.applyObservedPositions?.(root, observation, canAdvance) : undefined;
+}
+
+export function applyObservedPreviewScroll(mount, root, session, offsets) {
+  const runtime = previewControllers.get(mount);
+  return runtime && runtime.session === session ? runtime.applyObservedScroll?.(root, offsets) : undefined;
+}
+
+export function applyObservedPreviewButtons(mount, root, session, buttons) {
+  const runtime = previewControllers.get(mount);
+  return runtime && runtime.session === session ? runtime.applyObservedButtons?.(root, buttons) : undefined;
 }
 
 export function previewObservation(mount) {
@@ -491,6 +553,21 @@ function sliceAxis(sourceSize, targetSize, gridStart, gridEnd, flipped) {
     source: [0, leading, sourceSize - trailing, sourceSize],
     target: [0, split, compressed ? split : targetSize - trailing, targetSize]
   };
+}
+
+const densityOptions = new Map([["include2x", 1], ["include3x", 2], ["include4x", 4]]);
+
+function publishedDensityMask(settings) {
+  let mask = 0;
+  // Both forms write to the same mask in JSON order.
+  for (const [name, value] of Object.entries(settings)) {
+    if (name === "includeHighResolution") mask = Number(value) & 7;
+    else {
+      const bit = densityOptions.get(name);
+      if (bit) mask = flag(value) ? mask | bit : mask & ~bit;
+    }
+  }
+  return mask;
 }
 
 function indexResources(catalog, branch) {
@@ -2512,6 +2589,98 @@ function imageDataUrl(blob, Reader = FileReader) {
   });
 }
 
+async function readRasterDataUrl(view, url) {
+  const response = await view.fetch(url, { credentials: "same-origin", redirect: "error" });
+  if (!response.ok) throw new Error("Could not read preview texture");
+  const blob = await response.blob();
+  if (!/^image\/(?:png|jpeg|webp|gif|bmp|avif)$/i.test(blob.type)) throw new Error("Unsupported preview texture");
+  return imageDataUrl(blob, view.FileReader);
+}
+
+export async function createPreviewThumbnail(art, assets, current) {
+  const doc = art.ownerDocument;
+  const view = doc?.defaultView;
+  if (!view?.XMLSerializer || art.querySelector("foreignObject")) return;
+  const hrefs = new Map();
+  for (const image of art.querySelectorAll("image[href], feImage[href]")) {
+    const href = image.getAttribute("href");
+    if (!href || href.startsWith("#") || href.startsWith("data:") || hrefs.has(href)) continue;
+    const url = normalizeAssetUrl(href, doc);
+    if (!url) return;
+    hrefs.set(href, url);
+  }
+  try {
+    const embedded = new Map(await Promise.all([...hrefs].map(async ([href, url]) => {
+      if (!assets.has(url)) assets.set(url, readRasterDataUrl(view, url));
+      return [href, await assets.get(url)];
+    })));
+    const usedFonts = new Set([...art.querySelectorAll("[font-family]")].flatMap(node =>
+      node.getAttribute("font-family").split(",").map(family => family.trim())));
+    const faces = await Promise.all([...thumbnailFontsByArt.get(art) ?? []]
+      .filter(([family]) => usedFonts.has(family))
+      .map(async ([family, { href, data, type }]) => {
+        const key = "font:" + href;
+        if (!assets.has(key)) assets.set(key, (async () => {
+          let bytes = data;
+          if (!bytes) {
+            const url = normalizeAssetUrl(href, doc);
+            if (!url) throw new Error("Invalid preview font");
+            const response = await view.fetch(url, { credentials: "same-origin", redirect: "error" });
+            if (!response.ok) throw new Error("Could not read preview font");
+            bytes = await response.arrayBuffer();
+          }
+          return imageDataUrl(new view.Blob([bytes], { type }), view.FileReader);
+        })());
+        return `@font-face { font-family: ${JSON.stringify(family)}; src: url(${JSON.stringify(await assets.get(key))}); }`;
+      }));
+    if (!current()) return;
+    const staticArt = art.cloneNode(true);
+    const guide = staticArt.querySelector(":scope > [data-fairy-safe-area-guide]");
+    guide?.remove();
+    const canvas = doc.createElement("canvas");
+    // shortcut: Cap card backing stores at 768 px wide, use the editor for native-size detail.
+    canvas.width = 768;
+    canvas.height = 480;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    staticArt.setAttribute("width", canvas.width);
+    staticArt.setAttribute("height", canvas.height);
+    if (faces.length) {
+      const style = doc.createElementNS(art.namespaceURI, "style");
+      style.textContent = faces.join("\n");
+      staticArt.prepend(style);
+    }
+    for (const image of staticArt.querySelectorAll("image[href], feImage[href]")) {
+      const value = embedded.get(image.getAttribute("href"));
+      if (value) image.setAttribute("href", value);
+    }
+    const svg = new view.XMLSerializer().serializeToString(staticArt);
+    const url = view.URL.createObjectURL(new view.Blob([svg], { type: "image/svg+xml" }));
+    try {
+      const image = doc.createElement("img");
+      image.src = url;
+      await image.decode();
+      if (!current()) return;
+      context.drawImage(image, 0, 0);
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", art.getAttribute("aria-label"));
+      if (!guide) return canvas;
+      const overlay = doc.createElementNS(art.namespaceURI, "svg");
+      overlay.setAttribute("class", "matrix-safe-area");
+      overlay.setAttribute("viewBox", art.getAttribute("viewBox"));
+      overlay.setAttribute("aria-hidden", "true");
+      overlay.append(guide);
+      const thumbnail = doc.createDocumentFragment();
+      thumbnail.append(canvas, overlay);
+      return thumbnail;
+    } finally {
+      view.URL.revokeObjectURL(url);
+    }
+  } catch {
+    // Keep the original preview if any asset cannot be embedded or drawn.
+  }
+}
+
 async function canPaintEmbeddedHtml(doc) {
   try {
     const image = doc.createElement("img");
@@ -2555,6 +2724,16 @@ async function tileTexture(doc, image, bounds, flip, smooth = true) {
   ctx.drawImage(image, horizontal ? iw - x - w : x, vertical ? ih - y - h : y, w, h, 0, 0, canvas.width, canvas.height);
   const data = canvas.toDataURL();
   return data === "data:," ? null : data;
+}
+
+function applyTextColor(style, value) {
+  if (colorChannels(value)) {
+    style.color = value;
+    delete style.gradient;
+    return;
+  }
+  const gradient = textGradient(value);
+  if (gradient) style.gradient = gradient;
 }
 
 function styledRuns(text, ubb, html, inlineImages = false) {
@@ -2641,14 +2820,14 @@ function styledRuns(text, ubb, html, inlineImages = false) {
     if (tag === "u") style.underline = true;
     if (tag === "strike") style.strike = true;
     if (tag === "sub" || tag === "sup") style.script = tag;
-    if (tag === "color" && colorChannels(ubbValue)) style.color = ubbValue;
+    if (tag === "color") applyTextColor(style, ubbValue);
     if (tag === "size" && numeric(ubbValue) > 0) style.size = clamp(numeric(ubbValue), 1, 512);
     if (tag === "font" && ubbTag && ubbValue) style.font = ubbValue.trim().replace(/^("|')(.*)\1$/, "$2");
     if (tag === "font" && htmlTag) {
       for (const attribute of htmlAttrs.matchAll(/\s(color|size|face)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/gi)) {
         const name = attribute[1].toLowerCase();
         const value = attribute[2] ?? attribute[3] ?? attribute[4];
-        if (name === "color" && colorChannels(value)) style.color = value;
+        if (name === "color") applyTextColor(style, value);
         if (name === "size" && numeric(value) > 0) style.size = clamp(numeric(value), 1, 512);
         if (name === "face" && value) style.font = value;
       }
@@ -3120,11 +3299,13 @@ function paginateList(items, width, height, { columns, rows, colGap, lineGap, re
   return { layout, width: f((page + 1) * width), height: page ? height : f(y + Math.ceil(tallest)) };
 }
 
-function listPositions(items, a, width, height, unityPlay) {
+function listPositions(sourceItems, a, width, height, unityPlay, scrollExtent) {
+  const fold = flag(a.foldInvisibleItems);
+  const items = fold ? sourceItems.filter(({ hidden }) => !hidden) : sourceItems;
   const f = Math.fround;
   const [top, bottom, left, right] = numbers(a.margin, [0, 0, 0, 0]);
-  const innerW = Math.max(0, width - left - right);
-  const innerH = Math.max(0, height - top - bottom);
+  const innerW = scrollExtent?.[0] ?? Math.max(0, width - left - right);
+  const innerH = scrollExtent?.[1] ?? Math.max(0, height - top - bottom);
   const colGap = numeric(a.colGap ?? a.columnGap);
   const lineGap = numeric(a.lineGap);
   const mode = a.layout ?? "column";
@@ -3185,14 +3366,16 @@ function listPositions(items, a, width, height, unityPlay) {
   }
   if (a.renderOrder === "descent") layout.reverse();
   if (a.renderOrder === "arch") {
-    const apex = clamp(Math.trunc(numeric(a.apex)), 0, Math.max(0, layout.length - 1));
-    layout.splice(apex, layout.length, ...layout.slice(apex + 1).reverse(), ...layout.slice(apex, apex + 1));
+    // FairyGUI resolves the apex against all children, even when some do not take a layout slot.
+    const apex = clamp(Math.trunc(numeric(a.apex)), 0, sourceItems.length);
+    const beforeApex = fold ? sourceItems.slice(0, apex).filter(({ hidden }) => !hidden).length : apex;
+    layout.push(...layout.splice(beforeApex).reverse());
   }
   const contentSize = [usedWidth + left + right, usedHeight + top + bottom];
   return { items: layout, contentSize, alignment: [dx, dy] };
 }
 
-export async function renderPreview({ mount, component, loadComponent, catalog, assetUrl, selection, onSelect, onOpen, measureFrom, options = {} }) {
+export async function renderPreview({ mount, component, loadComponent, catalog, assetUrl, selection, onSelect, onOpen, measureFrom, assetsFrom, options = {} }) {
   const doc = mount.ownerDocument;
   const token = Symbol();
   renderRequests.set(mount, token);
@@ -3238,6 +3421,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   const { offsets, playback: scrollPlayback } = scroll;
   const nextScrollPanes = new Map();
   const nextScrollBars = new Map();
+  const observedScrollPanes = playing && observation ? new Map() : null;
   const controllerView = !playing && options.controllerView;
   const textView = controllerView || mount;
   const priorText = previewTextMeshes.get(textView) ?? previewTextMeshes.get(mount);
@@ -3335,10 +3519,14 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   const displayedMedia = measureFrom && previewMedia.get(measureFrom);
   let media = displayedMedia?.owner === playOwner ? displayedMedia : previewMedia.get(mount);
   if (media?.owner !== playOwner) {
-    media = { owner: playOwner, images: new Map(), movies: new Map(), skeletons: new Map(), textures: new WeakMap(), clocks: new Map() };
+    const reusable = assetsFrom?.ownerDocument === doc && previewMedia.get(assetsFrom);
+    const assets = reusable?.owner === playOwner ? reusable.assets
+      : { images: new Map(), movies: new Map(), skeletons: new Map(), textures: new WeakMap(), straightMovieTextures: new WeakMap() };
+    // A staging canvas can reuse decoded assets while the visible canvas keeps its own playback clocks.
+    media = { owner: playOwner, assets, clocks: new Map() };
     previewMedia.set(mount, media);
   }
-  const { images: imageCache, movies: movieCache, textures: movieTextures } = media;
+  const { images: imageCache, movies: movieCache, skeletons: skeletonCache, textures: movieTextures, straightMovieTextures } = media.assets;
   const nextMovieClocks = new Map();
   const movieDraws = [];
   const movieNow = () => doc.defaultView?.performance?.now() ?? Date.now();
@@ -3359,6 +3547,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   let fontAtlasPending;
   const defs = create("defs");
   const glyphTileDefinitions = new Map();
+  let gradientImages, bitmapGradientFilters;
   let glyphTileClip;
   const componentHitClips = new WeakMap();
   const paintPadding = new WeakMap();
@@ -3385,8 +3574,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     catalog?.deviceProfiles ?? [], safeAreaDisabled ? { ...options, safeArea: undefined } : options);
   const { size, safeArea: safeAreaOutline } = viewport;
   const publish = cfg.Publish ?? cfg["Publish.json"] ?? {};
-  const textureLevel = Math.min(4, Math.ceil(viewport.scale));
-  const useDensityTexture = textureLevel > 1 && flag(publish["include" + textureLevel + "x"]);
+  const densityMask = publishedDensityMask(publish);
+  const textureLevel = Math.min(densityMask === 1 ? 2 : 4, Math.ceil(viewport.scale));
+  const useDensityTexture = textureLevel > 1 && densityMask !== 0 && index.imageVariants.size > 0;
   const safeArea = safeAreaDisabled ? undefined : safeAreaOutline;
   const safeAreaActive = Boolean(safeArea?.some((axis, index) => Math.abs(axis - (index < 2 ? 0 : 1)) > 1e-6));
   const common = cfg.Common ?? cfg["Common.json"] ?? {};
@@ -3415,6 +3605,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     "pointer-events": playing ? "none" : undefined,
     "aria-label": t("FairyGUI önizlemesi", "FairyGUI preview")
   });
+  const thumbnailFonts = options.staticThumbnail ? new Map() : undefined;
+  if (thumbnailFonts) thumbnailFontsByArt.set(art, thumbnailFonts);
   previewStage.set(art, metadata);
   const responding = () => current() || art.parentNode === mount;
   art.addEventListener?.("error", ({ target }) => {
@@ -3604,12 +3796,16 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   async function imageSize(resource, node, { pixels = false } = {}) {
     const href = hrefFor(resource, node);
     if (!href) return [0, 0];
-    const intrinsic = catalogPixelSize(resource);
+    const vectorSize = fileExtension(resource) === "svg" ? svgRasterSize(resource.attrs) : null;
+    if (!pixels && vectorSize && withinImagePreviewLimit(...vectorSize)) return vectorSize;
+    const intrinsic = !vectorSize && catalogPixelSize(resource);
     // Geometry can use the immutable PNG dimensions while SVG loads its visible artwork.
     if (intrinsic && !pixels) return intrinsic;
     try {
       const { image } = await decodeImage(href);
-      return [image.naturalWidth, image.naturalHeight];
+      const intrinsicSize = [image.naturalWidth, image.naturalHeight];
+      const rasterSize = vectorSize?.map((value, axis) => value ?? intrinsicSize[axis]);
+      return rasterSize && withinImagePreviewLimit(...rasterSize) ? rasterSize : intrinsicSize;
     } catch {
       issue("image-read", t("Görsel okunamadı: ", "Could not read image: ") + resource.path, node);
       return [0, 0];
@@ -3620,7 +3816,10 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     // The branch-resolved image owns the layout size. Device density can replace its texture.
     if (useDensityTexture && resource.kind === "image") {
       const variants = index.imageVariants.get(highResolutionImageStem(resource.path));
-      const variant = variants?.findLast(({ scale }) => scale === textureLevel)?.resource;
+      // The publisher emits a single slot for a 2x-only resource; Unity clamps to that slot.
+      const level = textureLevel > 2 && !variants?.some(({ scale }) => scale > 2 && (densityMask & (1 << (scale - 2))))
+        ? 2 : textureLevel;
+      const variant = (densityMask & (1 << (level - 2))) && variants?.findLast(({ scale }) => scale === level)?.resource;
       if (variant) {
         const pixels = await imageSize(variant, node);
         if (pixels.every(Boolean)) {
@@ -3649,7 +3848,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   async function straightTexture(resource, href, node) {
     const extension = fileExtension(resource);
     if (extension === "jpg" || extension === "jpeg") return href;
-    const source = extension === "png" && await opaqueImage(href);
+    const source = (extension === "png" || extension === "tga") && await opaqueImage(href);
     if (source) return source;
     issue("straight-image-read", t("Görselin saydam piksellerindeki renkler okunamadı.",
       "Could not read colors in transparent image pixels."), node);
@@ -3756,7 +3955,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   async function readSkeleton(resource, node) {
     const href = hrefFor(resource, node);
     if (!href) return null;
-    if (!media.skeletons.has(href)) {
+    if (!skeletonCache.has(href)) {
       const loading = readSkeletonAsset(resource, async (path, binary) => {
         const file = hrefFor(index.byPath.get(path), node);
         if (!file) throw new Error("Missing skeleton file: " + path);
@@ -3792,13 +3991,13 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         }));
         return { model, pages: new Map(pages) };
       });
-      media.skeletons.set(href, loading);
+      skeletonCache.set(href, loading);
     }
-    const pending = media.skeletons.get(href);
+    const pending = skeletonCache.get(href);
     try {
       return await pending;
     } catch (error) {
-      if (media.skeletons.get(href) === pending) media.skeletons.delete(href);
+      if (skeletonCache.get(href) === pending) skeletonCache.delete(href);
       issue("skeleton-read", (resource.name || resource.path) + " · " + error.message, node);
       return null;
     }
@@ -3813,15 +4012,16 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       const value = id?.startsWith("ui://") ? index.url(id) : index.source({ src: id, pkg: resource.packageId }, resource.path);
       return value?.kind === "image" && value.packageId === resource.packageId ? value : undefined;
     };
+    const perImage = font.kind === "images";
     const texture = async (image) => {
       if (!image) return undefined;
       const [width, height] = await imageSize(image, node);
       if (!(width && height)) return undefined;
-      const href = hrefFor(image, node);
-      const straightHref = font.hasChannel ? await straightTexture(image, href, node) : undefined;
-      return { image, href, width, height, straightHref, smooth: !no(image.attrs?.smoothing) };
+      const { resource: source, url } = perImage ? await pictureTexture(image, [width, height], node)
+        : { resource: image, url: hrefFor(image, node) };
+      const straightHref = font.hasChannel ? await straightTexture(source, url, node) : undefined;
+      return { image: source, href: url, width, height, straightHref, smooth: !no(source.attrs?.smoothing) };
     };
-    const perImage = font.kind === "images";
     let atlas;
     const textures = new Map();
     if (perImage) {
@@ -3881,7 +4081,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       return "Arial, sans-serif";
     }
     const readMetrics = external && typeof doc.defaultView?.fetch === "function";
-    const cacheKey = extension === "fnt" ? JSON.stringify([href, branch]) : href;
+    const cacheKey = extension === "fnt"
+      ? JSON.stringify([href, branch, useDensityTexture ? densityMask : 0, useDensityTexture ? textureLevel : 1]) : href;
     if (!fontCache.has(cacheKey)) {
       const fontFamily = nextId() + "-font";
       const pending = Promise.resolve().then(async () => {
@@ -3904,7 +4105,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         await face.load();
         doc.fonts.add(face);
         return { family, advance: metrics?.advance, hasGlyph: metrics?.hasGlyph, geometry: metrics?.glyphBounds && metrics,
-          glyphSource: metrics?.glyphBounds && source };
+          glyphSource: metrics?.glyphBounds && source, thumbnailFont: thumbnailFonts && {
+            family: fontFamily, href, data: typeof source === "string" ? undefined : source, type: "font/" + extension,
+          } };
       }).catch(() => {
         fontCache.delete(cacheKey);
         return null;
@@ -3913,6 +4116,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     }
     const resolved = await fontCache.get(cacheKey);
     if (resolved) {
+      if (resolved.thumbnailFont) thumbnailFonts?.set(resolved.thumbnailFont.family, resolved.thumbnailFont);
       if (stock && resolved.advance) editorDefaultFace = { family: resolved.family, advance: (code, pixels) => resolved.advance(code, pixels) };
       if (unityText && resolved.advance) fontAdvances.set(resolved.family, resolved.advance);
       if (resolved.hasGlyph) fontCoverage.set(resolved.family, resolved.hasGlyph);
@@ -4623,7 +4827,10 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const thickness = [bars[1]?.thickness ?? 0, bars[0]?.thickness ?? 0];
     const reserved = flags & 1024 ? [0, 0] : thickness;
     const layoutSize = size.map((extent, axis) => Math.max(0, extent - reserved[axis]));
-    return { attrs, size, direction, flags, display, bars, thickness, reserved, layoutSize, refresh };
+    const margins = numbers(attrs.margin, [0, 0, 0, 0]);
+    const marginSize = [margins[2] + margins[3], margins[0] + margins[1]];
+    const extent = size.map((value, axis) => Math.max(1, value - reserved[axis] - marginSize[axis]));
+    return { attrs, size, direction, flags, display, bars, thickness, reserved, layoutSize, margins, marginSize, extent, refresh };
   }
 
   function scrollRefreshArtwork(component, edge, axis, syncBranches) {
@@ -4816,15 +5023,13 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   async function scrollPane(target, content, key, layout, context, {
     contentSize, acceptsWheel, origin = [0, 0], alignment = [0, 0], items = [], revealItems = false,
   }) {
-    const { attrs, size, direction, flags, display, bars, thickness, reserved, layoutSize, refresh } = layout;
-    const [marginTop, marginBottom, marginLeft, marginRight] = numbers(attrs.margin, [0, 0, 0, 0]);
-    const marginSize = [marginLeft + marginRight, marginTop + marginBottom];
-    const extent = layoutSize.map((value, axis) => Math.max(1, value - marginSize[axis]));
+    const { attrs, size, direction, flags, display, bars, thickness, reserved, layoutSize, margins, marginSize, extent, refresh } = layout;
+    const [marginTop, , marginLeft] = margins;
     const contentLength = contentSize.map((length, axis) => Math.max(0, length - marginSize[axis]));
-    const limit = layoutSize.map((value, axis) => direction === (axis === 0 ? "vertical" : "horizontal")
-      ? 0 : Math.ceil(Math.max(0, contentSize[axis] - value)));
+    const limit = extent.map((value, axis) => direction === (axis === 0 ? "vertical" : "horizontal")
+      ? 0 : Math.ceil(Math.max(0, contentLength[axis] - value)));
     const show = bars.map((bar, axis) => Boolean(bar && (!(flags & 4) || limit[axis])));
-    const clipSize = layoutSize.map((value, axis) => value + (show[1 - axis] ? 0 : thickness[axis]));
+    const clipSize = extent.map((value, axis) => value + marginSize[axis] + (show[1 - axis] ? 0 : thickness[axis]));
     const insetX = flags & 1 ? reserved[0] : 0;
     const viewportId = nextId();
     const viewport = create("g", { id: viewportId });
@@ -4851,14 +5056,14 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const pages = playing && pageMode ? context.choices.get(attrs.pageController) : undefined;
     const pageBinding = pages && { controller: attrs.pageController, axis: pageAxis, id: context.state.get(attrs.pageController) };
     const selectedPage = Math.max(0, pages?.findIndex((page) => page.id === pageBinding.id) ?? -1);
-    const start = offsets.get(key) ?? [0, 0];
-    const position = start.map((value, axis) => {
+    const readPosition = (offset) => (offset ?? [0, 0]).map((value, axis) => {
       const overshoot = playing && observation && bounce;
-      const fromPage = pages && axis === pageAxis && (!observation || !offsets.has(key));
+      const fromPage = pages && axis === pageAxis && (!observation || offset === undefined);
       return clamp(fromPage ? Math.trunc(Math.fround(selectedPage * extent[axis])) : value,
         overshoot ? -(pullLimits?.[0][axis] ?? extent[axis] / 2) : 0,
         limit[axis] + (overshoot ? pullLimits?.[1][axis] ?? extent[axis] / 2 : 0));
     });
+    const position = readPosition(offsets.get(key));
     const axes = [direction !== "vertical", direction !== "horizontal"];
     const canDrag = playing && acceptsWheel && touch && !context.transient;
     const canWheel = acceptsWheel && limit.some(Boolean) && (!playing || display !== "hidden");
@@ -4934,7 +5139,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const scrollToItem = ([x, y, w, h]) => {
       const rect = [x - marginLeft, y - marginTop, w, h];
       const requested = requestedPosition();
-      const next = listItemScrollPosition(requested, extent, limit, rect, pageMode);
+      const next = listItemScrollPosition(requested, extent, limit, rect, pageMode, unityPlay);
       if (!next.some((value, axis) => value !== requested[axis])) return;
       const destination = align(next).map((value, axis) => clamp(value, 0, limit[axis]));
       if (scrollPlayback?.animateTo(key, destination)) reportPage(destination);
@@ -4989,6 +5194,14 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     }
     const initialRefresh = update();
     if (indicator) await Promise.all(initialRefresh);
+    if (observedScrollPanes && !indicator && !context.transient && !context.detached && !context.stageOnly) {
+      observedScrollPanes.set(key, { viewport, apply(offset) {
+        const [x, y] = readPosition(offset);
+        if (x === position[0] && y === position[1]) return;
+        [position[0], position[1]] = [x, y];
+        update();
+      } });
+    }
     if (canWheel || canDrag) {
       viewport.setAttribute("data-fairy-scroll", direction);
       const backdrop = create("rect", { x: insetX, width: clipSize[0], height: clipSize[1], fill: "transparent", "pointer-events": "all" });
@@ -5176,13 +5389,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       await Promise.all(textures.map(async (element) => {
         const url = normalizeAssetUrl(element.getAttribute("href"), doc);
         if (!url) throw new Error("Invalid blur texture");
-        if (!blurAssets.has(url)) blurAssets.set(url, (async () => {
-          const response = await view.fetch(url, { credentials: "same-origin", redirect: "error" });
-          if (!response.ok) throw new Error("Could not read blur texture");
-          const blob = await response.blob();
-          if (!/^image\/(?:png|jpeg|webp|gif|bmp|avif)$/i.test(blob.type)) throw new Error("Unsupported blur texture");
-          return imageDataUrl(blob, view.FileReader);
-        })());
+        if (!blurAssets.has(url)) blurAssets.set(url, readRasterDataUrl(view, url));
         element.setAttribute("href", await blurAssets.get(url));
       }));
       const image = doc.createElement("img");
@@ -5561,15 +5768,14 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       : createJtaPlayback(movie, authoredFrame ?? 0));
     let straightUrls, artwork;
     if (straight) {
-      const cache = media.straightMovieTextures ??= new WeakMap();
       straightUrls = new Map();
       const frames = active || inherited ? movie.frames : [movie.frames[clock.frame]];
       for (const { textureIndex } of frames) {
         const texture = movie.textures[textureIndex];
         if (!texture || straightUrls.has(texture)) continue;
-        if (!cache.has(texture)) cache.set(texture, texture.mediaType === "image/jpeg" ? movieTextureUrl(texture)
+        if (!straightMovieTextures.has(texture)) straightMovieTextures.set(texture, texture.mediaType === "image/jpeg" ? movieTextureUrl(texture)
           : straightPngUrl(texture.bytes).catch(() => null));
-        const url = await cache.get(texture);
+        const url = await straightMovieTextures.get(texture);
         if (!url) {
           issue("straight-movie-frame", t("None kipi için MovieClip dokusu okunamadı.", "Could not read the MovieClip texture for None mode."), entry.node);
           straightUrls = null;
@@ -6484,7 +6690,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const attached = shown || Boolean(tracks?.some((track) => track.locked));
     const skipResponsiveLayout = Boolean(containerFit || text && ["both", "height"].includes(captionMode) && !caption || fittedAutoSize ||
       tracks?.some(({ items }) => items.some(({ type }) => type === "XY" || type === "Size" || type === "Scale" || caption && type === "Text")));
-    const groupVisibility = isRoot ? options.objectVisibility?.get(raw.id)?.visible : undefined;
+    const groupVisibility = (isRoot ? options.objectVisibility : options.visibilityByScope?.get(context.scrollKey))?.get(raw.id)?.visible;
     return { node, raw, a, source: base, relationSource, box, font, text, textRuns, resource, image, movie, movieSeek, moviePlayback,
       animationSeek, skeleton, natural, intrinsicSize, child, componentProps,
       descendantProperties: fallbackProps?.descendants, skipResponsiveLayout, fittedAutoSize, loadedAutoSize: autoSize2D && loadedAutoSize,
@@ -6720,7 +6926,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       id = nextId();
       glyphTileDefinitions.set(tile, id);
       const group = create("g", { id, "clip-path": `url(#${glyphTileClip})` });
-      const texelX = 1 / tile.width, texelY = 1 / tile.height;
+      // Gradient samples include both endpoints. Glyph atlas tiles carry a full padding texel.
+      const edge = tile.size && 0.5 / (tile.size - 1);
+      const texelX = edge ?? 1 / tile.width, texelY = edge ?? 1 / tile.height;
       group.append(create("image", { href: tile.href, x: -texelX, y: -texelY,
         width: 1 + 2 * texelX, height: 1 + 2 * texelY, preserveAspectRatio: "none" }));
       defs.append(group);
@@ -6735,6 +6943,57 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     if (ink?.tile) return glyphTileUse(ink.tile, x + dx, y + dy, width, height, topShift, bottomShift);
     if (ink) return create("path", { d: ink.d, fill, transform: `translate(${ink.x + dx} ${ink.y + dy})` });
     return create("rect", { x: x + dx, y: y + dy, width, height, fill, "shape-rendering": "crispEdges" });
+  }
+
+  function gradientCoverage(tile, quad, dx = 0, dy = 0) {
+    const { x, y, width, height, topShift = 0, bottomShift = 0 } = quad;
+    const id = nextId();
+    const mask = create("mask", { id, "mask-type": "alpha", maskUnits: "userSpaceOnUse",
+      x: x + dx + Math.min(topShift, bottomShift), y: y + dy, width: width + Math.abs(topShift - bottomShift), height });
+    mask.append(textCoverage(quad, dx, dy, "white"));
+    defs.append(mask);
+    const group = create("g", { mask: `url(#${id})`, "data-fairy-text-gradient": "" });
+    group.append(glyphTileUse(tile, x + dx, y + dy, width, height, topShift, bottomShift));
+    return group;
+  }
+
+  function gradientImage(tile) {
+    const edge = 0.5 / (tile.size - 1);
+    return { href: tile.href, x: -edge, y: -edge, width: 1 + 2 * edge, height: 1 + 2 * edge, preserveAspectRatio: "none" };
+  }
+
+  function gradientPattern(tile, x, y, width, height) {
+    gradientImages ??= new WeakMap();
+    let imageId = gradientImages.get(tile);
+    if (!imageId) {
+      imageId = nextId();
+      gradientImages.set(tile, imageId);
+      defs.append(create("image", { id: imageId, ...gradientImage(tile) }));
+    }
+    const id = nextId();
+    const pattern = create("pattern", { id, patternUnits: "userSpaceOnUse", x, y, width, height,
+      viewBox: "0 0 1 1", preserveAspectRatio: "none", "data-fairy-text-gradient": "" });
+    pattern.append(create("use", { href: "#" + imageId }));
+    defs.append(pattern);
+    return `url(#${id})`;
+  }
+
+  function multiplyBitmapGradient(glyph, tile) {
+    if (!glyph) return glyph;
+    bitmapGradientFilters ??= new WeakMap();
+    let id = bitmapGradientFilters.get(tile);
+    if (!id) {
+      id = nextId();
+      const filter = create("filter", { id, x: 0, y: 0, width: 1, height: 1, primitiveUnits: "objectBoundingBox",
+        "color-interpolation-filters": "sRGB" });
+      filter.append(create("feImage", { ...gradientImage(tile), result: "vertexColor" }),
+        create("feComposite", { in: "SourceGraphic", in2: "vertexColor", operator: "arithmetic", k1: 1 }));
+      defs.append(filter);
+      bitmapGradientFilters.set(tile, id);
+    }
+    const group = create("g", { filter: `url(#${id})`, "data-fairy-text-gradient": "" });
+    group.append(glyph);
+    return group;
   }
 
   function canvasFont(family, size, bold, italic) {
@@ -6770,7 +7029,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       if (!line) return undefined;
       ({ height, offset } = line);
     }
-    return { x, width, y: Math.fround(baseline - offset), height, color };
+    return { x, width, y: Math.fround(baseline - offset), height, color, gradient: style.gradient };
   }
 
   function textMeshQuads(entry, { captureInk = false, requireTiles = false, stencil = false } = {}) {
@@ -6788,13 +7047,14 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     for (const { runs, y, decorations = [] } of text.lines) {
       for (const run of runs) {
         const color = run.style?.color ?? a.color ?? "#000000";
+        const gradient = run.style?.gradient;
         if (captureInk && run.image) continue;
         if (run.bitmap) {
           const { picture } = run.bitmap.record;
           const packed = picture.channel != null;
           if (stencil && !packed) return null;
           if (directNone && !packed && !picture.straightHref) return null;
-          quads.push({ ...bitmapGlyphBounds(run, y), color: picture.tint ? color : undefined,
+          quads.push({ ...bitmapGlyphBounds(run, y), color: picture.tint ? color : undefined, gradient: picture.tint ? gradient : undefined,
             bitmap: (captureInk || !packed) && { run, baseline: y, packed } });
           continue;
         }
@@ -6826,7 +7086,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           const [left, top, right, bottom] = bounds;
           if (right <= left || bottom <= top) continue;
           const x = Math.fround(ox + left), upper = Math.fround(baseline + top);
-          const quad = { x, y: upper, width: Math.fround(ox + right) - x, height: Math.fround(baseline + bottom) - upper, color };
+          const quad = { x, y: upper, width: Math.fround(ox + right) - x, height: Math.fround(baseline + bottom) - upper, color, gradient };
           if (editor && italic) {
             quad.topShift = Math.fround(-top * .35);
             quad.bottomShift = Math.fround(-bottom * .35);
@@ -6953,7 +7213,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const { outline, shadowColor, shadowOffsets, shadow } = textMeshEffects(entry);
     const effects = outline.length || shadow;
     const translucent = !outline.length && !shadowOffsets.length && (translucentTextColor(a.color) ||
-      sourceRuns.some(({ style }) => translucentTextColor(style.color)));
+      sourceRuns.some(({ style }) => translucentTextColor(style.color) || style.gradient?.some((color) => color[3] < 1)));
     const signature = translucent ? JSON.stringify([entry.font, entry.text.displaySize ?? entry.box.slice(2),
       textMeshFields.map((name) => a[name]), sourceRuns.map(({ text, style, image }) =>
         image ? [image.src, image.width, image.height] : [text, style])]) : undefined;
@@ -6962,14 +7222,36 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const fallback = translucent && (observedTextAlpha ? observedTextAlpha.has(key) :
       (prior?.opacity ?? 1) !== opacity || prior?.fallback && prior.signature === signature);
     const faceColor = (color) => fallback && translucentTextColor(color) ? "#" + color.trim().slice(-6) : color;
+    let gradients;
+    function tileFor(gradient, opaque = false, gray = false) {
+      if (!gradient) return;
+      gradients ??= new Map();
+      if (!gradients.has(gradient)) gradients.set(gradient, new Map());
+      const tiles = gradients.get(gradient);
+      const key = Number(opaque) + 2 * Number(gray);
+      if (!tiles.has(key)) tiles.set(key, gradientTexture(doc, gradient.map(([red, green, blue, alpha]) => {
+        const rgb = [red, green, blue].map((channel) => linear ? 255 * toLinearVertexColor(channel / 255) : channel);
+        if (gray) rgb.fill(rgb.reduce((sum, channel, index) => sum + channel * rgbLuminance[index], 0));
+        return [...rgb, opaque ? 1 : vertexOpacity(fallback ? 255 : Math.round(alpha * 255), opacity)];
+      })));
+      return tiles.get(key);
+    }
+    function paintBitmap(run, y, effectColor, straight = false) {
+      const tile = effectColor === undefined && run.bitmap.record.picture.tint ? tileFor(run.style.gradient, straight) : undefined;
+      return tile ? multiplyBitmapGradient(drawBitmapGlyph(run, y, "#ffffff", 1, false, straight), tile) :
+        drawBitmapGlyph(run, y, effectColor ?? faceColor(run.style.color ?? a.color ?? "#000000"), opacity, Boolean(effectColor), straight);
+    }
     const editorMetrics = editorFontMetrics(a.fontSize);
     const atlasQuads = editorMetrics && !stencil && !straightPaint && !bitmap && trueTypeGeometry.size &&
       (!a.blend || a.blend === "normal") && textMeshQuads(entry, { captureInk: true, requireTiles: true });
     const lineQuads = !editorMetrics && !stencil && lines.flatMap(({ y, decorations = [] }) =>
       decorations.map((decoration) => textDecorationQuad(entry, decoration, y)));
     const drawDecorations = lineQuads && lineQuads.length > 0 && lineQuads.every(Boolean);
-    const lineRects = (effectColor) => drawDecorations ? lineQuads.map(({ x, y, width, height, color }) =>
-      create("rect", { x, y, width, height, fill: sceneColor(effectColor ?? faceColor(color), undefined, opacity) })) : [];
+    const lineRects = (effectColor) => drawDecorations ? lineQuads.map(({ x, y, width, height, color, gradient }) => {
+      const tile = effectColor === undefined && tileFor(gradient);
+      return tile ? glyphTileUse(tile, x, y, width, height) :
+        create("rect", { x, y, width, height, fill: sceneColor(effectColor ?? faceColor(color), undefined, opacity) });
+    }) : [];
     const label = !atlasQuads && create("text", {
       "font-family": entry.font,
       "font-size": fontSize,
@@ -6999,11 +7281,31 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       node.setAttribute("fill", "#000000");
       applyColorMatrix(node, [...rgb, 0, 0, 0, alpha, 0]);
     }
+    function appendRun(span, run, y, text, positions, fill) {
+      const { style } = run;
+      const child = create("tspan", {
+        x: positions.join(" "),
+        y: run.offsetY ? y + run.offsetY : undefined,
+        "font-size": run.size,
+        "font-family": style.family,
+        "font-weight": style.bold ? "bold" : undefined,
+        "font-style": style.italic ? "italic" : undefined,
+        "text-decoration": !drawDecorations && canDecorate(style)
+          ? [style.underline && "underline", style.strike && "line-through"].filter(Boolean).join(" ") || undefined : undefined,
+        fill: fill ?? sceneColor(faceColor(style.color), undefined, opacity)
+      });
+      if (run.platformFallback) {
+        child.setAttribute("data-fairy-platform-glyph", "");
+        if (!fill) tintPlatformGlyph(child, faceColor(style.color ?? a.color));
+      }
+      child.textContent = text;
+      span.append(child);
+    }
     for (const { x, y, runs } of lines) {
       const span = label && create("tspan", { x, y });
       for (const run of runs) {
         if (run.bitmap) {
-          const glyph = drawBitmapGlyph(run, y, faceColor(run.style.color ?? a.color ?? "#000000"), opacity);
+          const glyph = paintBitmap(run, y);
           if (glyph) {
             images.push(glyph);
             if (effects) bitmapGlyphs.push([run, y]);
@@ -7024,23 +7326,22 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         }
         if (!span) continue;
         const style = run.style;
-        const child = create("tspan", {
-          x: run.positions.join(" "),
-          y: run.offsetY ? y + run.offsetY : undefined,
-          "font-size": run.size,
-          "font-family": style.family,
-          "font-weight": style.bold ? "bold" : undefined,
-          "font-style": style.italic ? "italic" : undefined,
-          "text-decoration": !drawDecorations && canDecorate(style)
-            ? [style.underline && "underline", style.strike && "line-through"].filter(Boolean).join(" ") || undefined : undefined,
-          fill: sceneColor(faceColor(style.color), undefined, opacity)
-        });
-        if (run.platformFallback) {
-          child.setAttribute("data-fairy-platform-glyph", "");
-          tintPlatformGlyph(child, faceColor(style.color ?? a.color));
+        const tile = tileFor(style.gradient);
+        if (tile && textContext) {
+          textContext.font = canvasFont(style.family ?? entry.font, run.size, flag(a.bold) || style.bold, flag(a.italic) || style.italic);
+          let index = 0;
+          for (const character of run.text) {
+            const x = run.positions[index++];
+            const bounds = textContext.measureText(character);
+            const left = bounds.actualBoundingBoxLeft ?? 0, right = bounds.actualBoundingBoxRight ?? bounds.width;
+            const ascent = bounds.actualBoundingBoxAscent ?? run.size, descent = bounds.actualBoundingBoxDescent ?? 0;
+            const width = left + right, height = ascent + descent;
+            appendRun(span, run, y, character, [x], width > 0 && height > 0 && Number.isFinite(x) ?
+              gradientPattern(tile, x - left, y + (run.offsetY ?? 0) - ascent, width, height) : undefined);
+          }
+        } else {
+          appendRun(span, run, y, run.text, run.positions);
         }
-        child.textContent = run.text;
-        span.append(child);
       }
       if (span) label.append(span);
     }
@@ -7063,6 +7364,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       const baseColor = base === "none" || colorChannels(base) ? base : "#000000";
       function paintAtlas(offsets, effectColor) {
         for (const [dx, dy] of offsets) for (const quad of atlasQuads) {
+          const tile = effectColor === undefined && tileFor(quad.gradient);
+          if (tile) { result.append(gradientCoverage(tile, quad, dx, dy)); continue; }
           const requested = effectColor ?? faceColor(quad.color);
           const color = requested === "none" || colorChannels(requested) ? requested : baseColor;
           if (color === "none") continue;
@@ -7104,10 +7407,11 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       const { artwork, quads, capture } = straightPaint;
       // Text and packed BMFont sample glyph coverage into alpha. None adds RGB across each quad.
       function addGlyphQuads(offsets, effectColor) {
-        for (const [dx, dy] of offsets) for (const { x, y, width, height, color, topShift, bottomShift, ink, bitmap } of quads) {
+        for (const [dx, dy] of offsets) for (const quad of quads) {
+          const { x, y, width, height, color, topShift, bottomShift, ink, bitmap } = quad;
           if (bitmap) {
             const glyph = (straight) => {
-              const image = drawBitmapGlyph(bitmap.run, bitmap.baseline, effectColor ?? faceColor(color), opacity, Boolean(effectColor), straight);
+              const image = paintBitmap(bitmap.run, bitmap.baseline, effectColor, straight);
               const layer = create("g", { transform: dx || dy ? `translate(${dx} ${dy})` : undefined });
               if (flag(a.grayed)) applyColorMatrix(layer, tintMatrix(undefined, true));
               if (image) layer.append(image);
@@ -7118,6 +7422,18 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
               artwork.append(glyph(!capture?.normalSource));
               continue;
             }
+          }
+          const gradient = effectColor === undefined && quad.gradient;
+          if (gradient) {
+            const gray = flag(a.grayed);
+            const face = capture && !bitmap && tileFor(gradient, false, gray);
+            if (face && (!ink || ink.d || ink.tile)) {
+              const fragment = gradientCoverage(face, quad, dx, dy);
+              if (!capture.painterNone) capture.alpha.push({ node: fragment.cloneNode(true), mode: capture.normalSource ? "text-alpha" : "add" });
+              if (capture.normalSource) { artwork.append(fragment); continue; }
+            }
+            const rgb = !capture?.normalSource && tileFor(gradient, true, gray);
+            if (rgb) { artwork.append(glyphTileUse(rgb, x + dx, y + dy, width, height, topShift, bottomShift)); continue; }
           }
           const fill = straightVertexPaint(effectColor ?? color, [255, 255, 255], linear, flag(a.grayed));
           const left = x + dx, top = y + dy;
@@ -7369,7 +7685,10 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       inputSelection = undefined;
       const accepted = edit && restrictedValue(edit);
       const tooLarge = following && edit && !validSharedInputEdit(edit);
-      let limited = tooLarge ? committedValue : inputFieldValue(accepted?.text ?? control.value, multiline, maxLength, following);
+      const replacement = tooLarge ? { text: committedValue }
+        : inputFieldReplacement(accepted?.text ?? control.value, multiline, maxLength, following,
+          publish ? accepted?.caret ?? control.selectionStart : undefined);
+      let limited = replacement.text;
       const sendEdit = following && publish && restriction && edit;
       const queued = !sendEdit || limited === committedValue || options.onSharedInput(key, limited, edit);
       if (!queued) limited = committedValue;
@@ -7379,8 +7698,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       if (limited !== control.value) {
         const { selectionStart, selectionEnd, selectionDirection } = control;
         control.value = limited;
-        if (accepted) {
-          const caret = Math.min(tooLarge || !queued ? edit.start : accepted.caret, limited.length);
+        const nextCaret = tooLarge || !queued ? edit.start : replacement.caret ?? accepted?.caret;
+        if (nextCaret !== undefined) {
+          const caret = Math.min(nextCaret, limited.length);
           control.setSelectionRange(caret, caret);
         } else control.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
       }
@@ -7604,8 +7924,17 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       content.setAttribute("aria-label", a.name || t("Ağaç listesi", "Tree list"));
       if (multiple) content.setAttribute("aria-multiselectable", "true");
     }
-    function expansion(order, expanded) {
-      return { expanded: { ...getListState()?.expanded, [order]: expanded } };
+    function withoutTreeDescendants(rows, order) {
+      const level = hierarchy[order].level;
+      let end = order + 1;
+      while (end < hierarchy.length && hierarchy[end].level > level) end++;
+      return [...rows].filter((index) => index <= order || index >= end);
+    }
+    function expansion(order, expanded, rows) {
+      const state = getListState();
+      // GTree removes collapsed cells; GList.AddChildAt clears their selection on reinsertion.
+      return { expanded: { ...state?.expanded, [order]: expanded },
+        rows: withoutTreeDescendants(rows ?? rowsForPage(state) ?? initialRows, order), controllerPage };
     }
     const fold = flag(a.foldInvisibleItems);
     const measured = await mapListRows(visible, async (item) => {
@@ -7666,16 +7995,13 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     if (!measured || !current()) return group;
     const scrollLayout = await scroll;
     if (!current()) return group;
-    const layoutSize = scrollLayout?.layoutSize ?? [width, height];
-    const layoutRows = fold ? measured.filter(({ hidden }) => !hidden) : measured;
-    const { items: laidOut, contentSize, alignment } = listPositions(layoutRows, a, ...layoutSize, unityPlay);
+    const { items: laidOut, contentSize, alignment } = listPositions(measured, a, width, height, unityPlay, scrollLayout?.extent);
     const [top, bottom, left, right] = numbers(a.margin, [0, 0, 0, 0]);
     if ((scrollLayout?.flags & 4) && !no(a.autoItemSize ?? a.autoResizeItem)) {
       const axis = a.layout === "row" ? 1 : !a.layout || a.layout === "column" ? 0 : -1;
       const hiddenBar = scrollLayout.thickness[axis];
-      if (hiddenBar && contentSize[1 - axis] <= layoutSize[1 - axis]) {
-        const margins = [left + right, top + bottom];
-        const widened = Math.max(0, layoutSize[axis] - margins[axis]) + hiddenBar;
+      if (hiddenBar && contentSize[1 - axis] - scrollLayout.marginSize[1 - axis] <= scrollLayout.extent[1 - axis]) {
+        const widened = scrollLayout.extent[axis] + hiddenBar;
         // FairyGUI resizes the items after measuring content and keeps the original scroll bounds.
         for (const item of laidOut) {
           const size = [item.width, item.height];
@@ -7698,6 +8024,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       target.addEventListener("auxclick", (event) => {
         if (!accepts(event)) return;
         event.preventDefault();
+        if (event.isTrusted) treeClick.last = undefined;
         action(event);
       });
     }
@@ -7706,15 +8033,11 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const tabRow = hierarchy && (laidOut.find((row) => row.rowEnabled && row.rowKey === activeRow) ??
       laidOut.find((row) => row.rowEnabled && row.itemSelected) ?? laidOut.find((row) => row.rowEnabled));
     const clickMode = numeric(a.clickToExpand);
-    function shouldExpand(event, row, rowKey) {
+    function shouldExpand(event, row) {
       if (!row?.folder) return false;
       if (clickMode === 1) return true;
-      if (clickMode !== 2 || event.type !== "click" || !event.detail) return false;
-      const last = treeClick.last;
-      const double = event.detail === 2 || event.detail === 1 && last?.key === rowKey && event.timeStamp - last.time < 450 &&
-        Math.hypot(event.clientX - last.x, event.clientY - last.y) < 8;
-      treeClick.last = !double && event.detail === 1 ? { key: rowKey, time: event.timeStamp, x: event.clientX, y: event.clientY } : undefined;
-      return double;
+      if (clickMode !== 2 || event.type !== "click" || event.button !== 0 || !event.detail) return false;
+      return (event.isTrusted ? treeClickCount(treeClick, art, event) : event.detail) === 2;
     }
     const folded = fold ? measured.filter(({ hidden }) => hidden) : [];
     const children = await mapListRows([...folded, ...laidOut], async (item, index) => {
@@ -7752,7 +8075,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         const label = (itemSelected ? item.values.selectedTitle : undefined) || item.values.title ||
           (treeNode && attrsOf(item.item).name) || t("Liste öğesi ", "List item ") + (item.order + 1);
         const action = selectable || treeNode || revealOnClick ? (event) => {
-            const toggled = shouldExpand(event, treeNode, rowKey);
+            const toggled = shouldExpand(event, treeNode);
             const nextExpanded = toggled ? !(getListState()?.expanded?.[item.order] ?? treeNode.expanded) : undefined;
             revealClickedRow(item);
             if (!selectable) {
@@ -7776,10 +8099,11 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
               rows.add(item.order);
             }
             const page = rows.has(item.order) ? controllerPages?.[index]?.id : undefined;
+            const selection = toggled ? expansion(item.order, nextExpanded, rows) : { rows: [...rows] };
             changePage(context, a.selectionController, page, {
               key, value: {
-                ...state, ...(toggled ? expansion(item.order, nextExpanded) : {}),
-                rows: [...rows], anchor: extend ? first : index, controllerPage: page ?? controllerPage,
+                ...state, ...selection,
+                anchor: extend ? first : index, controllerPage: page ?? controllerPage,
               }
             });
           } : undefined;
@@ -7804,6 +8128,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           row.setAttribute("aria-level", treeNode.level + 1);
           row.removeAttribute("aria-pressed");
           if (treeNode.folder) row.setAttribute("aria-expanded", treeNode.expanded);
+          if (treeNode.folder && clickMode === 2) row.setAttribute("data-fairy-tree-double-click", "");
           if (selectable) row.setAttribute("aria-selected", String(itemSelected));
           treeElements.set(item.order, { row, item });
           row.addEventListener("keydown", (event) => {
@@ -8066,18 +8391,23 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       const focused = event.target?.closest?.("[data-fairy-play-key]")?.getAttribute("data-fairy-play-key");
       const origin = active(button);
       for (const control of controls.values()) active(control)?.update();
-      if (event.defaultPrevented) return;
-      const released = keyboard ? event.type === "keyup" && focused === button.key
-        : event.type === "pointerup" && event.isTrusted && !mount.hasPointerCapture?.(input) && checkClick(event);
-      if (!released || !origin) return;
+      const released = !event.defaultPrevented && (keyboard ? event.type === "keyup" && focused === button.key
+        : event.type === "pointerup" && event.isTrusted && !mount.hasPointerCapture?.(input) && checkClick(event));
+      if (!released || !origin) {
+        if (!keyboard && start.isTrusted) treeClick.last = undefined;
+        return;
+      }
       const target = active(button);
       if (!target) return;
       if (keyboard) event.preventDefault();
       // Restoring the unpressed artwork can replace the SVG element hit on release.
       const { clientX, clientY, screenX, screenY, altKey, ctrlKey, metaKey, shiftKey } = event;
       const clickTarget = soundKey && target.group.querySelector(`[data-fairy-play-sound=${JSON.stringify(soundKey)}]`) || target.group;
+      const tree = !keyboard && target.group.hasAttribute("data-fairy-tree-double-click");
+      if (!tree && !keyboard) treeClick.last = undefined;
+      const detail = tree ? treeClickCount(treeClick, mount.firstElementChild, event) : keyboard ? 0 : 1;
       clickTarget.dispatchEvent(new view.MouseEvent("click", {
-        bubbles: true, cancelable: true, detail: keyboard ? 0 : 1, clientX, clientY, screenX, screenY, altKey, ctrlKey, metaKey, shiftKey,
+        bubbles: true, cancelable: true, detail, clientX, clientY, screenX, screenY, altKey, ctrlKey, metaKey, shiftKey,
       }));
     };
     view.addEventListener(keyboard ? "keyup" : "pointerup", finish, capture);
@@ -8438,6 +8768,15 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     };
     const button = {
       key, path: contents.path, common: commonButton, checked, idle, group,
+      canObserveHover(next) {
+        return !pressed && !nestedPress && !pendingAppearance && ["up", "over"].includes(state) &&
+          ["up", "over"].includes(next.state) && authoredPages.has(next.state) &&
+          (!dark || next.shadeApplied && state !== next.state) &&
+          !nodesOf(buttonController, "action").length && !index.stageSoundPaths.has(contents.path) &&
+          !hasStatefulText(visual) && !visual.querySelector("[data-fairy-shared-input]") &&
+          !visual.querySelector("[data-fairy-button-template]");
+      },
+      observeHover(next) { showState(next.state, false); },
       update(trigger) {
         const active = Boolean(heldButton(key, contents.path));
         if (pressed !== active) group.toggleAttribute("data-fairy-pressed", active);
@@ -9303,17 +9642,17 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const textMask = Boolean(definedMask?.text);
     const textWrapperMask = textMask && (definedMask.node.tag === "richtext" || inputText(definedMask.node, definedMask.a));
     const reverseMask = flag(a.reversedMask);
-    const visibility = top ? options.objectVisibility : undefined;
+    const visibility = top ? options.objectVisibility : options.visibilityByScope?.get(context.scrollKey);
     const editorChrome = top && !playing && typeof onSelect === "function";
     const inspecting = editorChrome && !options.transition;
     let maskVisible = definedMask && (visibility?.get(a.mask)?.visible ?? !no(definedMask.a.visible));
-    if (top) for (const entry of entries) {
+    if (top || visibility) for (const entry of entries) {
       const id = entry.raw.id;
       const visible = visibility?.get(id)?.visible;
       // A layer shown through the hierarchy uses the same Safe Area as when its controller displays it.
       if (visible === true) entry.attached = true;
-      const shown = inspecting && id !== a.mask ? entry.attached : entry.shown;
-      entry.shown = visible ?? (shown && (id === a.mask || !options.hiddenIds?.has(id)));
+      const shown = inspecting && !options.visibilityByScope && id !== a.mask ? entry.attached : entry.shown;
+      entry.shown = visible ?? (shown && (!top || id === a.mask || !options.hiddenIds?.has(id)));
     }
     for (const entry of entries) {
       const ancestorIds = new Set();
@@ -9577,7 +9916,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       };
       for (const { entry, group } of images.filter(Boolean)) {
         const { id, group: parent } = entry.raw;
-        if (!entry.positionMotionBase || !id || parent || entry.node.tag === "group" || entry.containerFit ||
+        // A measured component's inner layout moves with it while the placed size stays fixed.
+        if (!entry.positionMotionBase || !id || parent || entry.node.tag === "group" ||
             entry.fittedAutoSize || entry.safeChildren || context.relationTargets.has(id) || responsive.has(entry.node.key) ||
             positionCorrections.has(entry.node.key) || nodesOf(entry.node, "relation").some((relation) =>
               attrsOf(relation).target || csv(attrsOf(relation).sidePair).some((rule) => {
@@ -9591,7 +9931,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           bindings.set(id, { entry, group, element });
         }
       }
-      function paintPositions(sourceRoot, samples, sharedLayout) {
+      function positionUpdates(sourceRoot, samples, sharedLayout) {
         if (!current() || !metadata.committed || sourceRoot !== component.root || art.parentNode !== mount ||
             blendInput || hasBlurCaptures || hasClipExemptArtwork || reverseStencils.size ||
             samples.some(({ transition }) => transition.ignoreDisplayController ||
@@ -9609,6 +9949,10 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           if (layout.box[2] !== entry.box[2] || layout.box[3] !== entry.box[3] || layout.safeScale !== entry.safeScale) return;
           updates.push({ ...binding, ...layout, xy: position.xy });
         }
+        return updates;
+      }
+      function paintPositions(updates) {
+        if (!updates) return;
         const shared = updates.length && saved.safeLayout && new Map(saved.safeLayout);
         for (const { entry, group, element, box, safeScale, sharedBox, xy } of updates) {
           const displaySize = entry.text?.displaySize && !inputText(entry.node, entry.a) ? entry.text.displaySize : undefined;
@@ -9636,16 +9980,80 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         const stableLayouts = (layouts) => JSON.stringify([...layouts].map(([key, rows]) =>
           [key, key === scope ? rows.filter(([id]) => !movingKeys.has(id)) : rows]));
         const originalLayout = stableLayouts(observedSafeLayouts);
-        applyObservedPositions = (sourceRoot, { frames, safeLayouts } = {}) => {
+        const targetOwners = new Map();
+        const definitions = observedTransitionFrames(original, positionTransitions);
+        const independent = definitions.map(({ transition }) => transition.items.every((item) =>
+          item.tween && item.length > 0 && (!item.repeats || flag(item.yoyo))));
+        for (const [index, { transition }] of definitions.entries()) for (const { target } of transition.items) {
+          const previous = targetOwners.get(target);
+          if (previous === undefined) targetOwners.set(target, index);
+          else if (previous !== index) {
+            independent[previous] = false;
+            independent[index] = false;
+          }
+        }
+        let lastSamples = original.map((frame) => ({ frame, time: frame.time }));
+        applyObservedPositions = (sourceRoot, { frames, safeLayouts } = {}, canAdvance) => {
+          const previous = lastSamples;
+          lastSamples = undefined;
           if (frames?.length !== 1 || frames[0][0] !== scope) return;
           const samples = frames[0][1];
           if (!samples || original.length !== samples.length ||
               original.some(({ name }, index) => name !== samples[index].name)) return;
           const resolved = observedTransitionFrames(samples, positionTransitions);
           const layouts = new Map(safeLayouts);
-          if (resolved.length === samples.length && stableLayouts(layouts) === originalLayout) {
-            return paintPositions(sourceRoot, resolved, layouts.get(scope));
+          if (resolved.length !== samples.length || stableLayouts(layouts) !== originalLayout) return;
+          const window = doc.defaultView;
+          const sharedLayout = layouts.get(scope);
+          const exact = sharedLayout && positionUpdates(sourceRoot, resolved, sharedLayout);
+          if (sharedLayout && !exact) return;
+          const canProject = canAdvance && window?.requestAnimationFrame &&
+            !doc.hidden && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches &&
+            (!layouts.size || safeAreaActive && exact?.every(({ entry, xy, box, safeScale, sharedBox }) => {
+              const local = layoutAt(entry, xy);
+              return Boolean(local.sharedBox) === Boolean(sharedBox) && local.safeScale === safeScale &&
+                local.box.every((value, axis) => value === box[axis]);
+            }));
+          const motion = resolved.map((frame, index) => {
+            const prior = previous?.[index];
+            const sameRun = frame.active === true && prior?.frame.active === true && frame.cycle === prior.frame.cycle &&
+              frame.began === prior.frame.began && Number.isFinite(prior.frame.time) && prior.frame.time >= 0 && frame.time > prior.frame.time;
+            let until = frame.time;
+            if (canProject && independent[index] && sameRun && Number.isFinite(frame.time) && frame.time >= 0 &&
+                Number.isFinite(frame.began) && Number.isSafeInteger(frame.cycle) && frame.cycle >= 0) {
+              // shortcut: predict at most one publication interval and stop before a new tween or cycle, until a shared play clock is available.
+              until = Math.min(frame.time + .05, frame.transition.duration - 1e-7);
+              for (const item of frame.transition.items) if (item.start > frame.time) until = Math.min(until, item.start - 1e-7);
+            }
+            const time = until > frame.time ? Math.min(until, Math.max(frame.time, prior.time)) : frame.time;
+            return { frame, time, until };
+          });
+          const paint = () => paintPositions(motion.some(({ frame, time }) => time > frame.time)
+            ? positionUpdates(sourceRoot, motion.map(({ frame, time }) => time === frame.time ? frame : { ...frame, time }))
+            : exact ?? positionUpdates(sourceRoot, resolved, sharedLayout));
+          const result = paint();
+          if (!result) return;
+          lastSamples = motion;
+          const advancing = () => motion.some(({ time, until }) => time < until);
+          if (advancing()) {
+            const receivedAt = window.performance.now();
+            const tick = (now) => {
+              if (lastSamples !== motion || doc.hidden || !canAdvance() || now - receivedAt > 100) return;
+              const elapsed = (now - receivedAt) / 1000;
+              let changed = false;
+              for (const sample of motion) {
+                const next = Math.min(sample.until, sample.frame.time + elapsed);
+                if (next > sample.time) {
+                  sample.time = next;
+                  changed = true;
+                }
+              }
+              if (changed && !paint()) return;
+              if (advancing()) window.requestAnimationFrame(tick);
+            };
+            window.requestAnimationFrame(tick);
           }
+          return result;
         };
       }
       if (bindings.size && !observation) advancePositions = (sourceRoot, now = playNow()) => {
@@ -9655,7 +10063,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         const previous = nextMotion.get(scope);
         if (!previous.active) return;
         const live = advanceTransitions(positionTransitions, previous, [], now);
-        if (live.sounds.length || !paintPositions(sourceRoot, live.samples)) return;
+        if (live.sounds.length || !paintPositions(positionUpdates(sourceRoot, live.samples))) return;
         nextMotion.set(scope, { ...live, path });
         metadata.animating = live.active;
         metadata.activeTransitions = live.samples.flatMap(({ active, transition, time }) =>
@@ -9910,13 +10318,63 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     if (designImage && front) art.append(designImage);
   } else issue("component-root", t("Bu belgede FairyGUI bileşen kökü bulunamadı.", "No FairyGUI component root found in this document."), component?.root);
   let safeAreaGuide;
+  function applyObservedButtons(root, rows) {
+    if (!observation || !current() || !metadata.committed || root !== component.root || art.parentNode !== mount ||
+        buttonPresses.size || blendInput || hasBlurCaptures || hasClipExemptArtwork || reverseStencils.size || comboPopup ||
+        art.querySelector("[mask]") || [...art.querySelectorAll("[clip-path]")].some(node =>
+          node.parentNode !== art || node.dataset.fairyLiveFrame !== "") || !Array.isArray(rows)) return;
+    const next = new Map();
+    const scalar = value => {
+      if (typeof value === "string") return { state: value, shadeApplied: false };
+      if (!value || typeof value !== "object" || Array.isArray(value) ||
+          Object.keys(value).some(key => !["state", "shadeApplied"].includes(key)) ||
+          typeof value.state !== "string" || value.shadeApplied !== undefined && typeof value.shadeApplied !== "boolean") return;
+      return { state: value.state, shadeApplied: value.shadeApplied === true };
+    };
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" || next.has(row[0]) || !scalar(row[1])) return;
+      next.set(...row);
+    }
+    if (next.size !== observedButtons.size || [...observedButtons.keys()].some(key => !next.has(key))) return;
+    const changes = [];
+    for (const [key, value] of next) {
+      const before = scalar(observedButtons.get(key)), after = scalar(value);
+      if (!before) return;
+      if (before.state === after.state && before.shadeApplied === after.shadeApplied) continue;
+      const button = buttonTargets.get(key);
+      if (!button || !art.contains(button.group) || !button.canObserveHover(after)) return;
+      changes.push([button, after]);
+    }
+    observedButtons.clear();
+    for (const [key, value] of next) observedButtons.set(key, value);
+    for (const [button, value] of changes) button.observeHover(value);
+    return metadata;
+  }
+  function applyObservedScroll(root, rows) {
+    if (!observedScrollPanes?.size || !current() || !metadata.committed || root !== component.root || art.parentNode !== mount ||
+        blendInput || hasBlurCaptures || hasClipExemptArtwork || reverseStencils.size || comboPopup) return;
+    const next = new Map(rows);
+    const changes = [];
+    for (const key of new Set([...offsets.keys(), ...next.keys()])) {
+      const before = offsets.get(key), after = next.get(key);
+      if (before === after || before && after && before[0] === after[0] && before[1] === after[1]) continue;
+      const pane = observedScrollPanes.get(key);
+      if (!pane || !art.contains(pane.viewport)) return;
+      changes.push([pane, after]);
+    }
+    for (const [pane, offset] of changes) pane.apply(offset);
+    offsets.clear();
+    for (const [key, offset] of next) offsets.set(key, offset);
+    return metadata;
+  }
+
   const refreshSafeAreaGuide = (show) => {
     if (show && safeAreaOutline && !safeAreaGuide) {
       const [x, y, width, height] = safeAreaOutline;
       safeAreaGuide = create("rect", {
         x: x * size[0], y: y * size[1], width: width * size[0], height: height * size[1],
         fill: "none", stroke: "#ffd36c", "stroke-width": 2, "stroke-dasharray": "6 4", "vector-effect": "non-scaling-stroke", "pointer-events": "none",
-        "data-fairy-preview-chrome": ""
+        "data-fairy-preview-chrome": "", "data-fairy-safe-area-guide": ""
       });
       if (comboPopup?.element.parentNode === art) art.insertBefore(safeAreaGuide, comboPopup.element);
       else art.append(safeAreaGuide);
@@ -9973,23 +10431,21 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     scrollPlayback?.commit(nextScrollPanes, nextScrollBars);
     if (art.isConnected) {
       const view = doc.defaultView;
-      let pixelFrame;
+      let lastClipPixels;
+      function readClipPixels(writes) {
+        if (!art.isConnected) return;
+        const matrix = art.getScreenCTM();
+        if (!matrix) return;
+        const ratio = view.devicePixelRatio || 1;
+        // Scrolling by whole physical pixels leaves static thumbnail clips unchanged.
+        if (options.staticThumbnail && sameClipPixels(lastClipPixels, matrix, ratio)) return;
+        lastClipPixels = { matrix, ratio };
+        for (const target of viewportClips.keys()) rectangularClips.get(target)?.paintPixels?.(matrix, ratio, writes);
+      }
       function enablePixelRefresh() {
         if (clipPixelRefresh.has(art)) return;
         art.setAttribute("data-fairy-pixel-clips", "");
-        clipPixelRefresh.set(art, () => {
-          if (pixelFrame !== undefined || !view.requestAnimationFrame) return;
-          pixelFrame = view.requestAnimationFrame(() => {
-            pixelFrame = undefined;
-            if (!art.isConnected) return;
-            const matrix = art.getScreenCTM();
-            if (!matrix) return;
-            const ratio = view.devicePixelRatio || 1;
-            const writes = [];
-            for (const target of viewportClips.keys()) rectangularClips.get(target)?.paintPixels?.(matrix, ratio, writes);
-            for (const write of writes) write();
-          });
-        });
+        clipPixelRefresh.set(art, () => queueClipPixelRefresh(view, readClipPixels));
         if (!clipPixelDocuments.has(doc)) {
           clipPixelDocuments.add(doc);
           doc.addEventListener?.("scroll", (event) => refreshPreviewClips(event.target), { capture: true, passive: true });
@@ -10061,7 +10517,10 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         for (const [node, refresh] of inputCaptureClips) {
           if (changed.some((parent) => parent.contains(node))) refresh();
         }
-        if (changed.length || structures.length) scheduleBlurRefresh();
+        if (changed.length || structures.length) {
+          lastClipPixels = undefined;
+          scheduleBlurRefresh();
+        }
         const affectsBlend = node => node.nodeType === 1 &&
           (node.hasAttribute("data-fairy-blend") || node.querySelector?.("[data-fairy-blend]"));
         if (hasBlendArtwork && structures.some(({ target, addedNodes, removedNodes }) =>
@@ -10108,7 +10567,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       const staged = orderStageSounds(stageSounds);
       const previousStage = samePlay ? previousPlay.stageSounds : undefined;
       previewControllers.set(mount, { owner: playOwner, session: options.playSession, states: nextControllers, visibleControllers, stageSounds: staged,
-        transitions: nextMotion, advancePositions, applyObservedPositions, gears: nextGears, visibleGears, assignedCombos, inputAssignments, inputEditCheckpoints,
+        transitions: nextMotion, advancePositions, applyObservedPositions, applyObservedScroll, applyObservedButtons, gears: nextGears, visibleGears, assignedCombos, inputAssignments, inputEditCheckpoints,
         buttonHover, hoverTargets, hoverControls, buttonControls,
         buttonPresses, buttonTargets, appliedButtonShades, treeClick });
       playStageChanges(previousStage, staged);

@@ -1,4 +1,5 @@
-import { imageSize, withinImagePreviewLimit } from "./fairy-image-binary.mjs";
+import { browserUUID } from "./fairy-uuid.mjs";
+import { assetFileUrl, assetPreviewUrl, decodeTga, encodeTgaCrop, imageSize, tgaPng, withinImagePreviewLimit } from "./fairy-image-binary.mjs";
 import { locale, t } from "./fairy-i18n.mjs";
 
 const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
@@ -107,11 +108,11 @@ function adjustedSlice(grid, [left, top, width, height]) {
 
 export async function openImageResource({ resource, assetUrl, workspaceId, revision, readOnly = false, request = fetchResource, onSaved }) {
   if (resource?.kind !== "image" || !workspaceId) return;
+  const vector = /\.svg$/i.test(resource.path);
   const endpoint = "/api/workspaces/" + encodeURIComponent(workspaceId) + "/image-resource?" +
     new URLSearchParams({ path: resource.path });
   let info;
   let image;
-  let blob;
   let previewUrl;
   let replacement;
   let trimmedSlice;
@@ -136,6 +137,7 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
   viewport.setAttribute("aria-label", t("Görsel önizlemesi", "Image preview"));
   const content = element("div", "fairy-image-content");
   const art = element("div", "fairy-image-art");
+  if (vector) art.dataset.vector = "";
   art.hidden = true;
   const guides = element("span", "fairy-image-guides");
   guides.hidden = true;
@@ -161,17 +163,20 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
   const form = element("fieldset", "fairy-image-settings");
   form.setAttribute("aria-label", t("Kaynak ayarları", "Resource settings"));
   const imageDimensions = element("div", "fairy-image-measures");
-  const width = element("output", "", "—");
-  const height = element("output", "", "—");
+  if (vector) imageDimensions.dataset.vector = "";
+  const dimensionFields = [t("Görsel genişliği", "Image width"), t("Görsel yüksekliği", "Image height")].map((label) => {
+    if (vector) return numericalInput(label, 1, 16384);
+    const output = element("output", "", "—");
+    output.setAttribute("aria-label", label);
+    return output;
+  });
   const size = element("output", "", "—");
   const sizeField = element("div", "fairy-image-field");
   sizeField.append(element("span", "", t("Dosya boyutu", "Data size")), size);
-  width.setAttribute("aria-label", t("Görsel genişliği", "Image width"));
-  height.setAttribute("aria-label", t("Görsel yüksekliği", "Image height"));
   size.setAttribute("aria-label", t("Dosya boyutu", "Data size"));
-  for (const [name, value] of [["W", width], ["H", height]]) {
+  for (const [index, value] of dimensionFields.entries()) {
     const dimension = element("span");
-    dimension.append(element("small", "", name), value);
+    dimension.append(element("small", "", index === 0 ? "W" : "H"), value);
     imageDimensions.append(dimension);
   }
   const scaleLabel = t("Ölçekleme", "Scaling");
@@ -179,8 +184,8 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     ["none", t("Yok", "None")], ["9grid", t("Dilim", "Slice")], ["tile", t("Döşe", "Tile")]
   ], () => {
     if (scale() === "9grid" && sliceFields.some((field) => field.value === "") && image) {
-      const grid = [Math.floor(image.width / 3), Math.floor(image.height / 3),
-        Math.max(1, Math.ceil(image.width / 3)), Math.max(1, Math.ceil(image.height / 3))];
+      const [w, h] = previewSize();
+      const grid = [Math.floor(w / 3), Math.floor(h / 3), Math.ceil(w / 3), Math.ceil(h / 3)];
       sliceFields.forEach((field, index) => { field.value = String(grid[index]); });
     }
     update();
@@ -278,10 +283,21 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     return sliceFields.map((field) => field.valueAsNumber);
   }
 
+  function sourceSize() {
+    const decoded = [image?.width, image?.height];
+    const registered = [info?.file.width, info?.file.height];
+    return vector ? registered.map((value, axis) => value ?? decoded[axis]) : decoded.map((value, axis) => value ?? registered[axis]);
+  }
+
+  function previewSize() {
+    const edited = vector && dimensionFields.map((field) => field.valueAsNumber);
+    return edited && withinImagePreviewLimit(...edited) ? edited : sourceSize();
+  }
+
   function guidePosition(event, axis) {
     const box = art.getBoundingClientRect();
-    return axis === 0 ? (event.clientX - box.left) * image.width / box.width
-      : (event.clientY - box.top) * image.height / box.height;
+    const [w, h] = previewSize();
+    return axis === 0 ? (event.clientX - box.left) * w / box.width : (event.clientY - box.top) * h / box.height;
   }
 
   function startGuideDrag(event, edge) {
@@ -301,7 +317,7 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     const axis = edge % 2;
     const coordinate = Math.round(guidePosition(event, axis) + offset);
     if (!Number.isFinite(coordinate)) return;
-    const limit = axis === 0 ? image.width : image.height;
+    const limit = previewSize()[axis];
     const next = bounds.slice();
     next[edge] = edge < 2 ? Math.max(0, Math.min(bounds[edge + 2], coordinate))
       : Math.max(bounds[edge - 2], Math.min(limit, coordinate));
@@ -314,7 +330,10 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
 
   function settings() {
     const scaling = scale();
+    const original = vector && sourceSize();
+    const vectorSize = info?.settings.vectorSize && dimensionFields.map((field) => field.valueAsNumber);
     return {
+      ...(vectorSize?.some((value, axis) => (Number.isNaN(value) ? undefined : value) !== original[axis]) && { vectorSize }),
       scale: scaling,
       grid: scaling === "9grid" ? sliceGrid() : null,
       trimmedSlice: scaling === "9grid" ? undefined : trimmedSlice,
@@ -337,29 +356,31 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
 
   function paint() {
     if (!image) return;
+    const [width, height] = previewSize();
     const ratio = zoom === "fit"
-      ? Math.max(.01, Math.min(1, (viewport.clientWidth - 28) / image.width, (viewport.clientHeight - 28) / image.height))
+      ? Math.max(.01, Math.min(1, (viewport.clientWidth - 28) / width, (viewport.clientHeight - 28) / height))
       : Number(zoom);
-    art.style.width = Math.round(image.width * ratio) + "px";
-    art.style.height = Math.round(image.height * ratio) + "px";
+    art.style.width = Math.round(width * ratio) + "px";
+    art.style.height = Math.round(height * ratio) + "px";
     image.node.style.imageRendering = smoothing.checked ? "auto" : "pixelated";
     const [x, y, w, h] = sliceGrid();
     const shown = scale() === "9grid" && [x, y, w, h].every(Number.isInteger) &&
-      x >= 0 && y >= 0 && w >= 0 && h >= 0 && x + w <= image.width && y + h <= image.height;
+      x >= 0 && y >= 0 && w >= 0 && h >= 0 && x + w <= width && y + h <= height;
     guides.hidden = !shown;
     if (shown) {
-      guideLines[0].style.left = (x / image.width * 100) + "%";
-      guideLines[1].style.top = (y / image.height * 100) + "%";
-      guideLines[2].style.left = ((x + w) / image.width * 100) + "%";
-      guideLines[3].style.top = ((y + h) / image.height * 100) + "%";
+      guideLines[0].style.left = (x / width * 100) + "%";
+      guideLines[1].style.top = (y / height * 100) + "%";
+      guideLines[2].style.left = ((x + w) / width * 100) + "%";
+      guideLines[3].style.top = ((y + h) / height * 100) + "%";
     }
   }
 
   function update() {
     form.disabled = !info || readOnly || busy || loading;
+    if (vector) for (const field of dimensionFields) field.disabled = !info?.settings.vectorSize;
     guides.classList.toggle("editable", !form.disabled);
     importing.disabled = !info?.file.mime || readOnly || busy || loading;
-    cut.disabled = info?.file.mime !== "image/png" || !image || !blob || readOnly || busy || loading;
+    cut.disabled = !["image/png", "image/x-tga"].includes(info?.file.mime) || !image || readOnly || busy || loading;
     save.disabled = apply.disabled = busy || loading || !dirty();
     close.disabled = busy;
     sliceRow.hidden = scale() !== "9grid";
@@ -368,9 +389,12 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     paint();
   }
 
-  function showMeasures(w, h, bytes) {
-    width.value = Number.isFinite(w) ? integer.format(w) : "—";
-    height.value = Number.isFinite(h) ? integer.format(h) : "—";
+  function showMeasures(bytes) {
+    const dimensions = sourceSize();
+    for (const [axis, field] of dimensionFields.entries()) {
+      const value = dimensions[axis];
+      field.value = vector ? String(value ?? "") : Number.isFinite(value) ? integer.format(value) : "—";
+    }
     size.value = bytesLabel(bytes);
     size.title = integer.format(bytes) + " " + t("bayt", bytes === 1 ? "byte" : "bytes");
   }
@@ -399,11 +423,11 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     atlas = atlasSelect;
     padding.checked = state.duplicatePadding;
     trim.checked = state.disableTrim;
-    showMeasures(image?.width ?? info.file.width, image?.height ?? info.file.height, info.file.size);
+    showMeasures(info.file.size);
     update();
   }
 
-  async function loadPreview(data) {
+  async function loadPreview(data, sourceSize = data.size) {
     const url = URL.createObjectURL(data);
     const node = element("img");
     node.alt = resource.name;
@@ -416,12 +440,11 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
       if (image) image.node.replaceWith(node);
       else art.prepend(node);
       image = { node, width: node.naturalWidth, height: node.naturalHeight };
-      blob = data;
       previewUrl = url;
       if (old) URL.revokeObjectURL(old);
       notice.hidden = true;
       art.hidden = false;
-      showMeasures(image.width, image.height, data.size);
+      showMeasures(sourceSize);
       return true;
     } finally {
       if (previewUrl !== url) URL.revokeObjectURL(url);
@@ -429,17 +452,22 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
   }
 
   async function stage(data) {
-    const dimensions = data.size <= MAX_IMAGE_BYTES ? imageSize(new Uint8Array(await data.arrayBuffer()), info.file.mime) : null;
+    const { mime } = info.file;
+    const bytes = data.size <= MAX_IMAGE_BYTES ? new Uint8Array(await data.arrayBuffer()) : null;
+    const dimensions = imageSize(bytes, mime);
     if (!dimensions) {
-      const format = info.file.mime === "image/png" ? "PNG" : "JPEG";
+      const format = mime === "image/png" ? "PNG" : mime === "image/x-tga" ? "TGA" : "JPEG";
       throw new Error(t(
         `Kaynak ile aynı biçimde bir ${format} seçin. Dosya boyutu 64 MiB sınırını aşmamalı.`,
         `Choose a ${format} file to match the source. The file must be 64 MiB or smaller.`
       ));
     }
     if (!withinImagePreviewLimit(...dimensions)) throw new Error(t("Yeni görsel önizleme boyutu sınırını aşıyor.", "The replacement image exceeds the preview size limit."));
-    if (!await loadPreview(data.type === info.file.mime ? data : data.slice(0, data.size, info.file.mime))) return false;
-    replacement = blob;
+    const source = data.type === mime ? data : data.slice(0, data.size, mime);
+    const preview = mime === "image/x-tga" ? await tgaPng(bytes) : source;
+    if (!preview) throw new Error(t("TGA görseli çözümlenemedi.", "The TGA image could not be decoded."));
+    if (!await loadPreview(preview, source.size)) return false;
+    replacement = source;
     say(t("Görsel kaydedilmeye hazır.", "The image is ready to save."));
     return true;
   }
@@ -454,24 +482,42 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     busy = true;
     update();
     try {
-      const canvas = element("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      const context = canvas.getContext("2d", { willReadFrequently: true });
-      context.drawImage(image.node, 0, 0);
-      const bounds = visibleAlphaBounds(context.getImageData(0, 0, w, h).data, w, h);
+      let canvas, pixels, decoded;
+      if (info.file.mime === "image/x-tga") {
+        const sourceUrl = assetFileUrl(workspaceId, info.file.path, info.revision);
+        const source = replacement ?? await checkedRequest(sourceUrl, { signal: initialRequest.signal });
+        decoded = decodeTga(new Uint8Array(await source.arrayBuffer()));
+        if (decoded?.width !== w || decoded?.height !== h) {
+          throw new Error(t("TGA görseli çözümlenemedi.", "The TGA image could not be decoded."));
+        }
+        pixels = decoded.pixels;
+      } else {
+        canvas = element("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        context.drawImage(image.node, 0, 0);
+        pixels = context.getImageData(0, 0, w, h).data;
+      }
+      const bounds = visibleAlphaBounds(pixels, w, h);
       if (!bounds || (bounds[2] === w && bounds[3] === h)) {
         say(bounds
           ? t("Kırpılacak saydam kenar yok.", "There are no transparent edges to trim.")
           : t("Görselin tamamı saydam.", "The entire image is transparent."));
         return;
       }
-      const next = element("canvas");
-      next.width = bounds[2];
-      next.height = bounds[3];
-      next.getContext("2d").drawImage(canvas, ...bounds, 0, 0, bounds[2], bounds[3]);
-      const data = await new Promise((resolve) => next.toBlob(resolve, "image/png"));
-      if (!data) throw new Error(t("Kırpılan PNG oluşturulamadı.", "Could not create the trimmed PNG."));
+      let data;
+      if (decoded) {
+        const bytes = encodeTgaCrop(decoded, bounds);
+        if (bytes) data = new Blob([bytes], { type: "image/x-tga" });
+      } else {
+        const next = element("canvas");
+        next.width = bounds[2];
+        next.height = bounds[3];
+        next.getContext("2d").drawImage(canvas, ...bounds, 0, 0, bounds[2], bounds[3]);
+        data = await new Promise((resolve) => next.toBlob(resolve, "image/png"));
+      }
+      if (!data) throw new Error(t("Kırpılan görsel oluşturulamadı.", "Could not create the trimmed image."));
       const grid = sliceGrid();
       if (!await stage(data)) return;
       if (grid.every(Number.isSafeInteger)) {
@@ -506,6 +552,11 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
   async function persist(closeAfter) {
     if (readOnly || busy || loading || !dirty()) return;
     const proposed = settings();
+    if (proposed.vectorSize && !withinImagePreviewLimit(...proposed.vectorSize)) {
+      say(t("SVG boyutları pozitif tam sayı olmalı ve önizleme sınırını aşmamalı.",
+        "SVG dimensions must be positive integers within the preview limit."), true);
+      return;
+    }
     if (proposed.scale === "9grid" && (!proposed.grid.every(Number.isInteger) ||
         !sliceFields.every((field) => field.checkValidity()))) {
       say(t("Dilim için geçerli X, Y, W ve H değerleri girin.", "Enter valid X, Y, W and H values for the slice."), true);
@@ -517,7 +568,7 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     }
     const values = JSON.stringify(proposed);
     if (!retry || retry.values !== values || retry.replacement !== replacement) {
-      retry = { values, replacement, mutationId: crypto.randomUUID() };
+      retry = { values, replacement, mutationId: browserUUID() };
     }
     busy = true;
     update();
@@ -592,9 +643,9 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     syncFields(metadata);
     if (info.file.mime === "image/png") fileInput.accept = ".png,image/png";
     else if (info.file.mime === "image/jpeg") fileInput.accept = ".jpg,.jpeg,image/jpeg";
+    else if (info.file.mime === "image/x-tga") fileInput.accept = ".tga,image/x-tga,image/x-targa";
     if (readOnly) say(t("Bu revizyon salt okunur.", "This revision is read-only."));
-    const imageUrl = assetUrl?.(info.file.path, info.revision) ??
-      "/api/workspaces/" + encodeURIComponent(workspaceId) + "/file?" + new URLSearchParams({ path: info.file.path, rev: info.revision });
+    const imageUrl = assetUrl?.(info.file.path, info.revision) ?? assetPreviewUrl(workspaceId, info.file.path, info.revision);
     if (info.file.mime && (!info.file.width || !info.file.height)) {
       notice.textContent = t("Görsel biçimi okunamadı.", "Could not read the image format.");
     } else if (info.file.width && info.file.height && !withinImagePreviewLimit(info.file.width, info.file.height)) {
@@ -602,7 +653,7 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     } else {
       const source = await checkedRequest(imageUrl, { signal: initialRequest.signal });
       const data = await source.blob();
-      if (!closed) await loadPreview(data);
+      if (!closed) await loadPreview(data, info.file.size);
     }
   } catch (error) {
     if (!closed) {

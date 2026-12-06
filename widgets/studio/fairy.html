@@ -19,11 +19,14 @@
       <button type="button" id="projects" class="bare" title="Show projects" data-tr-title="Projeleri göster" data-tr="Projeler">Projects</button>
       <span data-icon="chevron-right"></span>
       <span id="project-name">FairyGUI</span>
+      <button type="button" id="workspace-view" class="icon-button" hidden></button>
     </div>
     <div class="top-actions">
       <select class="language-select" id="language" aria-label="Language" data-tr-aria-label="Dil"><option value="en" lang="en" selected>English</option><option value="tr" lang="tr">Türkçe</option></select>
       <details class="active-people" id="active-people" hidden></details>
       <a id="screen-board" class="button secondary" target="_blank" rel="opener" hidden data-tr="Ekran panosu">Screen board</a>
+      <a id="controller-matrix" class="icon-button" target="_blank" rel="opener" hidden data-icon="arrange-grid" aria-label="Device and state tests" title="Device and state tests" data-tr-aria-label="Cihaz ve durum testi" data-tr-title="Cihaz ve durum testi"></a>
+      <button type="button" id="workspace-branches" class="button secondary" hidden data-tr="Çalışma dalları">Branches</button>
       <button type="button" class="revision-label bare" id="revision" title="Return to current revision" data-tr-title="Güncel revizyona dön" hidden disabled></button>
       <button type="button" id="settings" class="icon-button" aria-label="Project settings" data-tr-aria-label="Proje ayarları" title="Project settings" data-tr-title="Proje ayarları" data-icon="settings" hidden></button>
       <button type="button" id="versions" class="icon-button" aria-label="Revision history" data-tr-aria-label="Revizyon geçmişi" title="Revision history" data-tr-title="Revizyon geçmişi" data-icon="history" hidden></button>
@@ -117,6 +120,7 @@
       </div>
       <div class="preview-tools" id="preview-tools">
         <select id="canvas-mode" aria-label="Canvas mode" data-tr-aria-label="Tuval kipi"><option value="edit" data-tr="Düzenleme">Edit</option><option value="preview" data-tr="Önizleme">Preview</option></select>
+        <select id="followed-canvas-mode" aria-label="Presenter canvas mode" data-tr-aria-label="Sunucunun tuval kipi" disabled hidden><option value="edit" data-tr="Düzenleme">Edit</option><option value="preview" data-tr="Önizleme">Preview</option></select>
         <button type="button" id="play-mode" class="button quiet" aria-pressed="false" disabled><span data-icon="play"></span><span id="play-mode-label" data-tr="Oynat">Play</span></button>
         <div class="device-controls">
           <label class="inline"><span data-tr="Profil">Device</span><select id="device"><option value="" data-tr="Bileşen ölçüsü">Component size</option></select></label>

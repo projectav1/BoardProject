@@ -11,12 +11,14 @@ import { inspectProject, parseXml, applyXmlOperations, normalizeLegacyLoader3D }
 import { openFairyStore, pathKey, RequestError, sha256 } from './lib/fairy-store.mjs';
 import { sourceZip } from './lib/fairy-zip.mjs';
 import { createNativePublisher } from './lib/fairy-native.mjs';
+import { createLanAccess } from './lib/fairy-lan.mjs';
 import { prepareResourcePackage, readResourcePackage } from './lib/fairy-transfer.mjs';
 import { createYouTrackBridge, youTrackConnectPage } from './lib/fairy-youtrack.mjs';
 import { imageRegistry, imageSize, rasterMime, readImageResource, readStaticPngSize, replacementSize, updateImageResource } from './lib/fairy-image.mjs';
+import { tgaPng } from './widgets/studio/fairy-image-binary.mjs';
 import { toolbarCursorArea } from './widgets/studio/fairy-cursor-controls.mjs';
 import { validSharedInputEdit, validSharedInputRestore, validSharedInputText } from './widgets/studio/fairy-input.mjs';
-import { livePanelFields, livePanelNames, liveSceneField, liveSceneFields, patchLiveScene } from './widgets/studio/fairy-live-scene.mjs';
+import { livePanelFields, livePanelNames, liveSceneField, liveSceneFields, liveXmlName, patchLiveScene } from './widgets/studio/fairy-live-scene.mjs';
 import { apiLanguage, localizedError, localizedWarnings, localizedJob, localizedHistory } from './lib/fairy-api-language.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -53,12 +55,11 @@ const liveScrollDeltaLimit = 4096;
 const livePeerPattern = /^[a-f0-9]{24}$/;
 const liveKeyPattern = /^[A-Za-z0-9_:-]{1,500}$/;
 const liveScrollKeyPattern = /^root[:/][A-Za-z0-9_:-]+(?:\/[A-Za-z0-9_:-]+)*$/;
-const liveXmlName = /^[:_\p{L}][:_\p{L}\p{M}\p{N}.\-\u00b7\u200c\u200d\u203f\u2040]{0,127}$/u;
 const prototypeKeys = new Set(['__proto__', 'constructor', 'prototype']);
 const liveMapOptions = ['pages', 'objectVisibility', 'interactions'];
 const liveObservationFields = ['scroll', 'controllers', 'buttons', 'frames', 'gears', 'positions', 'layouts', 'safeLayouts', 'loaderSizes', 'textAlpha', 'orders', 'buttonProperties', 'movies', 'skeletons'];
 const liveOptions = ['device', 'orientation', 'safeArea', 'showSafeArea', 'branch', 'transition', 'sampleValues', 'playing', 'playSession',
-  'hiddenIds', 'observation', 'groupScope', 'colorSpace', ...liveMapOptions];
+  'hiddenIds', 'observation', 'groupScope', 'colorSpace', 'templateDrafts', 'visibilityByScope', ...liveMapOptions];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const projectAssets = /^assets(?:_[^/]+)?\//;
 const jsonSettings = /^settings\/[^/]+\.json$/i;
@@ -259,10 +260,12 @@ function validLiveInteraction(interaction) {
   const { kind, value } = interaction;
   if (value === undefined || kind === 'play-release' && value === 'click') return true;
   const rightClick = kind === 'play' && value?.button === 2;
+  const doubleClick = kind === 'play-release' && value?.doubleClick === true;
   return (kind === 'play' || kind === 'play-release') &&
-    presenceShape(value, rightClick ? [...livePlayModifierKeys, 'button'] : livePlayModifierKeys) &&
+    presenceShape(value, rightClick ? [...livePlayModifierKeys, 'button']
+      : doubleClick ? [...livePlayModifierKeys, 'doubleClick'] : livePlayModifierKeys) &&
     livePlayModifierKeys.every(key => Object.hasOwn(value, key) && typeof value[key] === 'boolean') &&
-    (rightClick || livePlayModifierKeys.some(key => value[key]));
+    (rightClick || doubleClick || livePlayModifierKeys.some(key => value[key]));
 }
 
 function interactionMatchesPlay(action, { playing, playSession }) {
@@ -322,6 +325,10 @@ function validLiveOptions(options) {
       (options.colorSpace !== undefined && options.colorSpace !== 'gamma' && options.colorSpace !== 'linear') ||
       (options.groupScope !== undefined && !liveControlText(options.groupScope, 1)) ||
       (options.hiddenIds !== undefined && (!Array.isArray(options.hiddenIds) || options.hiddenIds.some(id => typeof id !== 'string')))) return false;
+  const scopes = options.visibilityByScope;
+  if (scopes !== undefined && (!liveMap(scopes) || scopes.some(([scope, items]) =>
+    scope.length > 500 || !liveScrollKeyPattern.test(scope) || !liveMap(items) || items.some(([id, view]) =>
+      !liveControlText(id, 1) || !presenceShape(view, ['visible']) || typeof view.visible !== 'boolean')))) return false;
   const observation = options.observation;
   if (observation !== undefined && (!presenceShape(observation, liveObservationFields) ||
       liveObservationFields.some(key => observation[key] !== undefined && !liveMap(observation[key])) ||
@@ -368,7 +375,19 @@ function validLiveOptions(options) {
     return presenceObject(value) && Object.entries(value).every(([key, entry]) =>
       key.length <= 500 && !prototypeKeys.has(key) && inspect(entry, depth + 1));
   }
-  return inspect(options, 0);
+  if (options.templateDrafts === undefined) return inspect(options, 0);
+  const { templateDrafts, ...fields } = options;
+  if (!Array.isArray(templateDrafts) || templateDrafts.length > liveNodeLimit) return false;
+  const paths = new Set();
+  for (const entry of templateDrafts) {
+    if (!Array.isArray(entry) || entry.length !== 3) return false;
+    const [path, hash, root] = entry;
+    if (typeof path !== 'string' || path.length > 1024 || !projectAssets.test(path) || !/\.xml$/i.test(path) ||
+        /[\\\x00-\x1f]/.test(path) || path.split('/').some(part => !part || part === '.' || part === '..') ||
+        paths.has(path) || typeof hash !== 'string' || !hashPattern.test(hash) || !validLiveXml(root)) return false;
+    paths.add(path);
+  }
+  return inspect(fields, 0);
 }
 
 function validLiveScene(scene, validated) {
@@ -376,7 +395,11 @@ function validLiveScene(scene, validated) {
       scene.root.key !== '0' || typeof scene.editing !== 'boolean' || !liveKeys(scene.selection) ||
       ((!validated || scene.options !== validated.options) && !validLiveOptions(scene.options)) ||
       (scene.panels !== undefined && scene.panels !== validated?.panels && !validLivePanels(scene.panels))) return false;
-  if (scene.root === validated?.root) return true;
+  return scene.root === validated?.root || validLiveXml(scene.root);
+}
+
+function validLiveXml(root) {
+  if (root?.tag !== 'component' || root.key !== '0') return false;
   const keys = new Set();
   function inspect(node, depth) {
     if (depth > 64 || keys.size >= liveNodeLimit || !presenceShape(node, ['tag', 'key', 'attrs', 'children']) ||
@@ -389,19 +412,42 @@ function validLiveScene(scene, validated) {
     keys.add(node.key);
     return node.children.every(child => inspect(child, depth + 1));
   }
-  return inspect(scene.root, 0);
+  return inspect(root, 0);
 }
 
-const liveRootLengths = new WeakMap();
-function liveSceneBytes(scene) {
-  const { root, ...fields } = scene;
-  let rootBytes = liveRootLengths.get(root);
-  if (rootBytes === undefined) {
-    rootBytes = Buffer.byteLength(JSON.stringify(root));
-    liveRootLengths.set(root, rootBytes);
+const liveObjectLengths = new WeakMap();
+const livePanelLengths = new WeakMap();
+function liveObjectBytes(value) {
+  let bytes = liveObjectLengths.get(value);
+  if (bytes === undefined) {
+    bytes = Buffer.byteLength(JSON.stringify(value));
+    liveObjectLengths.set(value, bytes);
   }
-  // The other fields are required, so adding the root contributes its key, colon and comma.
-  return Buffer.byteLength(JSON.stringify(fields)) + Buffer.byteLength('"root":,') + rootBytes;
+  return bytes;
+}
+function livePanelsBytes(panels, previous) {
+  let cached = livePanelLengths.get(panels);
+  if (cached) return cached.bytes;
+  const before = previous && livePanelLengths.get(previous);
+  const fields = new Map();
+  let bytes = 2;
+  for (const [key, value] of Object.entries(panels)) {
+    if (value === undefined) continue;
+    const old = before?.fields.get(key);
+    const length = old?.value === value ? old.length :
+      Buffer.byteLength(JSON.stringify(key)) + 1 + Buffer.byteLength(JSON.stringify(value));
+    if (fields.size) bytes++;
+    bytes += length;
+    fields.set(key, { value, length });
+  }
+  livePanelLengths.set(panels, { bytes, fields });
+  return bytes;
+}
+function liveSceneBytes(scene, previous) {
+  const { root, panels, ...fields } = scene;
+  // Required fields remain, so each omitted object contributes its key, colon and comma.
+  return Buffer.byteLength(JSON.stringify(fields)) + Buffer.byteLength('"root":,') + liveObjectBytes(root) +
+    (panels === undefined ? 0 : Buffer.byteLength('"panels":,') + livePanelsBytes(panels, previous?.panels));
 }
 
 function validLiveDraft(live) {
@@ -809,15 +855,49 @@ function transformFile(original, change) {
   }
 }
 
-export function createServer({ source, editor, trustedLuaRoot, authorize = localAuthorization, store: injectedStore, youTrack } = {}) {
+export function createServer({ source, editor, trustedLuaRoot, authorize = localAuthorization, store: injectedStore, youTrack, lan } = {}) {
+  if (lan && (youTrack || source || editor || trustedLuaRoot)) {
+    throw new Error('Yerel ağ kipi YouTrack, sunucu klasöründen içe aktarma veya yerel FairyGUI yayın ayarlarıyla birlikte çalıştırılamaz.');
+  }
   const data = join(root, '.fairyboard');
   const store = injectedStore ?? openFairyStore(data);
   const hosted = createYouTrackBridge(youTrack, store.workspace);
-  const authorizeRequest = hosted?.authorize ?? authorize;
+  function grantWorkspace(id) {
+    if (!hosted || id === undefined) return id;
+    const access = store.access?.(id);
+    return access?.grantWorkspaceId && access.grantOrigin === hosted.origin ? access.grantWorkspaceId : id;
+  }
+  const authorizeRequest = hosted ? (request, options) => hosted.authorize(request,
+    { ...options, workspaceId: grantWorkspace(options.workspaceId) }) : authorize;
+  function workspaceSummary(workspace, actor) {
+    const creator = store.access?.(workspace.id)?.creatorIdentity;
+    return { ...workspace, canManageView: Boolean(creator && creator === actor.identity) };
+  }
+  function requireTeamView(id) {
+    if (store.workspace(id).teamVisible === false) throw new RequestError(403, 'team_view_private', 'Bu projenin ekip görünümü kapalı.');
+  }
   const imports = new Map();
   const cursors = new Map();
   const catalogs = new Map();
   const rasterSizes = new Map();
+  const tgaPreviews = new Map();
+  function tgaPreview(file, filename) {
+    let pending = tgaPreviews.get(file.hash);
+    if (!pending) {
+      pending = readFile(filename).then(tgaPng).then(async png => {
+        if (!png) throw new RequestError(422, 'image_resource_invalid', 'TGA görseli çözümlenemedi veya önizleme sınırını aşıyor.');
+        if (png.size > 4 * 1024 * 1024 && tgaPreviews.get(file.hash) === pending) tgaPreviews.delete(file.hash);
+        return Buffer.from(await png.arrayBuffer());
+      }).catch(error => {
+        if (tgaPreviews.get(file.hash) === pending) tgaPreviews.delete(file.hash);
+        throw error;
+      });
+    }
+    tgaPreviews.delete(file.hash);
+    tgaPreviews.set(file.hash, pending);
+    if (tgaPreviews.size > 8) tgaPreviews.delete(tgaPreviews.keys().next().value);
+    return pending;
+  }
   async function populateRasterSizes(catalog, files) {
     const byPath = new Map(files.map(file => [file.path, file]));
     const images = catalog.resources.filter(resource => /\.png$/i.test(resource.path) && byPath.has(resource.path));
@@ -928,7 +1008,16 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
   function wakeCursors(state) {
     if (!state) return;
     state.version += 1;
+    state.roomVersion = state.version;
     for (const finish of state.waiting.values()) finish();
+  }
+  function wakeLiveCursors(state, liveId) {
+    // Scene frames retain their monotone presence version. Stationary room readers can keep waiting;
+    // a matching healthy stream already delivers the followed scene without another POST.
+    state.version += 1;
+    for (const [key, finish] of state.waiting) {
+      if (state.room.get(key)?.watchId === liveId && !state.presenceReaders.get(key)?.receivesLiveView(liveId)) finish();
+    }
   }
   function expireCursors(state, now) {
     let expired;
@@ -991,14 +1080,14 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       }
       const image = readImageResource(xml, registry.path, file.path, trunkText);
       const mime = rasterMime(file.path);
-      const size = mime ? imageSize(await readFile(store.blobPath(file.hash, file.size)), mime) : null;
+      const size = mime ? imageSize(await readFile(store.blobPath(file.hash, file.size)), mime) : image.settings.vectorSize;
       return {
         xml, image, trunkText, registry, file,
         metadata: {
           revision: file.revision,
           file: { path: file.path, hash: file.hash, size: file.size, mime,
-            width: size?.[0] ?? (Number(image.attrs.width) || null),
-            height: size?.[1] ?? (Number(image.attrs.height) || null) },
+            width: size ? size[0] : Number(image.attrs.width) || null,
+            height: size ? size[1] : Number(image.attrs.height) || null },
           registry: { path: registry.path, hash: registry.hash },
           attrs: image.attrs, settings: image.settings, atlases: image.atlases,
         }
@@ -1027,13 +1116,14 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     const replacement = await body(request, maxFile);
     const { registry, file, image } = state;
     const { mime, width, height } = state.metadata.file;
-    let dimensions = width > 0 && height > 0 ? [width, height] : null;
+    let dimensions = image.settings.vectorSize ?? (width > 0 && height > 0 ? [width, height] : null);
     let xml;
     let nextImage;
     try {
       if (replacement.length) dimensions = replacementSize(replacement, mime);
       xml = updateImageResource(state.xml, image, input.settings, dimensions, { replacing: replacement.length > 0 });
       nextImage = readImageResource(xml, registry.path, file.path, state.trunkText);
+      dimensions = nextImage.settings.vectorSize ?? dimensions;
     } catch (error) {
       throw new RequestError(422, 'image_edit_invalid', error.message);
     }
@@ -1107,17 +1197,24 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     })) {
       throw new RequestError(409, 'source_changed', 'FairyGUI kaynağı içe aktarma sırasında değişti.');
     }
-    return store.create({ files, name: basename(projectRoot) || catalog.name, entry: catalog.entry, sourceKey, author: actor.name });
+    return store.create({ files, name: basename(projectRoot) || catalog.name, entry: catalog.entry, sourceKey, author: actor.name, creatorIdentity: actor.identity });
   }
 
-  async function auth(request, workspaceId, write = false) {
+  async function auth(request, workspaceId, write = false, recoverSubject = false) {
     const actor = await authorizeRequest(request, { workspaceId, write });
-    if (!actor && hosted?.canRequestSession(workspaceId, write)) {
+    if (!actor && hosted?.canRequestSession(grantWorkspace(workspaceId), write)) {
       throw new RequestError(401, 'youtrack_session_required', 'YouTrack oturumu gerekli. Atölye’yi YouTrack proje sekmesinden yeniden açın.');
     }
     const expectedSubject = hosted ? request.headers['x-atolye-subject'] : undefined;
+    const previousSubject = actor && expectedSubject !== undefined && actor.subject !== expectedSubject &&
+      hosted?.previousSubject(actor, grantWorkspace(workspaceId), expectedSubject);
     if (actor && expectedSubject !== undefined && actor.subject !== expectedSubject) {
-      throw new RequestError(403, 'youtrack_account_changed', 'YouTrack hesabı değişti. Devam etmek için önceki hesabınızla Atölye’yi açın.');
+      if (!previousSubject) {
+        throw new RequestError(403, 'youtrack_account_changed', 'YouTrack hesabı değişti. Devam etmek için önceki hesabınızla Atölye’yi açın.');
+      }
+      if (!recoverSubject) {
+        throw new RequestError(401, 'youtrack_session_required', 'YouTrack oturumu gerekli. Atölye’yi YouTrack proje sekmesinden yeniden açın.');
+      }
     }
     if (!actor || !['viewer', 'editor'].includes(actor.role) ||
         typeof actor.name !== 'string' || !actor.name.trim() || actor.name.length > 120 ||
@@ -1128,7 +1225,8 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     const avatarUrl = avatar && ['https:', 'http:'].includes(avatar.protocol) && !avatar.username && !avatar.password ? avatar.href : null;
     const name = actor.name.trim();
     const identity = typeof actor.id === 'string' && actor.id.trim() && actor.id.length <= 256 ? 'id:' + actor.id.trim() : 'name:' + name;
-    return { role: actor.role, name, avatarUrl, identity, subject: hosted ? actor.subject : undefined };
+    return { role: actor.role, name, avatarUrl, identity, subject: hosted ? actor.subject : undefined,
+      ...(recoverSubject && previousSubject && { previousSubject }) };
   }
 
   function peerIdentity(request, id, session, actor) {
@@ -1152,13 +1250,16 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
   }
 
   function liveWatchFrame(entry, watch, descriptor) {
-    const { version, scene, sceneVersion, sceneBase, fieldVersions, gesture, tooltip, movieClock } = entry.live;
+    const { version, scene, sceneVersion, sceneBase, fieldVersions, rootDelta, gesture, tooltip, movieClock } = entry.live;
     if (version <= watch.version) return;
     const frame = { ...descriptor, sceneVersion, gesture, tooltip, movieClock };
     if (watch.delta && watch.sceneVersion >= sceneBase && watch.sceneVersion < sceneVersion) {
       const changes = {};
       for (const [field, changedAt] of Object.entries(fieldVersions)) {
-        if (changedAt > watch.sceneVersion) changes[field] = liveSceneField(scene, field);
+        if (changedAt <= watch.sceneVersion) continue;
+        if (field === 'root' && watch.rootAttrs && rootDelta && watch.sceneVersion >= rootDelta.base) {
+          changes.rootAttrs = rootDelta.edits;
+        } else changes[field] = liveSceneField(scene, field);
       }
       frame.delta = { base: watch.sceneVersion, changes };
     } else if (watch.sceneVersion !== sceneVersion) frame.scene = scene;
@@ -1171,7 +1272,8 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     const followed = url.searchParams.get('watch');
     const sourceVersion = url.searchParams.get('sceneVersion');
     const sentView = { version: Number(url.searchParams.get('version') ?? 0),
-      sceneVersion: sourceVersion === null ? undefined : Number(sourceVersion), delta: true };
+      sceneVersion: sourceVersion === null ? undefined : Number(sourceVersion), delta: true,
+      rootAttrs: url.searchParams.get('rootAttrs') === '1' };
     if (followed !== null && (!livePeerPattern.test(followed) || !Number.isSafeInteger(sentView.version) || sentView.version < 0 ||
         sentView.sceneVersion !== undefined && (!Number.isSafeInteger(sentView.sceneVersion) ||
           sentView.sceneVersion < 1 || sentView.sceneVersion > sentView.version))) {
@@ -1196,7 +1298,10 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
             Date.now() - entry.seen < cursorLifetime) return entry;
       }
     };
-    const reader = { close, flush, followed };
+    const reader = { close, flush, followed, receivesLiveView(liveId) {
+      return followed === liveId && matches(state.room.get(key)) && !response.destroyed && !output.destroyed &&
+        !output.writableNeedDrain && !response.writableNeedDrain;
+    } };
     readers.set(key, reader);
     response.once('close', cleanup);
     const compressed = Boolean(followed) && acceptsGzip(request.headers['accept-encoding']);
@@ -1216,12 +1321,18 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
 
     function cleanup() {
       clearInterval(timer);
-      if (readers.get(key) === reader) readers.delete(key);
+      releaseReader();
       if (compressed) output.destroy();
+    }
+    function releaseReader() {
+      if (readers.get(key) !== reader) return;
+      readers.delete(key);
+      // A stream failure must immediately release the pending fallback read.
+      state.waiting.get(key)?.();
     }
     function close() {
       clearInterval(timer);
-      if (readers.get(key) === reader) readers.delete(key);
+      releaseReader();
       if (output.writableNeedDrain || response.writableNeedDrain) response.destroy();
       else if (!response.destroyed) output.end();
     }
@@ -1235,6 +1346,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       sending = true;
       try {
         const current = await auth(request, id, !followed);
+        requireTeamView(id);
         if (response.destroyed || readers.get(key) !== reader) return;
         entry = state.room.get(key);
         if (!matches(entry) || current.identity !== actor.identity || current.subject !== actor.subject || current.role !== actor.role) return close();
@@ -1271,6 +1383,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     }
     const editor = actor.role === 'editor';
     const input = await jsonBody(request, false, editor ? liveBodyLimit : liveViewerBodyLimit, editor);
+    requireTeamView(id);
     const { session, sequence, point, area = 'canvas', screen, target, live, watch, interaction, interactionBatch, interactionAck,
       interactionSequence, since, active = true } = input;
     if (typeof session !== 'string' || !uuidPattern.test(session) || !Number.isSafeInteger(sequence) || sequence < 1 ||
@@ -1288,9 +1401,10 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
         throw invalid('İmleç oturumu veya konumu geçersiz.');
       }
     }
-    if (watch !== undefined && (!presenceShape(watch, ['id', 'version', 'sceneVersion', 'delta']) || typeof watch.id !== 'string' ||
+    if (watch !== undefined && (!presenceShape(watch, ['id', 'version', 'sceneVersion', 'delta', 'rootAttrs']) || typeof watch.id !== 'string' ||
         !livePeerPattern.test(watch.id) || !Number.isSafeInteger(watch.version) || watch.version < 0 ||
         watch.delta !== undefined && typeof watch.delta !== 'boolean' ||
+        watch.rootAttrs !== undefined && typeof watch.rootAttrs !== 'boolean' ||
         watch.sceneVersion !== undefined && (!Number.isSafeInteger(watch.sceneVersion) ||
           watch.sceneVersion < 1 || watch.sceneVersion > watch.version))) {
       throw invalid(language === 'tr' ? 'Canlı izleme isteği geçersiz.' : 'The live watch request is invalid.');
@@ -1314,12 +1428,13 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       if (writer.identity !== actor.identity) throw new RequestError(403, 'forbidden', 'Bu çalışma alanı için gerekli izin yok.');
     }
     if (response.destroyed) return;
+    requireTeamView(id);
     let head = store.workspace(id).revision;
     const revision = fileRevision(url) ?? head;
     if (revision > head) throw new RequestError(404, 'revision_not_found', 'Bu revizyon bulunamadı.', { revision: head });
     const component = path ? store.file(id, path, revision).path : undefined;
     let state = cursors.get(id);
-    if (!state) cursors.set(id, state = { room: new Map(), waiting: new Map(), presenceReaders: new Map(), noteVersions: new Map(), version: 0 });
+    if (!state) cursors.set(id, state = { room: new Map(), waiting: new Map(), presenceReaders: new Map(), noteVersions: new Map(), version: 0, roomVersion: 0 });
     const { room } = state;
     let now = Date.now();
     expireCursors(state, now);
@@ -1358,9 +1473,11 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
         }
         let sceneBase = publication?.sceneBase;
         let fieldVersions = publication?.fieldVersions;
+        let rootDelta = publication?.rootDelta;
         if (live.scene) {
           sceneBase = live.version;
           fieldVersions = {};
+          rootDelta = undefined;
         } else if (live.delta) {
           const { changes } = live.delta;
           if (!(changes.panels ?? Boolean(scene.panels)) &&
@@ -1368,18 +1485,21 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
             throw invalid(language === 'tr' ? 'Canlı panel değişikliği geçersiz.' : 'The live panel update is invalid.');
           }
           const patched = patchLiveScene(scene, changes);
-          if (!validLiveScene(patched, scene) || liveSceneBytes(patched) > liveBodyLimit) {
+          if (!validLiveScene(patched, scene) || liveSceneBytes(patched, scene) > liveBodyLimit) {
             throw invalid(language === 'tr' ? 'Canlı taslak veya sahne geçersiz.' : 'The live draft or scene is invalid.');
           }
           scene = patched;
+          // Keep the last root transition only. Lagging watchers receive the canonical root.
+          if (changes.rootAttrs) rootDelta = { base: fieldVersions.root ?? sceneBase, edits: changes.rootAttrs };
+          else if (Object.hasOwn(changes, 'root')) rootDelta = undefined;
           fieldVersions = { ...fieldVersions };
-          for (const field of Object.keys(changes)) fieldVersions[field] = live.version;
+          for (const field of Object.keys(changes)) fieldVersions[field === 'rootAttrs' ? 'root' : field] = live.version;
           if (changes.panels === false) {
             for (const field of livePanelFields) fieldVersions[field] = live.version;
           }
         }
         liveVersion = live.version;
-        publication = { version: live.version, dirty: live.dirty, scene, sceneBase, fieldVersions,
+        publication = { version: live.version, dirty: live.dirty, scene, sceneBase, fieldVersions, rootDelta,
           sceneVersion: live.scene || live.delta ? live.version : publication.sceneVersion, gesture: live.gesture,
           movieClock: live.movieClock?.[0] === performance.timeOrigin &&
             (scene.options.observation?.movies?.length || scene.options.observation?.skeletons?.length)
@@ -1411,10 +1531,13 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
         liveId, liveVersion, live: publication, interactions: queued, interactionDelivery,
         interactionSequence: enqueueInteraction && interactionBatch === undefined && interactionSequence !== undefined ? interactionSequence : receivedInteraction });
       void state.presenceReaders.get(key)?.flush();
-      if (moved || active !== previous?.active || publication !== previous?.live || watch?.id !== previous?.watchId ||
+      const changedPublication = publication !== previous?.live;
+      const changedDescriptor = changedPublication && (!publication || !previous?.live || publication.dirty !== previous.live.dirty);
+      if (moved || active !== previous?.active || changedDescriptor || watch?.id !== previous?.watchId ||
           actor.name !== previous?.name || color !== previous?.color || Boolean(screen) !== Boolean(previous?.screen) ||
           screen?.some((axis, index) => axis !== previous?.screen?.[index])) wakeCursors(state);
-      if (publication !== previous?.live) wakeLiveView(state, liveId);
+      else if (changedPublication) wakeLiveCursors(state, liveId);
+      if (changedPublication) wakeLiveView(state, liveId);
     }
     if (enqueueInteraction) {
       for (const [sessionKey, entry] of room) {
@@ -1440,7 +1563,9 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       }
       if (interactionBatch !== undefined) room.get(key).interactionSequence = interactionSequence;
     }
-    if (active && fresh && since === state.version && live === undefined && !commands.length &&
+    const unseenLiveView = watch && !state.presenceReaders.get(key)?.receivesLiveView(watch.id) &&
+      [...room.values()].some(entry => entry.active && entry.liveId === watch.id && entry.live?.version > watch.version);
+    if (active && fresh && since >= state.roomVersion && since <= state.version && !unseenLiveView && live === undefined && !commands.length &&
         interactionAck !== undefined && !room.get(key)?.interactionDelivery) {
       await waitForCursors(state, key, response);
       if (response.destroyed) return;
@@ -1449,6 +1574,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       if (current.identity !== actor.identity || current.role !== actor.role) {
         throw new RequestError(403, 'forbidden', 'Bu çalışma alanı için gerekli izin yok.');
       }
+      requireTeamView(id);
       head = store.workspace(id).revision;
       now = Date.now();
       const entry = room.get(key);
@@ -1503,8 +1629,10 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       interactionStream: editor && interactionAck !== undefined ? true : undefined,
       presenceSceneStream: true,
       playSessionScoped: interactionAck !== undefined ? true : undefined,
+      playDoubleClick: true,
       presenceGzip: editor || undefined,
       presenceSceneDelta: true,
+      presenceRootAttrs: true,
       tooltipPresence: true,
       moviePlaybackPresence: true,
       skeletonPlaybackPresence: true,
@@ -1561,7 +1689,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
         const catalog = await inspect(staged, file => readFile(file.filename));
         const name = nameValue(input.name, catalog.name);
         const files = staged.map(file => ({ path: file.path, ...store.put(readFileSync(file.filename)) }));
-        const result = store.create({ files, entry: catalog.entry, name, sourceKey: null, author: actor.name });
+        const result = store.create({ files, entry: catalog.entry, name, sourceKey: null, author: actor.name, creatorIdentity: actor.identity });
         discard(id);
         return json(response, result, 201);
       } finally {
@@ -1583,7 +1711,17 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     const url = new URL(request.url, 'http://localhost');
     const parts = url.pathname.split('/').filter(Boolean);
     const api = parts[0] === 'api';
-    checkLocal(request, api, hosted?.origin);
+    if (lan) {
+      const { host, origin, 'sec-fetch-site': site } = request.headers;
+      if (!lan.accepts(request) || origin !== undefined && origin !== 'http://' + host ||
+          api && site && site !== 'same-origin' && site !== 'none') {
+        throw new RequestError(403, 'forbidden', 'İstek Atölye yerel ağ adresinden gelmeli.');
+      }
+      if (!lan.authorized(request)) {
+        response.setHeader('WWW-Authenticate', 'Basic realm="Atolye LAN", charset="UTF-8"');
+        throw new RequestError(401, 'lan_access_required', 'Atölye yerel ağ anahtarı gerekli.');
+      }
+    } else checkLocal(request, api, hosted?.origin);
     if (hosted && url.pathname === '/fairy/connect' && request.method === 'GET') {
       const connectLanguage = url.searchParams.get('lang');
       return youTrackConnectPage(response, ['en', 'tr'].includes(connectLanguage) ? connectLanguage : language);
@@ -1611,14 +1749,14 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
 
     if (parts.length === 2 && request.method === 'GET') {
       const requested = hosted ? url.searchParams.get('workspace') ?? undefined : undefined;
-      const actor = await auth(request, requested);
+      const actor = await auth(request, requested, false, true);
       const workspaces = [];
       const expectedSubject = hosted ? request.headers['x-atolye-subject'] : undefined;
       for (const workspace of store.list()) {
         const permitted = await authorizeRequest(request, { workspaceId: workspace.id, write: false });
         if (permitted && ['viewer', 'editor'].includes(permitted.role) &&
             (expectedSubject === undefined || permitted.subject === actor.subject)) {
-          workspaces.push(hosted ? { ...workspace, role: permitted.role } : workspace);
+          workspaces.push({ ...workspaceSummary(workspace, { identity: typeof permitted.id === 'string' ? 'id:' + permitted.id.trim() : 'name:' + permitted.name.trim() }), ...(hosted && { role: permitted.role }) });
         }
       }
       const configured = !hosted && source ? await realpath(source).catch(() => null) : null;
@@ -1627,7 +1765,8 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       const choices = workspaces.map((item) => imported?.id === item.id ? { ...item, name: preset.name } : item);
       const nativeColorSpace = hosted ? undefined : await nativePublisher?.colorSpace();
       return json(response, { workspaces: choices, preset, nativePublish: !!nativePublisher,
-        nativeLua: !!nativePublisher?.luaAvailable, nativeColorSpace, youTrack: hosted ? { role: actor.role, subject: actor.subject } : undefined });
+        nativeLua: !!nativePublisher?.luaAvailable, nativeColorSpace,
+        youTrack: hosted ? { role: actor.role, subject: actor.subject, ...(actor.previousSubject && { previousSubject: actor.previousSubject }) } : undefined });
     }
     if (parts.length === 3 && parts[2] === 'import-source' && request.method === 'POST') {
       const actor = await auth(request, undefined, true);
@@ -1641,31 +1780,65 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       const transfer = readResourcePackage(await body(request, maxFile), url.searchParams.get('name') || 'FairyGUI.fairypackage');
       const files = transfer.files.map((file) => ({ path: projectPath(file.path), ...store.put(file.bytes) }));
       await inspect(files, file => readFile(store.blobPath(file.hash, file.size)));
-      return json(response, store.create({ files, entry: transfer.entry, name: transfer.name, sourceKey: null, author: actor.name }), 201);
+      return json(response, store.create({ files, entry: transfer.entry, name: transfer.name, sourceKey: null, author: actor.name, creatorIdentity: actor.identity }), 201);
     }
     const [, , id, action] = parts;
     if (parts.length !== 4 || !uuidPattern.test(id ?? '')) throw new RequestError(404, 'not_found', 'İşlem bulunamadı.');
     if (request.method === 'POST' && action === 'presence') {
       const requestTime = performance.now();
-      return cursorPresence(request, response, id, url, await auth(request, id), language, requestTime);
+      const actor = await auth(request, id);
+      requireTeamView(id);
+      return cursorPresence(request, response, id, url, actor, language, requestTime);
     }
     if (request.method === 'GET' && action === 'presence') {
-      return streamPresence(request, response, id, url, await auth(request, id, !url.searchParams.has('watch')), language);
+      const actor = await auth(request, id, !url.searchParams.has('watch'));
+      requireTeamView(id);
+      return streamPresence(request, response, id, url, actor, language);
     }
-    const actor = await auth(request, id, request.method !== 'GET');
+    const actor = await auth(request, id, request.method !== 'GET' && action !== 'view');
 
+    if (request.method === 'POST' && action === 'copy') {
+      const input = await jsonBody(request);
+      const source = store.workspace(id);
+      const name = nameValue(input.name, source.name + ' kopyası');
+      if (input.revision !== undefined && !Number.isSafeInteger(input.revision)) throw invalid('Revizyon geçersiz.');
+      const result = store.copy(id, { name, revision: input.revision, author: actor.name, creatorIdentity: actor.identity,
+        grantWorkspaceId: hosted ? grantWorkspace(id) : null, grantOrigin: hosted?.origin });
+      return json(response, workspaceSummary(result, actor), 201);
+    }
+    if (action === 'view' && ['GET', 'POST'].includes(request.method)) {
+      if (request.method === 'POST') {
+        const input = await jsonBody(request);
+        if (typeof input.teamVisible !== 'boolean') throw invalid('Ekip görünümü geçersiz.');
+        if (!workspaceSummary(store.workspace(id), actor).canManageView) throw new RequestError(403, 'forbidden', 'Yalnızca proje sahibi ekip görünümünü değiştirebilir.');
+        store.setTeamVisible(id, input.teamVisible);
+        if (!input.teamVisible) {
+          const state = cursors.get(id);
+          if (state) {
+            state.room.clear();
+            for (const reader of [...state.presenceReaders.values()]) reader.close();
+            wakeCursors(state);
+            cursors.delete(id);
+          }
+        }
+      }
+      return json(response, workspaceSummary(store.workspace(id), actor));
+    }
     if (request.method === 'GET' && action === 'catalog') {
       const entry = revisionCatalog(id, fileRevision(url));
       const catalog = await entry.promise;
       const compress = acceptsGzip(request.headers['accept-encoding']);
-      const encode = () => Buffer.from(JSON.stringify({ ...catalog, warnings: localizedWarnings(catalog.warnings, language) }));
-      if (compress && !entry.compressed.has(language)) {
-        entry.compressed.set(language, gzipBytes(encode(), { level: 4 }).catch(error => {
-          entry.compressed.delete(language);
+      const metadata = workspaceSummary(store.workspace(id), actor);
+      const encode = () => Buffer.from(JSON.stringify({ ...catalog, ...metadata, revision: catalog.revision, workspaceId: id,
+        warnings: localizedWarnings(catalog.warnings, language) }));
+      const compressionKey = language + ':' + JSON.stringify(metadata);
+      if (compress && !entry.compressed.has(compressionKey)) {
+        entry.compressed.set(compressionKey, gzipBytes(encode(), { level: 4 }).catch(error => {
+          entry.compressed.delete(compressionKey);
           throw error;
         }));
       }
-      const bytes = compress ? await entry.compressed.get(language) : encode();
+      const bytes = compress ? await entry.compressed.get(compressionKey) : encode();
       response.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8', 'Content-Length': bytes.length, 'Cache-Control': 'no-store',
         'Content-Language': language, Vary: 'Accept-Language, Accept-Encoding', ...(compress && { 'Content-Encoding': 'gzip' }),
@@ -1731,6 +1904,15 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
         // The root's file hash is not a validator for this larger representation.
         response.removeHeader('ETag');
         return jsonBytes(response, Buffer.from(prefix + dependencies.join(',') + ']}'), 200, undefined, request);
+      }
+      if (/\.tga$/i.test(path) && url.searchParams.get('view') === 'png') {
+        const tag = 'W/"tga-png-v1-' + file.hash + '"';
+        const headers = { 'ETag': tag, 'Cache-Control': 'private, no-cache' };
+        if (matchesStaticTag(request.headers['if-none-match'], tag)) return response.writeHead(304, headers).end();
+        const bytes = await tgaPreview(file, filename);
+        if (response.destroyed) return;
+        return response.writeHead(200, { ...headers, 'Content-Type': 'image/png', 'Content-Length': bytes.length,
+          'Content-Security-Policy': "sandbox; default-src 'none'" }).end(bytes);
       }
       const font = projectAssets.test(path) && /\.(?:ttf|otf|ttc)$/i.test(path) &&
         file.size >= 4096 && file.size <= 2 * 1024 * 1024;
@@ -1885,10 +2067,17 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   let editor = process.env.FAIRYBOARD_EDITOR;
   let trustedLuaRoot = process.env.FAIRYBOARD_LUA_PLUGIN;
   let port = Number(process.env.FAIRYBOARD_PORT ?? 4173);
-  for (let index = 0; index < args.length; index += 2) {
-    const [option, value] = args.slice(index, index + 2);
-    if (!value || !['--source', '--editor', '--lua-plugin', '--port'].includes(option)) {
-      throw new Error('Kullanım: node server.mjs [--source PROJE_KLASÖRÜ] [--editor EDITOR_DOSYASI] [--lua-plugin LUA_EKLENTISI] [--port PORT]');
+  let lanRequested = false, lanAddress;
+  for (let index = 0; index < args.length; index++) {
+    const option = args[index];
+    if (option === '--lan') {
+      lanRequested = true;
+      if (args[index + 1] && !args[index + 1].startsWith('--')) lanAddress = args[++index];
+      continue;
+    }
+    const value = args[++index];
+    if (!value || value.startsWith('--') || !['--source', '--editor', '--lua-plugin', '--port'].includes(option)) {
+      throw new Error('Kullanım: node server.mjs [--lan [IPV4]] [--source PROJE_KLASÖRÜ] [--editor EDITOR_DOSYASI] [--lua-plugin LUA_EKLENTISI] [--port PORT]');
     }
     if (option === '--source') source = value;
     else if (option === '--editor') editor = value;
@@ -1897,17 +2086,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Port 0–65535 arasında olmalı.');
   const { FAIRYBOARD_YOUTRACK_ORIGIN: origin, FAIRYBOARD_YOUTRACK_SECRET: secret,
+    FAIRYBOARD_YOUTRACK_PREVIOUS_SECRET: previousSecret,
     FAIRYBOARD_YOUTRACK_WORKSPACES: mapping } = process.env;
-  const youTrack = origin !== undefined || secret !== undefined || mapping !== undefined
-    ? { origin, secret, workspaces: JSON.parse(mapping ?? '{}') } : undefined;
+  const youTrack = origin !== undefined || secret !== undefined || previousSecret !== undefined || mapping !== undefined
+    ? { origin, secret, previousSecret, workspaces: JSON.parse(mapping ?? '{}') } : undefined;
+  const lan = lanRequested ? createLanAccess(lanAddress) : undefined;
   const server = createServer({
     source: source ? resolve(source) : undefined,
     editor: editor ? resolve(editor) : undefined,
     trustedLuaRoot: trustedLuaRoot ? resolve(trustedLuaRoot) : undefined,
-    youTrack,
+    youTrack, lan,
   });
-  server.listen(port, '127.0.0.1', () => {
-    console.log('Atölye http://127.0.0.1:' + server.address().port);
+  const address = lan?.address ?? '127.0.0.1';
+  server.listen(port, address, () => {
+    console.log(`Atölye http://${address}:${server.address().port}/fairy.html`);
+    if (lan) console.log(`Yerel ağ girişi: kullanıcı atolye, parola ${lan.password}`);
   });
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => server.close());
 }

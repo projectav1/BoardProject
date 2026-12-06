@@ -150,7 +150,8 @@ function skeletonPreview({ playing = false, editing = false, components = [], sc
   const mount = Object.assign(element("div"), { ownerDocument });
   const catalog = { engine: "Unity", settings, resources: [texture, dragonAtlas, spineAtlas, dragon, spine, spineImage, ...components] };
   return { mount, requests, frames, time: (ms) => { now = ms; frames.shift()(); },
-    draw: (xml, extra = {}, controllers = "", rootAttrs = "") => renderPreview({ mount, component: { path: "assets/Test/Rig.xml", revision: 1,
+    draw: (xml, extra = {}, controllers = "", rootAttrs = "", { target = mount, assetsFrom, revision = 1 } = {}) => renderPreview({
+      mount: target, assetsFrom, component: { path: "assets/Test/Rig.xml", revision,
       root: parseXml(`<component size="200,200" ${rootAttrs}>${controllers}<displayList>${xml}</displayList></component>`) }, catalog, assetUrl,
       loadComponent: (path) => components.find((component) => component.path === path),
       onSelect: editing ? () => {} : undefined,
@@ -192,6 +193,52 @@ test("verified PNG dimensions lay out images and loaders before decoding their t
   assert.deepEqual(decoded, [assetUrl(texture.path)]);
   onImageError({ target: pictures[0] });
   assert.deepEqual(warnings.map(({ code }) => code), ["image-read"]);
+});
+
+test("SVG Image and Loader use declared package dimensions and decode missing or invalid axes", async () => {
+  const svg = (id, attrs, extra = {}) => skeletonAsset("image", id, id + ".svg", { attrs, ...extra });
+  const resources = [svg("declared", { width: "80", height: "30" }, { pixelSize: [900, 700] }),
+    svg("partial", { width: "40" }), svg("invalid", { width: "0", height: "bad" }),
+    svg("oversized", { width: "20000", height: "1" })];
+  const view = skeletonPreview({ components: resources });
+  const createElement = view.mount.ownerDocument.createElement;
+  const decoded = [];
+  view.mount.ownerDocument.createElement = tag => {
+    const node = createElement(tag);
+    if (tag === "img") node.decode = async () => { decoded.push(node.src); };
+    return node;
+  };
+  const result = await view.draw('<image id="declared" src="declared"/>' +
+    '<loader id="loader" url="ui://fixture1declared" autoSize="true"/>' +
+    '<image id="partial" src="partial"/>' + '<image id="invalid" src="invalid"/>' +
+    '<image id="oversized" src="oversized"/>');
+  assert.deepEqual(result.diagnostics, []);
+  assert.deepEqual(result.elements.map(({ bounds: { width, height } }) => [width, height]),
+    [[80, 30], [80, 30], [40, 16], [16, 16], [16, 16]]);
+  const pictures = [...descendants(view.mount)].filter(node => node.tag === "image");
+  assert.deepEqual(pictures.map(node => measures(node)), [[80, 30], [80, 30], [40, 16], [16, 16], [16, 16]]);
+  assert.deepEqual(decoded, resources.slice(1).map(resource => assetUrl(resource.path)));
+});
+
+test("SVG Slice and Tile geometry uses package dimensions rather than browser intrinsic dimensions", async () => {
+  const sliced = skeletonAsset("image", "vectorSlice", "slice.svg", {
+    attrs: { width: "12", height: "8", scale: "9grid", scale9grid: "2,1,7,5" },
+  });
+  const view = skeletonPreview({ components: [sliced] });
+  await view.draw('<image id="slice" src="vectorSlice" size="25,17"/>');
+  const masks = [...descendants(view.mount)].filter(node => node.tag === "mask");
+  assert.deepEqual(masks.map(node => measures(node.firstElementChild, ["x", "y", "width", "height"])),
+    [[0, 0, 2, 1], [2, 0, 20, 1], [22, 0, 3, 1],
+      [0, 1, 2, 14], [2, 1, 20, 14], [22, 1, 3, 14],
+      [0, 15, 2, 2], [2, 15, 20, 2], [22, 15, 3, 2]]);
+  const tiled = skeletonAsset("image", "vectorTile", "tile.svg", { attrs: { width: "7", height: "3", scale: "tile" } });
+  const tiles = skeletonPreview({ components: [tiled] });
+  await tiles.draw('<loader id="tile" url="ui://fixture1vectorTile" size="18,8" fill="scaleFree"/>');
+  const nodes = [...descendants(tiles.mount)], uses = nodes.filter(node => node.tag === "use");
+  assert.deepEqual(uses.map(node => measures(node, ["x", "y"])),
+    [[0, 0], [7, 0], [14, 0], [0, 3], [7, 3], [14, 3], [0, 6], [7, 6], [14, 6]]);
+  const clip = nodes.find(node => `url(#${node.id})` === uses[0].parentNode.getAttribute("clip-path"));
+  assert.deepEqual(measures(clip.firstElementChild, ["x", "y", "width", "height"]), [0, 0, 18, 8]);
 });
 
 test("component margins and overflow apply to instances and Play while the standalone document retains authored coordinates", async () => {
@@ -364,8 +411,54 @@ test("device previews use the published texture slot without changing Image, Loa
     .map(node => measures(node.firstElementChild, ["x", "y", "width", "height"]));
   assert.ok(slices.some(slice => slice.join() === "0,0,3,2"));
   assert.ok(slices.some(slice => slice.join() === "3,2,24,10"));
-  const disabled = skeletonPreview({ components, settings: { ...settings, Publish: { includeHighResolution: 7 } } });
-  assert.deepEqual((await draw(disabled, 400)).files, ["a.png", "b.png"]);
+  for (const [Publish, expected] of [
+    [{}, ["a.png", "b.png"]],
+    [{ includeHighResolution: 7 }, ["a@2x.png", "b.png"]],
+    [{ includeHighResolution: 7, include2x: false }, ["a.png", "b.png"]],
+    [{ include2x: false, includeHighResolution: 7 }, ["a@2x.png", "b.png"]],
+    [{ include2x: true, includeHighResolution: 0 }, ["a.png", "b.png"]],
+    [{ includeHighResolution: 0, include2x: true }, ["a@2x.png", "b.png"]],
+  ]) {
+    const configured = skeletonPreview({ components, settings: { ...settings, Publish } });
+    assert.deepEqual((await draw(configured, 400)).files, expected, JSON.stringify(Publish));
+  }
+  const only2 = skeletonPreview({ components, settings: { ...settings, Publish: { includeHighResolution: 3 } } });
+  assert.deepEqual((await draw(only2, 401)).files, ["a@2x.png", "b@3x.jpg"]);
+  assert.deepEqual((await draw(only2, 601)).files, ["a@2x.png", "b.png"]);
+  const shortSlot = skeletonPreview({ components: components.filter(({ id }) => id !== "a4"), settings });
+  assert.deepEqual((await draw(shortSlot, 601)).files, ["a@2x.png", "b.png"]);
+});
+
+test("image-based bitmap glyphs select the device density texture without changing glyph width or advance", async () => {
+  const font = skeletonAsset("font", "densityFont", "Density.fnt");
+  const glyph = skeletonAsset("image", "densityGlyph", "densityGlyph.png", { pixelSize: [8, 10] });
+  const glyph2 = skeletonAsset("image", "densityGlyph2", "densityGlyph@2x.png", { pixelSize: [16, 20] });
+  const glyph3 = skeletonAsset("image", "densityGlyph3", "densityGlyph@3x.png", { pixelSize: [24, 30] });
+  const glyph4 = skeletonAsset("image", "densityGlyph4", "densityGlyph@4x.png", { pixelSize: [32, 40] });
+  const bitmap = 'info size=10 colored=false\ncommon lineHeight=10\nchar id=65 img=densityGlyph xadvance=9';
+  let baseline;
+  for (const [playing, missing3x] of [[true, false], [true, true], [false, false], [false, true]]) {
+    const view = skeletonPreview({ playing, components: [font, glyph, glyph2, ...(!missing3x ? [glyph3] : []), glyph4],
+      bitmaps: new Map([[font.path, bitmap]]), settings: {
+        Adaptation: { designResolutionX: 200, designResolutionY: 200 },
+        Publish: { include2x: true, include3x: true, include4x: true },
+      } });
+    for (const [resolution, expected] of [[200, glyph], [201, glyph2], [401, missing3x ? glyph : glyph3], [601, glyph4], [200, glyph]]) {
+      const result = await view.draw('<text id="letters" xy="0,20" autoSize="both" size="100,40" ' +
+        'font="ui://fixture1densityFont" text="AA"/>',
+      { device: { resolutionX: resolution, resolutionY: resolution }, safeArea: false });
+      assert.deepEqual(result.diagnostics, []);
+      const pictures = [...descendants(view.mount)].filter(node => node.tag === "image");
+      assert.equal(pictures.length, 2);
+      assert.ok(pictures.every(node => node.getAttribute("href") === assetUrl(expected.path)),
+        `resolution ${resolution} must select ${expected.name}`);
+      assert.deepEqual(pictures.map(node => measures(node)), [[8, 10], [8, 10]]);
+      const geometry = { bounds: result.elements[0].bounds,
+        glyphs: pictures.map(node => measures(node, ["x", "y", "width", "height"])) };
+      baseline ??= geometry;
+      assert.deepEqual(geometry, baseline, "glyph width, height, text advance and baseline must remain in source units");
+    }
+  }
 });
 
 // Two RGBA texels, including a transparent, non-black first texel.
@@ -491,6 +584,26 @@ function movieFixture(options = {}) {
   ]);
   return skeletonPreview({ components: [movie], bitmaps: new Map([[movie.path, clip]]), ...options });
 }
+
+test("Team View staging reuses the MovieClip asset but starts with its own playback clock", async () => {
+  const view = movieFixture({ playing: true, screenMatrix: () => screenMatrix(1, 0, 0, 1, 0, 0) });
+  const xml = '<movieclip id="clip" src="film" size="24,20"/>';
+  const film = "assets/Test/Film.jta";
+  const draw = (stage) => view.draw(xml, { playSession: "team" }, "", "", stage);
+  const x = (mount) => Number([...descendants(mount)].find(({ tag }) => tag === "image").getAttribute("x"));
+  await draw();
+  view.time(100);
+  assert.equal(x(view.mount), 10);
+
+  const target = Object.assign(element("div"), { ownerDocument: view.mount.ownerDocument });
+  assert.equal((await draw({ target, assetsFrom: view.mount })).committed, true);
+  assert.deepEqual(view.requests, [film]);
+  assert.equal(x(target), 2);
+  assert.equal(x(view.mount), 10);
+
+  assert.equal((await draw({ target, assetsFrom: view.mount, revision: 2 })).committed, true);
+  assert.deepEqual(view.requests, [film, film]);
+});
 
 test("MovieClip uses one clock for the original and straight RGB frame, including blank frames and Loader fill", async () => {
   const frame = screenMatrix(1, 0, 0, 1, 0, 0);

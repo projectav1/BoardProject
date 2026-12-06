@@ -12,6 +12,7 @@ import { crc32, deflateSync, gunzipSync, gzipSync } from 'node:zlib';
 import { createServer } from '../server.mjs';
 import { createYouTrackBridge } from '../lib/fairy-youtrack.mjs';
 import { enqueueCanvasInteraction } from '../widgets/studio/fairy-presence.mjs';
+import { matchesYouTrackSubject } from '../widgets/studio/fairy-youtrack-session.mjs';
 
 const origin = 'https://atolye.example.test';
 const first = '11111111-1111-4111-8111-111111111111';
@@ -776,6 +777,28 @@ test('hosted scene deltas preserve skipped changes, panel deletion and legacy fu
   assert.deepEqual(reset.scene, scene);
 });
 
+test('a presenter shares nested template drafts with an existing watcher and can clear them', async (t) => {
+  const { viewer, startPresenter } = await playPresenceFixture(t);
+  const presenter = startPresenter();
+  const root = { tag: 'component', key: '0', attrs: {}, children: [] };
+  const template = ['assets/Example/Child.xml', 'f'.repeat(64), { ...root, attrs: { size: '120,80' } }];
+  const scene = { root, editing: true, selection: [], options: { templateDrafts: [template] } };
+  const publish = (sequence, options) => presenter.poll(sequence, {
+    live: { version: sequence, dirty: true, gesture: null, scene: { ...scene, options } },
+  });
+  assert.equal((await publish(1, scene.options)).status, 200);
+  const [{ id }] = (await viewer(1)).body.livePeers;
+  const initial = await viewer(2, { watch: { id, version: 0, delta: true } });
+  assert.deepEqual(initial.body.liveView.scene.options.templateDrafts, [template]);
+  assert.equal((await publish(2, { templateDrafts: [[
+    'assets/../Child.xml', template[1], template[2],
+  ]] })).status, 400);
+  const delta = { base: 1, changes: { options: {} } };
+  assert.equal((await presenter.poll(3, { live: { version: 3, dirty: false, gesture: null, delta } })).status, 200);
+  const continued = await viewer(3, { watch: { id, version: 1, sceneVersion: 1, delta: true } });
+  assert.deepEqual(continued.body.liveView.delta, delta);
+});
+
 test('hosted deltas validate replacement fields and enforce the accumulated UTF-8 size limit', async (t) => {
   const { startPresenter } = await playPresenceFixture(t);
   const presenter = startPresenter();
@@ -790,10 +813,11 @@ test('hosted deltas validate replacement fields and enforce the accumulated UTF-
   const available = 1024 * 1024 - Buffer.byteLength(JSON.stringify({ ...scene, panels: { library, inspector: '' } }));
   const inspector = 'x'.repeat(available);
   assert.equal((await update(2, 1, { panels: true, library, inspector })).status, 200);
-  assert.equal((await update(3, 2, { inspector: inspector + 'x' })).status, 400);
-  assert.equal((await update(4, 2, { options: { playing: 'yes' } })).status, 400);
-  assert.equal((await update(5, 2, { root: { ...root, attrs: {}, children: [{ ...root, attrs: {} }] } })).status, 400);
-  assert.equal((await update(6, 2, { root: { ...root, attrs: {} }, inspector: inspector + 'x' })).body.publishedVersion, 6);
+  assert.equal((await update(3, 2, { options: {} })).status, 200);
+  assert.equal((await update(4, 3, { inspector: inspector + 'x' })).status, 400);
+  assert.equal((await update(5, 3, { options: { playing: 'yes' } })).status, 400);
+  assert.equal((await update(6, 3, { root: { ...root, attrs: {}, children: [{ ...root, attrs: {} }] } })).status, 400);
+  assert.equal((await update(7, 3, { root: { ...root, attrs: {} }, inspector: inspector + 'x' })).body.publishedVersion, 7);
 });
 
 test('hosted Play retries a lost interaction in either direction and acknowledges each batch', async (t) => {
@@ -1362,6 +1386,7 @@ test('hosted Play keeps click modifiers and legacy press and release actions in 
   const otherTab = startPresenter();
   const shown = await presenter.publish(1, true);
   assert.equal(shown.status, 200);
+  assert.equal(shown.body.playDoubleClick, true);
   assert.equal((await otherTab.publish(1, true)).status, 200);
   const watch = { id: shown.body.participants.find(({ self }) => self).liveId, version: 0 };
   const scope = { path, revision: 1 };
@@ -1411,6 +1436,7 @@ test('hosted Play validates the exact click modifier fields and drops releases o
       { ...modifiers, ctrlKey: 0 }, { ...modifiers, metaKey: 'true' }, { ...modifiers, altKey: false },
       { ...modifiers, button: 0 }, { ...modifiers, button: 1 }, { ...modifiers, button: 3 }, { ...modifiers, button: '2' },
       { button: 2 }, { ...modifiers, button: 2, ctrlKey: 0 }, { ...modifiers, button: 2, altKey: false },
+      { ...modifiers, doubleClick: false }, { ...modifiers, doubleClick: 2 }, { doubleClick: true },
     ]) {
       assert.equal((await viewer(1, { watch, interaction: { ...interaction, kind, value } })).status, 400);
     }
@@ -1418,6 +1444,8 @@ test('hosted Play validates the exact click modifier fields and drops releases o
   for (const bad of [
     { ...interaction, kind: 'play-press' }, { ...interaction, kind: 'play', value: 'click' },
     { ...interaction, value: { ...modifiers, button: 2 } },
+    { ...interaction, kind: 'play', value: { ...modifiers, doubleClick: true } },
+    { ...interaction, value: { ...modifiers, button: 2, doubleClick: true } },
   ]) {
     assert.equal((await viewer(1, { watch, interaction: bad })).status, 400);
   }
@@ -1428,6 +1456,9 @@ test('hosted Play validates the exact click modifier fields and drops releases o
   assert.equal((await presenter.publish(3, false)).body.interactions, undefined);
   assert.equal((await viewer(4, { watch, interaction })).status, 200);
   assert.equal((await presenter.publish(4, true)).body.interactions, undefined);
+  const complete = { ...interaction, value: { shiftKey: false, ctrlKey: false, metaKey: false, doubleClick: true } };
+  assert.equal((await viewer(5, { watch, interaction: complete })).status, 200);
+  assert.deepEqual((await presenter.poll(5)).body.interactions?.map(({ value }) => value), [complete.value]);
 });
 
 test('hosted scroll rejects malformed actions and drops commands outside the presenter’s current Play scope', async (t) => {
@@ -1939,6 +1970,93 @@ test('an expired launch ticket cannot create a session', (t) => {
   const { url } = bridge.launch({ ...person, projectId: 'ALARGA', role: 'editor' });
   t.mock.timers.tick(60_001);
   assert.throws(() => bridge.exchange({ headers: { origin } }, new URL(url).hash.slice(1)), { status: 403 });
+});
+
+test('YouTrack reconnect checks once per burst and restores following after verified subject rotation', async () => {
+  const source = await readFile(new URL('../widgets/studio/fairy-editor.mjs', import.meta.url), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const window = new EventTarget();
+  const document = Object.assign(new EventTarget(), { hidden: true, querySelector: () => null });
+  const controls = new Map();
+  const status = [], requests = [], restored = [];
+  const draft = [{ type: 'set', key: '0:1:0', attribute: 'xy', value: '31,27' }];
+  const target = { workspaceId: first, peer: { id: 'presenter' } };
+  const context = {
+    window, document, URLSearchParams, AbortSignal, matchesYouTrackSubject, actors: new URLSearchParams(),
+    busy: false, opening: false, drag: null, numberEdit: null, numberCommit: false,
+    playGestures: new Set(), historicalRevision: null,
+    workspace: { id: first, revision: 1 }, current: { path: 'assets/Example/Page.xml', revision: 1 },
+    youTrackSubject: 'owner', youTrackProblem: new Error('Expired'), youTrackFollowTarget: target, youTrackGeneration: 1, role: 'editor',
+    t: (_tr, en) => en, status: message => status.push(message),
+    $(id) {
+      if (!controls.has(id)) controls.set(id, new EventTarget());
+      return controls.get(id);
+    },
+    api(url, options) {
+      assert.equal(url, `/api/workspaces?workspace=${first}`);
+      assert.equal(options.checkYouTrack, true);
+      const request = Promise.withResolvers();
+      requests.push(request);
+      return request.promise;
+    },
+    hasOpenDrafts: () => draft.length > 0,
+    refreshCatalog: () => assert.fail('an open draft must stay on its original revision'),
+    openComponent: () => assert.fail('an open draft must not be reloaded'),
+    rememberYouTrackSession(session) { context.youTrackSubject = session.subject; restored.push('account'); }, updateActions() {}, syncWorkspaceView() {},
+    canvasPresence: { refresh: () => restored.push('presence') }, canvasNotes: { refresh: () => restored.push('notes') },
+    canvasLiveView: { restoreFollow: value => { assert.equal(value, target); restored.push('follow'); } },
+    queueLiveCanvas: () => restored.push('publish'),
+  };
+  runInNewContext([
+    section('const workspacesUrl =', 'async function listWorkspaces('),
+    section('let refreshingTeamRevision = false;', 'window.setInterval(async () => {'),
+    `teamRevisionNotice = '${first}:2';`,
+    section('$("youtrack-reconnect").addEventListener(', 'initLanguage(switchLanguage);'),
+  ].join('\n'), context);
+
+  window.dispatchEvent(new Event('online'));
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(requests.length, 0);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  for (const type of ['focus', 'online', 'pageshow']) window.dispatchEvent(new Event(type));
+  assert.equal(requests.length, 1);
+  assert.equal(controls.get('youtrack-reconnect').disabled, true);
+  requests[0].reject(new Error('The request started before the network recovered'));
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 2);
+  requests[1].resolve({ json: async () => ({ youTrack: { subject: 'other' }, workspaces: [{ id: first, revision: 2 }] }) });
+  await new Promise(setImmediate);
+  assert.equal(context.youTrackProblem?.message, 'Expired');
+  assert.equal(context.youTrackFollowTarget, target);
+  assert.deepEqual(restored, []);
+  window.dispatchEvent(new Event('focus'));
+  assert.equal(requests.length, 3);
+  requests[2].resolve({ json: async () => ({ youTrack: { subject: 'renewed', previousSubject: 'owner' }, workspaces: [{ id: second, revision: 2 }] }) });
+  await new Promise(setImmediate);
+  assert.equal(context.youTrackSubject, 'owner');
+  assert.equal(context.youTrackFollowTarget, target);
+  assert.deepEqual(restored, []);
+  window.dispatchEvent(new Event('focus'));
+  assert.equal(requests.length, 4);
+  context.youTrackGeneration++;
+  requests[3].resolve({ json: async () => ({ youTrack: { subject: 'renewed', previousSubject: 'owner' }, workspaces: [{ id: first, revision: 2 }] }) });
+  await new Promise(setImmediate);
+  assert.equal(context.youTrackSubject, 'owner');
+  assert.deepEqual(restored, []);
+  window.dispatchEvent(new Event('focus'));
+  assert.equal(requests.length, 5);
+  requests[4].resolve({ json: async () => ({ youTrack: { subject: 'renewed', previousSubject: 'owner' }, workspaces: [{ id: first, revision: 2 }] }) });
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 5, 'successful recovery clears queued notifications');
+  assert.equal(context.youTrackProblem, undefined);
+  assert.equal(context.youTrackSubject, 'renewed');
+  assert.equal(context.youTrackFollowTarget, undefined);
+  assert.equal(context.workspace.revision, 1);
+  assert.equal(context.current.revision, 1);
+  assert.equal(controls.get('youtrack-reconnect').disabled, false);
+  assert.deepEqual(restored, ['account', 'presence', 'follow', 'publish', 'notes']);
+  assert.deepEqual(status, ['YouTrack session reconnected.', 'New team revision · R2']);
 });
 
 test('the YouTrack handler forwards only the project and user supplied by its Host API context', async () => {

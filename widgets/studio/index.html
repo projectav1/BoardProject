@@ -359,6 +359,7 @@ dialog::backdrop { background: #0009; }
   <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp" hidden>
   <input type="file" id="document-input" accept=".json,application/json" hidden>
   <script type="module">
+import { browserUUID } from "./fairy-uuid.mjs";
 import { initLanguage, initYouTrackLanguage, locale, t } from "./fairy-i18n.mjs";
 var widget = document.body.dataset.transport === "youtrack";
 var standalone = widget && window.parent === window && !window.YTApp;
@@ -374,6 +375,22 @@ if (widget && !standalone) {
   initLanguage();
 }
 
+if (widget && !standalone && !host) {
+  const content = document.createElement("main");
+  content.className = "empty-state dialog-form";
+  content.setAttribute("role", "alert");
+  const message = document.createElement("p");
+  message.textContent = t("YouTrack proje bağlantısı açılamadı. Tekrar denemek için sekmeyi yenileyin.", "Unable to connect to the YouTrack project. Reload this tab to try again.");
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "button button-primary";
+  retry.textContent = t("Yeniden dene", "Try again");
+  retry.addEventListener("click", () => location.reload());
+  content.append(message, retry);
+  document.body.replaceChildren(content);
+}
+
+if (!widget || standalone || host) {
 // public/editor/model.mjs
 var LAYER_TYPES = {
   frame: t("\xC7er\xE7eve", "Frame"),
@@ -391,8 +408,7 @@ var FONT_FAMILIES = {
 };
 var IMAGE_ADJUSTMENTS = { brightness: t("Parlaklık", "Brightness"), contrast: t("Kontrast", "Contrast"), saturation: t("Doygunluk", "Saturation") };
 function makeId() {
-  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
+  return browserUUID();
 }
 var validId = /^[a-zA-Z0-9_-]{1,80}$/;
 var pathPattern = /^[\d\s.,+\-eEMmLlHhVvCcSsQqTtAaZz]*$/;
@@ -1504,10 +1520,6 @@ var ui = {
   status: $("save-status")
 };
 mountIcons();
-if (widget && !standalone && !host) {
-  $("toast").textContent = t("YouTrack proje ba\u011Flant\u0131s\u0131 a\xE7\u0131lamad\u0131.", "Unable to connect to the YouTrack project.");
-  $("toast").hidden = false;
-}
 var url = new URL(location.href);
 var localStudio = url.protocol === "file:" || ["127.0.0.1", "localhost"].includes(url.hostname);
 if (host) {
@@ -2950,6 +2962,7 @@ new ResizeObserver(() => {
   paint();
 }).observe(ui.stage);
 sync.start();
+}
 
 </script>
 </body>

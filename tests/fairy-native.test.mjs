@@ -8,6 +8,66 @@ import test from 'node:test';
 import { createNativePublisher } from '../lib/fairy-native.mjs';
 import { sourceZip } from '../lib/fairy-zip.mjs';
 import { createServer } from '../server.mjs';
+import { imageSize } from '../widgets/studio/fairy-image-binary.mjs';
+
+test('native staging normalizes registered TGA bytes in place and rejects invalid atlas inputs without touching source files', async t => {
+  const temp = await realpath(tmpdir());
+  const root = await mkdtemp(join(temp, 'fairy-native-tga-'));
+  t.after(async () => {
+    const target = await realpath(root);
+    assert.equal(dirname(target), temp);
+    await rm(target, { recursive: true });
+  });
+  const source = join(root, 'immutable'), directory = join(root, 'jobs');
+  const imagePath = 'assets/Fixture/Icon.TGA', ignoredPath = 'assets/Fixture/Unregistered.tga';
+  const registryPath = 'assets/Fixture/package.xml';
+  const registry = '<packageDescription id="fixture1"><resources><image id="icon" name="Icon.TGA" path="/" exported="true" scale="9grid" scale9grid="0,0,1,1" gridTile="17"/>' +
+    '<image id="alias" name="Icon.TGA" path="/"/></resources></packageDescription>';
+  const tga = Buffer.alloc(18 + 2 * 4);
+  tga[2] = 2; tga.writeUInt16LE(2, 12); tga.writeUInt16LE(1, 14); tga[16] = 32; tga[17] = 0x28;
+  tga.set([0, 0, 255, 128, 255, 0, 0, 0], 18);
+  const ignored = Buffer.from('Not a TGA; unregistered assets are not atlas inputs');
+  let launches = 0;
+  const publisher = createNativePublisher({ editor: process.execPath, directory }, { launch() {
+    launches++;
+    const child = new EventEmitter();
+    setImmediate(() => child.emit('close', 0, null));
+    return child;
+  } });
+  async function publish(bytes, revision) {
+    const inputs = { 'Fixture.fairy': '<projectDescription id="fixture" type="Unity" version="5.0"/>',
+      [registryPath]: registry, [imagePath]: bytes, [ignoredPath]: ignored };
+    const files = await Promise.all(Object.entries(inputs).map(async ([path, value]) => {
+      const filename = join(source, path);
+      await mkdir(dirname(filename), { recursive: true }); await writeFile(filename, value);
+      return { path, hash: path, size: Buffer.byteLength(value) };
+    }));
+    const started = publisher.start({ workspaceId: 'fixture', revision, entry: 'Fixture.fairy', files,
+      blobPath: path => join(source, path) });
+    let state = started;
+    for (let count = 0; !state.finishedAt && count < 200; count++) {
+      await setTimeout(10); state = publisher.status(started.id, 'fixture');
+    }
+    assert.ok(state.finishedAt);
+    return { state, copy: join(directory, started.id, 'source') };
+  }
+  const valid = await publish(tga, 1);
+  assert.equal(valid.state.code, 'missing_output', 'valid staged TGA reaches the test Editor');
+  assert.equal(launches, 1);
+  const normalized = await readFile(join(valid.copy, imagePath));
+  assert.deepEqual([...normalized.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.deepEqual(imageSize(normalized, 'image/png'), [2, 1]);
+  assert.deepEqual(await readFile(join(source, imagePath)), tga);
+  assert.equal(await readFile(join(valid.copy, registryPath), 'utf8'), registry);
+  assert.equal(await readFile(join(source, registryPath), 'utf8'), registry);
+  assert.deepEqual(await readFile(join(valid.copy, ignoredPath)), ignored);
+  for (const [index, bytes] of [Buffer.from('invalid'), tga.subarray(0, tga.length - 1)].entries()) {
+    const invalid = await publish(bytes, index + 2);
+    assert.equal(invalid.state.code, 'invalid_tga');
+    assert.deepEqual(await readFile(join(source, imagePath)), bytes);
+  }
+  assert.equal(launches, 1, 'invalid registered atlas inputs fail before starting the Editor');
+});
 
 test('workspace listing detects only an unambiguous color space of the configured Editor', async (t) => {
   const temp = await realpath(tmpdir());

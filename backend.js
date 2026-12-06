@@ -71,6 +71,44 @@ function issueLink(ctx) {
   ctx.response.json({issue:{id:issue.id,url:issue.url}});
 }
 
+function serviceOrigin(value) {
+  if (typeof value !== "string") return null;
+  const match = /^https:\/\/(\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::(\d+))?\/?$/.exec(value.trim().toLowerCase());
+  if (!match) return null;
+  const port = match[2] === undefined ? 443 : Number(match[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  let host = match[1];
+  if (host[0] === "[") {
+    let address = host.slice(1, -1);
+    if (address.includes(".")) {
+      const last = address.lastIndexOf(":");
+      const octets = address.slice(last + 1).split(".");
+      if (octets.length !== 4 || octets.some((part) => !/^(?:0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255)) return null;
+      address = address.slice(0, last + 1) + ((Number(octets[0]) << 8) | Number(octets[1])).toString(16) + ":" +
+        ((Number(octets[2]) << 8) | Number(octets[3])).toString(16);
+    }
+    const halves = address.split("::");
+    if (halves.length > 2) return null;
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+    const count = left.length + right.length;
+    if ((halves.length === 1 ? count !== 8 : count >= 8) ||
+        left.concat(right).some((part) => !/^[0-9a-f]{1,4}$/.test(part))) return null;
+    const words = left.map((part) => parseInt(part, 16)).concat(Array(8 - count).fill(0), right.map((part) => parseInt(part, 16)));
+    let start = -1, length = 1;
+    for (let i = 0; i < words.length;) {
+      if (words[i] !== 0) { i++; continue; }
+      let end = i + 1;
+      while (end < words.length && words[end] === 0) end++;
+      if (end - i > length) { start = i; length = end - i; }
+      i = end;
+    }
+    const parts = words.map((word) => word.toString(16));
+    host = "[" + (start < 0 ? parts.join(":") : parts.slice(0, start).join(":") + "::" + parts.slice(start + length).join(":")) + "]";
+  }
+  return "https://" + host + (port === 443 ? "" : ":" + port);
+}
+
 function fairySession(ctx) {
   const user = ctx.currentUser;
   if (!user || !user.login || user.login.toLowerCase() === "guest" || user.isBanned || user.isSystem) {
@@ -78,9 +116,9 @@ function fairySession(ctx) {
     return;
   }
   const configured = ctx.settings && ctx.settings.fairyServiceOrigin;
-  const origin = typeof configured === "string" && configured.trim().toLowerCase().replace(/\/$/, "").replace(/:443$/, "");
+  const origin = serviceOrigin(configured);
   const secret = ctx.settings && ctx.settings.fairyBridgeSecret;
-  if (!origin || !/^https:\/\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[1-9]\d{0,4})?$/.test(origin) || !secret) {
+  if (!origin || !secret) {
     ctx.response.json({error:"fairy_not_configured"});
     return;
   }

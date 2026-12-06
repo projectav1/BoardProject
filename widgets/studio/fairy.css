@@ -161,6 +161,7 @@ select, .field-input, .code-input { min-width: 0; border: 1px solid var(--border
 .object-toggle { width: 23px; height: 25px; border-radius: 4px; }
 .object-toggle .icon { width: 14px; height: 14px; }
 .object-toggle[aria-pressed="true"] { color: var(--accent-light); background: transparent; }
+.object-toggle[data-object-control="visible"][aria-pressed="true"] { background: var(--selection); }
 .object-toggle[data-object-control="locked"][aria-pressed="true"] { color: var(--warning); }
 .disclosure, .disclosure-space { width: 17px; flex: 0 0 17px; }
 .disclosure { display: grid; place-items: center; height: 23px; padding: 0; border: 0; border-radius: 4px; background: transparent; }
@@ -289,6 +290,7 @@ button.active-person:hover { background: var(--selection); }
 .canvas-viewport.is-moving [data-fairy-key] { cursor: move !important; touch-action: none; }
 .canvas-viewport.is-moving { user-select: none; }
 .canvas-viewport.is-placing, .canvas-viewport.is-placing .scene * { cursor: crosshair !important; }
+.canvas-viewport.is-picking-relation, .canvas-viewport.is-picking-relation .scene * { cursor: crosshair !important; }
 .canvas-viewport.has-hand-tool { touch-action: none; user-select: none; }
 .canvas-viewport.has-hand-tool:not(.is-panning), .canvas-viewport.has-hand-tool:not(.is-panning) .scene * { cursor: grab !important; }
 .canvas-viewport, .board-scroll { overflow-anchor: none; }
@@ -349,7 +351,7 @@ button.active-person:hover { background: var(--selection); }
 .canvas-peer-cursor[data-up] bdi { top: auto; bottom: 8px; }
 @media (prefers-reduced-motion: reduce) { .canvas-peer-cursor[data-moving] { transition: none; } }
 .canvas-note-layer { position: absolute; inset: 0; pointer-events: none; }
-.canvas-note-marker { position: absolute; transform: translate(-50%, -50%); width: 26px; height: 26px; padding: 0; display: grid; place-items: center; overflow: hidden; pointer-events: auto; border: 1px solid #d8bdff; border-radius: 50%; background: #694ea0; color: white; font-size: .71rem; font-weight: 700; }
+.canvas-note-marker { position: absolute; transform: translate(-50%, -50%); width: 26px; height: 26px; scroll-margin: 4px; padding: 0; display: grid; place-items: center; overflow: hidden; pointer-events: auto; border: 1px solid #d8bdff; border-radius: 50%; background: #694ea0; color: white; font-size: .71rem; font-weight: 700; }
 .canvas-note-marker img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .canvas-note-popover { position: fixed; z-index: 4; display: flex; flex-direction: column; width: max-content; padding: 8px 10px; border: 1px solid #694e93; border-radius: 7px; background: #2f2640; color: #faf6ff; box-shadow: 0 8px 20px #0007; pointer-events: none; }
 .canvas-note-popover[data-open] { pointer-events: auto; }
@@ -384,6 +386,7 @@ button.active-person:hover { background: var(--selection); }
 .property-fold > summary { min-height: 20px; color: var(--text); }
 .relation-fields { display: grid; gap: 5px; padding: 6px; border: 1px solid var(--border); border-radius: 5px; }
 .relation-fields + .relation-fields { margin-top: 2px; }
+.relation-target-actions { display: flex; gap: 3px; }
 .property-section h3 { margin-bottom: 8px; font-size: .86rem; font-weight: 680; }
 .template-info { margin-top: 8px; color: var(--muted); font-size: .81rem; line-height: 1.5; overflow-wrap: anywhere; }
 .property-section details summary { cursor: pointer; font-size: .85rem; font-weight: 640; }

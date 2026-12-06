@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { parseXml } from "../lib/fairy-project.mjs";
-import { controllerKey, dismissPreviewPopup, previewObservation, previewPopupDismissKey, previewSoundTarget, refreshPreviewSafeArea, renderPreview, stopPreviewStageSounds } from "../widgets/studio/fairy-preview.mjs";
+import { applyObservedPreviewButtons, controllerKey, dismissPreviewPopup, previewObservation, previewPopupDismissKey, previewSoundTarget, refreshPreviewSafeArea, renderPreview, stopPreviewStageSounds } from "../widgets/studio/fairy-preview.mjs";
 
 const playKey = "[data-fairy-play-key]";
 const dataName = (name) => name.slice(5).replace(/-([a-z])/g, (_, char) => char.toUpperCase());
@@ -16,6 +16,8 @@ function element(tag) {
     tag, children: [], dataset: {}, style: { setProperty(name, value) { this[name] = value; } },
     get parentElement() { return this.parentNode; },
     get id() { return attrs.get("id"); },
+    set id(value) { attrs.set("id", String(value)); },
+    get localName() { return tag; },
     get firstElementChild() { return this.children[0]; },
     get childElementCount() { return this.children.length; },
     get isConnected() { return this.parentNode?.isConnected ?? false; },
@@ -148,8 +150,39 @@ function fakeStage() {
 
 const template = (name, xml) => ({ path: `assets/Test/${name}.xml`, root: parseXml(xml) });
 
+test("a matrix scene keeps its nested Controller and visibility across edit and follower renders", async () => {
+  const host = template("Host", `<component size="100,100"><displayList>
+    <component id="overlay" src="overlay" visible="false"/>
+    <graph id="hidden-decoration" visible="false" type="rect" size="20,20" lineSize="0" fillColor="#112233"/>
+  </displayList></component>`);
+  const overlay = template("Overlay", `<component size="100,100">
+    <controller name="view" pages="0,Closed,1,Open"/>
+    <displayList><graph id="body" visible="false" type="rect" size="50,50" lineSize="0" fillColor="#334455">
+      <gearDisplay controller="view" pages="1"/>
+    </graph></displayList></component>`);
+  const scope = "root/" + host.root.children[0].children[0].key;
+  const visibilityByScope = new Map([[scope, new Map([["body", { visible: true }]])]]);
+  const objectVisibility = new Map([["overlay", { visible: true }]]);
+  const controllerView = {};
+  const catalog = { resources: [{ id: "overlay", path: overlay.path, packageId: "test", packageName: "Test", kind: "component" },
+    { id: "host", path: host.path, packageId: "test", packageName: "Test", kind: "component" }] };
+  const editor = fakeStage(), follower = fakeStage();
+  const draw = ({ mount }, options) => renderPreview({ mount, component: host, catalog, loadComponent: () => overlay,
+    onSelect() {}, options: { objectVisibility, visibilityByScope, ...options } });
+  await draw(editor, { controllerView, controllerSteps: [["view", { type: "page", value: "1" }, undefined, scope]] });
+  await draw(editor, { controllerView });
+  const observation = previewObservation(editor.mount);
+  assert.deepEqual(observation.controllers, [[scope, [["view", "1"]]]]);
+  await draw(follower, { observation });
+  for (const { mount } of [editor, follower]) {
+    const artworkFills = [...descendants(mount)].map((node) => node.getAttribute("fill"));
+    assert.ok(artworkFills.includes("rgba(51,68,85,1)"));
+    assert.ok(!artworkFills.includes("rgba(17,34,51,1)"));
+  }
+});
+
 async function fixture({ list = true, rowMode = "Common", promoteAttrs = "", selectionMode = "single", scrolling = false,
-  observation, onObservationChange, hoverMotion = false } = {}) {
+  observation, onObservationChange, hoverMotion = false, treeClick } = {}) {
   const actions = [];
   const interactions = new Map();
   const stage = fakeStage();
@@ -180,7 +213,9 @@ async function fixture({ list = true, rowMode = "Common", promoteAttrs = "", sel
   </component>`);
   const owner = template("Owner", `<component size="120,80"><displayList>${list
     ? `<list id="members" size="100,20" autoItemSize="false" selectionMode="${selectionMode}" defaultItem="ui://listtestmember"
-       ${scrolling ? 'overflow="scroll" scroll="vertical" scrollBarFlags="384"' : ""}>${scrolling ? "<item/>".repeat(3) : "<item/>"}</list>`
+       ${scrolling ? 'overflow="scroll" scroll="vertical" scrollBarFlags="384"' : ""}
+       ${treeClick === undefined ? "" : `treeView="true" clickToExpand="${treeClick}"`}>${treeClick === undefined
+         ? scrolling ? "<item/>".repeat(3) : "<item/>" : '<item name="Folder" isFolder="true"/><item name="Leaf" level="1"/>'}</list>`
     : '<component id="member" name="Member" src="member"/>'}</displayList></component>`);
   const resources = [["member", "Member.xml", row], ["command", "Command.xml", command]].map(([id, name, contents]) => ({
     id, name, path: contents.path, packageId: "listtest", packageName: "Test", kind: "component",
@@ -569,6 +604,72 @@ test("a followed scrollbar arrow forwards one press across redraw and release", 
   assert.deepEqual(input, ["down", 1, 0]);
 });
 
+function clipAsLiveCanvas(svg) {
+  svg.viewBox = { baseVal: Object.fromEntries(["x", "y", "width", "height"].map((key, index) =>
+    [key, Number(svg.getAttribute("viewBox").split(" ")[index])])) };
+  const query = svg.querySelector.bind(svg);
+  svg.querySelector = selector => selector === ":scope > defs" ? svg.children.find(node => node.tag === "defs") : query(selector);
+  const source = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8");
+  const clip = source.slice(source.indexOf("function clipLivePreview("), source.indexOf("async function renderLiveCanvas("));
+  runInNewContext(clip + ";clipLivePreview(svg)", { svg, browserUUID: () => "00000000-0000-4000-8000-000000000000",
+    document: { createElementNS: (_ns, tag) => element(tag) } });
+}
+
+async function hoverFixture({ observed = false, dark = false, actions = false } = {}) {
+  const stage = fakeStage(), playSession = Symbol(), events = [];
+  const component = template("Hover", `<component size="20,20" extention="Button">
+    <controller name="button" pages="0,up,1,over,2,down">${actions ? '<action type="play_transition" fromPage="0" toPage="1" transition="Hover"/>' : ""}</controller>
+    <displayList><graph id="up" type="rect" size="20,20" fillColor="#010203" lineSize="0"><gearDisplay controller="button" pages="0"/></graph>
+    <graph id="over" type="rect" size="20,20" fillColor="#040506" lineSize="0"><gearDisplay controller="button" pages="1"/></graph></displayList>
+    <Button ${dark ? 'downEffect="dark" downEffectValue="0.8"' : ""}/></component>`);
+  const result = await renderPreview({ mount: stage.mount, component, catalog: { resources: [] },
+    options: { playSession, observation: observed ? { buttons: [["root:button", dark ? { state: "up", shadeApplied: false } : "up"]] } : undefined,
+      onInteraction: event => events.push(event) } });
+  assert.equal(result.committed, true);
+  const svg = stage.mount.firstElementChild;
+  clipAsLiveCanvas(svg);
+  return { ...stage, component, playSession, events, svg, button: () => stage.mount.querySelector('[data-fairy-play-key="root:button"]'),
+    apply: rows => applyObservedPreviewButtons(stage.mount, component.root, playSession, rows) };
+}
+
+test("observed ordinary and dark hover uses the local visual variant inside the actual Team frame clip", async () => {
+  for (const dark of [false, true]) {
+    const local = await hoverFixture({ dark }), remote = await hoverFixture({ observed: true, dark });
+    const state = next => [["root:button", dark ? { state: next, shadeApplied: true } : next]];
+    for (const next of ["over", "up", "over", "up"]) {
+      local.send(next === "over" ? local.button() : local.mount, next === "over" ? "pointerover" : "pointerleave",
+        { isTrusted: true, clientX: 1, clientY: 1 });
+      assert.ok(remote.apply(state(next)));
+      await new Promise(setImmediate);
+      assert.equal(remote.mount.firstElementChild, remote.svg);
+      assert.equal(remote.button().dataset.fairyButtonState, next);
+      const ink = next === "over" ? '[fill="rgba(4,5,6,1)"]' : '[fill="rgba(1,2,3,1)"]';
+      if (!dark) assert.ok(remote.button().querySelector(ink));
+      const fills = button => [...descendants(button)].filter(node => node.hasAttribute("fill")).map(node => node.getAttribute("fill"));
+      assert.deepEqual(fills(remote.button()), fills(local.button()), `same local artwork branch: dark=${dark}, state=${next}`);
+    }
+    assert.deepEqual(remote.events, []);
+  }
+});
+
+test("observed hover rejects complex, ghost and pressed updates before changing any control", async () => {
+  const scene = await hoverFixture({ observed: true });
+  for (const rows of [[['ghost', 'over']], [['root:button', 'down']], [['root:button', 'over'], ['ghost', 'over']],
+    [['root:button', 'over'], ['root:button', 'up']]]) {
+    assert.equal(scene.apply(rows), undefined);
+    assert.equal(scene.button().dataset.fairyButtonState, "up");
+  }
+  scene.send(scene.button(), "pointerdown", { isTrusted: true, clientX: 1, clientY: 1 });
+  assert.equal(scene.apply([["root:button", "over"]]), undefined);
+  scene.send(scene.button(), "pointercancel", { isTrusted: true });
+  const complex = await hoverFixture({ observed: true, actions: true });
+  assert.equal(complex.apply([["root:button", "over"]]), undefined);
+  const clipped = await hoverFixture({ observed: true });
+  const innerClip = element("g"); innerClip.setAttribute("clip-path", "url(#other)"); clipped.button().append(innerClip);
+  assert.equal(clipped.apply([["root:button", "over"]]), undefined);
+  assert.equal(clipped.button().dataset.fairyButtonState, "up");
+});
+
 test("Play keeps Guild row commands reachable after the containing button shows its hover artwork", async () => {
   const scene = await fixture();
   assert.equal(scene.hit(55)?.closest(playKey), scene.button("Promote"));
@@ -697,6 +798,123 @@ test("local and relayed right clicks select the list row without activating its 
   assert.equal(scene.actions.length, 1);
   live({ ...right, key: scene.rowKey });
   assert.deepEqual(scene.actions[1], scene.actions[0]);
+});
+
+test("GTree expands once on a classified double click in local and relayed Play", async () => {
+  const local = await fixture({ treeClick: 2, selectionMode: "none" });
+  const click = (x, y, timeStamp) => {
+    const target = hitAt(local.mount, x, y);
+    const pointer = { button: 0, pointerId: 1, pointerType: "mouse", isPrimary: true, isTrusted: true, clientX: x, clientY: y, timeStamp };
+    local.send(target, "pointerdown", pointer);
+    local.send(target, "pointerup", pointer);
+  };
+  click(3, 3, 1000);
+  click(3, 3, 1350);
+  assert.equal(local.actions.length, 0, "exactly 350 ms is outside the double-click window");
+  click(12, 12, 1450);
+  assert.deepEqual(local.actions.map(({ value }) => value.expanded), [{ 0: false }], "distance uses both axis limits, not a circle");
+
+  const follower = await fixture({ treeClick: 2, selectionMode: "none" });
+  const replay = relayedPlay(follower);
+  const release = (value) => replay({ kind: "play-release", key: follower.rowKey, origin: "viewer", value });
+  release("click");
+  release("click");
+  assert.equal(follower.actions.length, 0, "unmarked releases are ordinary activations regardless of arrival timing");
+  release({ doubleClick: true, shiftKey: false, ctrlKey: false, metaKey: false });
+  assert.deepEqual(follower.actions.map(({ value }) => value.expanded), [{ 0: false }]);
+  follower.interactions.set(follower.listKey, follower.actions[0].value);
+  await follower.redraw();
+  assert.equal(follower.mount.querySelector(`[data-fairy-play-key="${follower.rowKey}"]`).getAttribute("aria-expanded"), "false");
+  replay({ kind: "play", key: follower.rowKey, origin: "viewer", value: { button: 2, shiftKey: false, ctrlKey: false, metaKey: false } });
+  assert.equal(follower.actions.length, 1, "the right button is not a double-click expansion");
+
+  const single = await fixture({ treeClick: 1, selectionMode: "none" });
+  relayedPlay(single)({ kind: "play", key: single.rowKey, origin: "viewer", value: { button: 2, shiftKey: false, ctrlKey: false, metaKey: false } });
+  assert.deepEqual(single.actions.map(({ value }) => value.expanded), [{ 0: false }]);
+});
+
+test("GTree reinsertion clears descendant selection while retaining sibling selection and the numeric anchor", async () => {
+  for (const route of ["keyboard", "controller", "row"]) {
+    const stage = fakeStage();
+    const command = template("ExpandCommand", '<component size="15,20" extention="Button"><Button/></component>');
+    const row = template("ExpandRow", `<component size="100,20" extention="Button">
+      <controller name="expanded" pages="0,Collapsed,1,Expanded"/>
+      <displayList><component id="collapse" src="command" xy="50,0"><Button controller="expanded" page="0"/></component>
+        <component id="expand" src="command" xy="75,0"><Button controller="expanded" page="1"/></component></displayList>
+      <Button mode="Check"/></component>`);
+    const owner = template("TreeSelection", `<component size="100,100">
+      <controller name="selection" pages="0,Folder,1,Child,2,Sibling" homePageType="specific" homePage="2"/>
+      <displayList><list id="tree" treeView="true" size="100,100" autoItemSize="false" selectionMode="multiple"
+        selectionController="selection" clickToExpand="${route === "row" ? 1 : 0}" defaultItem="ui://listtestrow">
+        <item isFolder="true"/><item level="1"/><item/></list></displayList></component>`);
+    const resources = [["row", row], ["command", command]].map(([id, source]) => ({
+      id, path: source.path, name: source.path.split("/").at(-1), packageId: "listtest", packageName: "Test", kind: "component",
+    }));
+    const listKey = "root/" + owner.root.children.find((node) => node.tag === "displayList").children[0].key;
+    const interactions = new Map([[listKey, { rows: [1, 2], anchor: 1, controllerPage: "2" }]]);
+    const pages = new Map([["selection", "2"]]);
+    const actions = [];
+    const playSession = Symbol();
+    const draw = (mount = stage.mount, observation) => renderPreview({ mount, component: owner, catalog: { resources },
+      loadComponent: (path) => [row, command].find((source) => source.path === path),
+      options: { playSession, interactions, pages, observation, onInteraction: (action) => {
+        actions.push(action);
+        if (action.controller === "selection") pages.set("selection", action.page);
+      } } });
+    await draw();
+    const rows = () => [0, 1, 2].map((index) => stage.mount.querySelector(`[data-fairy-play-key="${listKey}/${index}"]`));
+    const selected = () => rows().flatMap((row, index) => row?.getAttribute("aria-selected") === "true" ? [index] : []);
+    assert.deepEqual(selected(), [1, 2]);
+    for (const expanded of [false, true]) {
+      const folder = rows()[0];
+      if (route === "keyboard") stage.send(folder, "keydown", { key: expanded ? "ArrowRight" : "ArrowLeft" });
+      else if (route === "controller") {
+        const target = hitAt(stage.mount, expanded ? 78 : 53, 3);
+        stage.send(target, "click", { button: 0, detail: 0 });
+      } else stage.send(folder, "click", { button: 0, detail: 0, ctrlKey: true });
+      const action = actions.findLast(({ key }) => key === listKey);
+      assert.equal(action.value.expanded[0], expanded, route);
+      assert.ok(!action.value.rows.includes(1), `${route}: removed child selection is cleared`);
+      assert.ok(action.value.rows.includes(2), `${route}: sibling remains selected`);
+      if (route !== "row") assert.equal(action.value.anchor, 1, `${route}: numeric anchor remains unchanged`);
+      interactions.set(listKey, action.value);
+      await draw();
+      assert.ok(!selected().includes(1), `${route}: child stays unselected after replay`);
+      assert.ok(selected().includes(2));
+      const follower = fakeStage();
+      await draw(follower.mount, previewObservation(stage.mount));
+      for (const index of [0, 1, 2]) {
+        const local = rows()[index];
+        const followed = follower.mount.querySelector(`[data-fairy-play-key="${listKey}/${index}"]`);
+        assert.equal(Boolean(followed), Boolean(local), `${route}: observed row ${index} visibility`);
+        assert.equal(followed?.getAttribute("aria-selected"), local?.getAttribute("aria-selected"));
+        assert.equal(followed?.getAttribute("aria-expanded"), local?.getAttribute("aria-expanded"));
+      }
+    }
+  }
+});
+
+test("a relayed Play release uses the replacement control after restoring pressed artwork", () => {
+  const key = "root/tree/0";
+  for (const replacement of ["Row.xml", "Other.xml"]) {
+    const stage = fakeStage();
+    const clicks = [];
+    function draw(label, file) {
+      const row = element("g");
+      row.setAttribute("role", "treeitem");
+      row.setAttribute("data-fairy-play-key", key);
+      row.setAttribute("data-fairy-button-template", file);
+      row.setAttribute("data-fairy-tree-double-click", "");
+      row.addEventListener("click", (event) => clicks.push([label, event.detail]));
+      stage.mount.replaceChildren(row);
+    }
+    draw("pressed", "Row.xml");
+    stage.view.addEventListener("pointerup", () => draw("restored", replacement), true);
+    const live = relayedPlay(stage);
+    live({ kind: "play-press", key, origin: "viewer" });
+    live({ kind: "play-release", key, origin: "viewer", value: { doubleClick: true } });
+    assert.deepEqual(clicks, replacement === "Row.xml" ? [["restored", 2]] : []);
+  }
 });
 
 test("Play does not expose hidden or non-touchable row commands", async () => {

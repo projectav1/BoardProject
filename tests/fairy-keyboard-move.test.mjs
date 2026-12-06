@@ -14,6 +14,7 @@ const keyboardCode = [
   section("const child = (node, name)", "function prepareSet("),
   section("function prepareSet(", "function clearDraft("),
   section("function escapeXml(", "function assetUrl("),
+  section("const relationRules =", "function detailList("),
   section("async function stepDevice(", "function renderCatalogFilters("),
   section("function removeSelectedLayers(", "function selectedCanvasLayout("),
   section("function canMoveCanvasObjects(", "function moveDrag("),
@@ -51,28 +52,32 @@ function keyboardFixture() {
     return { key: node.key, bounds: { x, y } };
   });
   const body = {}, focusCalls = [];
-  const viewport = { focus: (options) => focusCalls.push(options) };
+  const viewport = { focus: (options) => focusCalls.push(options), classList: { add() {}, remove() {} } };
   const art = { isConnected: true };
   const listeners = [], deviceSteps = [];
   const device = { options: [0, 1, 2], selectedIndex: 1, dispatchEvent: () => deviceSteps.push(device.selectedIndex - 1) };
   const state = {
     current: { root }, workspace: {}, previewFit: true, renderId: 0, moveTool: true, canvasTool: "select",
     drag: null, busy: false, opening: false, numberEdit: undefined, numberCommit: undefined, previewRendering: false,
-    playSession: false, placementTool: undefined, polygonEdit: undefined, dialogOpen: false, editing: true, following: false, activeKey: group.key,
+    playSession: false, placementTool: undefined, relationTargetPick: undefined, polygonEdit: undefined,
+    dialogOpen: false, editing: true, following: false, activeKey: group.key,
     draft: new Map(), inserts: new Map(), draftUndo: [], draftRedo: [], selectedKeys: new Set([group.key, sibling.key]),
     previewResult: { committed: true, elements: positions(root), size: [100, 100], sourceSize: [100, 100], controllers },
     window: { addEventListener: (type, listener) => { if (type === "keydown") listeners.push(listener); } },
     document: { body, querySelector: () => state.dialogOpen },
     $: (id) => ({ device, "canvas-viewport": viewport, scene: { querySelector: () => art }, "shortcut-guide": { hidden: true }, dialog: { close() {} } })[id],
     canvasLiveView: { followedCanvas: () => state.following },
+    canvasNotes: { position() {} },
     t: (_tr, en) => en, status: () => {}, editable: () => true, isCanvasEdit: () => state.editing,
     handToolActive: () => state.canvasTool === "hand", objectLocked: (id) => id === locked.attrs.id,
     Event, geometrySourceValue, movePositions, solveCanvasMove, element: () => ({}),
     setBusy: (busy) => { state.busy = busy; },
     structuredClone, isTreeList, refreshControllerTree: () => {}, paintResizeHandles: () => {},
-    button: (_label, click) => ({ click }), dialog: (_label, [, confirm]) => confirm.click(),
+    button: (_label, click) => ({ click, setAttribute() {} }), dialog: (_label, [, confirm]) => confirm.click(),
+    updateActions() {},
     titleOf: (node) => node.attrs.id,
     renderPreview: async ({ component }) => ({ elements: positions(component.root) }),
+    previewComponentLoader: () => () => {},
     catalog: {}, assetUrl: () => {}, canvasLayoutOptions: () => ({}), shareGesture: () => {}, renderInspector: () => {},
     finishNumberEdit: () => {},
     updateDraft: async () => {
@@ -99,6 +104,31 @@ function keyboardFixture() {
   const savedXml = () => applyXmlOperations(base, state.pendingOperations());
   return { state, keypress, releaseDrag, group, member, locked, sibling, deviceSteps, focusCalls, base, xml, savedXml };
 }
+
+test("Relations retargets to Container and removes the relation through reversible drafts", () => {
+  const { state } = keyboardFixture();
+  const [group, member] = state.current.root.children[0].children;
+  const relation = member.children.find(node => node.tag === "relation");
+  const el = () => ({ children: [], append(...items) { this.children.push(...items); }, addEventListener() {} });
+  state.element = state.options = state.choiceInput = el;
+  state.section = (_title, rows) => rows;
+  state.activeKey = member.key;
+  const relationActions = () => {
+    const root = state.effectiveRoot();
+    const node = root.children[0].children[1];
+    const [row] = state.relationsSection(node, root, true);
+    return row.children[0].children[0].children;
+  };
+  relationActions()[0].click();
+  assert.equal(state.pickRelationTarget(["0"]), true);
+  const updated = state.effectiveRoot().children[0].children[1].children.find(item => item.tag === "relation");
+  assert.deepEqual({ ...updated.attrs }, { target: "", sidePair: "left-left" });
+  relationActions()[1].click();
+  assert.equal(state.effectiveRoot().children[0].children[1].children.some(item => item.tag === "relation"), false);
+  assert.equal(state.current.root.children[0].children[1].children.find(item => item.tag === "relation").attrs.target, group.attrs.id);
+  assert.ok(state.pendingOperations().some(({ type, key }) => type === "remove" && key === relation.key));
+  assert.equal(state.draftUndo.length, 2);
+});
 
 test("canvas arrows move the selected group and sibling in one undoable step", async () => {
   const { state, keypress, member, xml, savedXml } = keyboardFixture();

@@ -84,7 +84,7 @@ export function snapScrollItems(items, values, threshold, start) {
   return result;
 }
 
-export function listItemScrollPosition(position, viewport, limit, rect, pageMode) {
+export function listItemScrollPosition(position, viewport, limit, rect, pageMode, unityPlay) {
   const target = position.slice();
   for (const axis of [1, 0]) {
     if (limit[axis] <= 0) continue;
@@ -92,14 +92,16 @@ export function listItemScrollPosition(position, viewport, limit, rect, pageMode
     const length = rect[axis + 2];
     const extent = viewport[axis];
     const edge = position[axis] + extent;
-    if (start <= position[axis] || length >= extent) {
+    const leading = start <= position[axis] || length >= extent;
+    if (leading) {
       if (start + length >= edge) return target;
       target[axis] = start;
     } else if (start + length > edge) {
       target[axis] = start + length - extent;
       if (length <= extent / 2) target[axis] += length;
     } else continue;
-    if (pageMode) target[axis] = Math.floor(start / extent) * extent;
+    // Unity ScrollToView queues the exact X after its page request on the leading edge.
+    if (pageMode && !(unityPlay && axis === 0 && leading)) target[axis] = Math.floor(start / extent) * extent;
     target[axis] = clamp(target[axis], 0, limit[axis]);
   }
   return target;
