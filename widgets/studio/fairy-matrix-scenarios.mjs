@@ -161,6 +161,14 @@ const binding = (node, name) => {
   return index >= 0 ? assignments[index + 1] : undefined;
 };
 
+export function matrixPreviewRoot(root, instance) {
+  if (!instance) return root;
+  const display = displayList({ root });
+  if (!display) return root;
+  return { ...root, children: root.children.map((node) => node === display
+    ? { ...display, children: [...display.children, instance] } : node) };
+}
+
 export function matrixHostPackages(catalog) {
   return new Set((catalog.resources ?? []).filter((resource) =>
     resource.kind === "component" && matrixScenarioPackages[resource.packageName]?.host === resource.name).map(({ packageName }) => packageName));
@@ -249,7 +257,7 @@ export function createMatrixScenes(catalog, packageName, branch, loadComponent) 
       stages.push({ snapshot: await loadComponent(edge.target), scope: owner.scope + "/" + entry.key, instance: entry, overrides: new Map() });
     }
 
-    let component = base;
+    let previewInstance;
     if (external) {
       const target = await loadComponent(resource.path);
       const list = displayList(base);
@@ -257,13 +265,11 @@ export function createMatrixScenes(catalog, packageName, branch, loadComponent) 
       const [w, h] = target.root.attrs.size.split(",").map(Number);
       const id = "matrix_" + resource.id;
       const key = list.key + ":" + id;
-      const instance = { key, tag: "component", attrs: { id, src: resource.id, pkg: resource.packageId,
+      previewInstance = { key, tag: "component", attrs: { id, src: resource.id, pkg: resource.packageId,
         xy: [(width - w) / 2, (height - h) / 2].join(",") }, children: [
         { key: key + ":0", tag: "relation", attrs: { target: "", sidePair: "center-center,middle-middle" }, children: [] },
       ] };
-      const display = { ...list, children: [...list.children, instance] };
-      component = { ...base, root: { ...base.root, children: base.root.children.map((node) => node === list ? display : node) } };
-      stages.push({ snapshot: target, scope: "root/" + key, instance, overrides: new Map() });
+      stages.push({ snapshot: target, scope: "root/" + key, instance: previewInstance, overrides: new Map() });
       if (file === "popupFaction.xml") rootStage.overrides.set("controllerHomeFlow", "8");
       if (file === "compTradeCalculator.xml") show(rootStage, list.children.find(({ attrs }) => attrs.name === "compTrading")?.attrs.id);
     }
@@ -290,10 +296,9 @@ export function createMatrixScenes(catalog, packageName, branch, loadComponent) 
     }));
     const steps = stages.slice(1).flatMap(({ scope, overrides }) => [...overrides].map(([name, page]) =>
       [name, { type: "page", value: page }, undefined, scope]));
-    const [controller = null, page = null] = stages.at(-1).overrides.entries().next().value ?? [];
-    const editorView = external ? { controller, page } : { scenario: title, target: resource.path };
-    return { name: title, description: labels.join(" · "), editorPath: external ? resource.path : host.path, editorView,
-      targetKey: rootStage.child?.key, resource: host,
+    const component = previewInstance ? { ...base, root: matrixPreviewRoot(base.root, previewInstance) } : base;
+    return { name: title, description: labels.join(" · "), editorPath: host.path, editorView: { scenario: title, target: resource.path },
+      targetKey: rootStage.child?.key, resource: host, previewInstance,
       options: { component, pages: rootStage.overrides, controllerSteps: steps, objectVisibility: visibility.get("root"), visibilityByScope: visibility } };
   }
 

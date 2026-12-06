@@ -159,6 +159,31 @@ function skeletonPreview({ playing = false, editing = false, components = [], sc
   };
 }
 
+test("Loader3D and legacy JTA use canonical Edit type labels without adding Preview or Play chrome", async () => {
+  const xml = `<loader id="loader" size="70,70"/>
+    <loader3d id="lower" size="70,70"/>
+    <loader3D id="upper" size="70,70"/>
+    <jta id="legacy" size="70,70"/>
+    <list id="list" size="70,70"/>`;
+  const view = skeletonPreview({ editing: true });
+  assert.equal((await view.draw(xml)).committed, true);
+  const labels = [...descendants(view.mount)].filter((node) => node.hasAttribute("data-fairy-type")).map((node) => {
+    const outline = node.children.find((part) => part.getAttribute("class") === "fairy-visual-outline");
+    const notch = node.children.find((part) => part.getAttribute("class") === "fairy-type-notch");
+    return [node.getAttribute("data-fairy-type"), [...descendants(notch)].find((part) => part.tag === "text").textContent,
+      outline.hasAttribute("data-type-outline"), notch.hasAttribute("data-selected-only")];
+  });
+  assert.deepEqual(labels, [
+    ["Loader", "Loader", true, false], ["Loader3D", "3D Loader", true, false], ["Loader3D", "3D Loader", true, false],
+    ["MovieClip", "MovieClip", false, true], ["GList", "List", true, false],
+  ]);
+  for (const playing of [false, true]) {
+    const preview = skeletonPreview({ playing });
+    assert.equal((await preview.draw(xml)).committed, true);
+    assert.equal([...descendants(preview.mount)].some((node) => node.hasAttribute("data-type-outline")), false);
+  }
+});
+
 test("verified PNG dimensions lay out images and loaders before decoding their textures", async () => {
   const sized = skeletonAsset("image", "sized", "sized.png", { pixelSize: [18, 25] });
   const hidden = skeletonAsset("image", "hidden", "hidden.png", { pixelSize: [800, 900] });

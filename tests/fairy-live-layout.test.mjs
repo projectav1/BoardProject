@@ -4,7 +4,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../widgets/studio/fairy-live-view.mjs", import.meta.url), "utf8");
-const code = source.slice(source.indexOf("  function layoutCanvas() {"), source.indexOf("  function syncNotes() {"));
+const code = source.slice(source.indexOf("  function fitArtwork("), source.indexOf("  function syncNotes() {"));
 
 function fixture() {
   const counts = { padding: 0, size: 0, clips: 0, notes: 0 };
@@ -63,4 +63,22 @@ test("scrollbar disappearance, alternate axes, notes and mode changes recompute 
   state.shown.playing = false;
   run();
   assert.equal(style.padding, "20px 17px 20px 23px");
+});
+
+test("a prepared frame retains its fitted size through commit and adapts to a later resize", () => {
+  const { state, counts, run, style } = fixture();
+  state.fitReference = undefined;
+  const { mount } = state.shown;
+  state.fitArtwork(mount, mount.firstElementChild, state.shown);
+  assert.equal(state.fitReference, undefined);
+  assert.equal(counts.size, 1);
+  assert.equal(style.padding, "20px 20px 20px 20px");
+  run();
+  assert.deepEqual(Array.from(state.fitReference), [1920, 1500]);
+  assert.equal(counts.size, 1);
+  assert.equal(style.padding, "20px 17px 20px 23px");
+  state.frame.offsetHeight = state.frame.clientHeight = 400;
+  run();
+  assert.equal(counts.size, 2);
+  assert.equal(counts.clips, 2);
 });

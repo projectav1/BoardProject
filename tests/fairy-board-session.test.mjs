@@ -6,6 +6,7 @@ import { matchesYouTrackSubject, youTrackSessionError } from '../widgets/studio/
 import { parseXml } from '../lib/fairy-project.mjs';
 import { readController } from '../widgets/studio/fairy-controller-data.mjs';
 import { createMatrixScenes } from '../widgets/studio/fairy-matrix-scenarios.mjs';
+import { createPreviewThumbnail } from '../widgets/studio/fairy-preview.mjs';
 
 const readStudio = name => readFile(new URL(`../widgets/studio/${name}.mjs`, import.meta.url), 'utf8');
 const workspace = '11111111-1111-4111-8111-111111111111';
@@ -73,9 +74,9 @@ test('board queue releases obsolete cards while their fetches are pending and re
   const source = await readStudio('fairy-board');
   const obsolete = [Promise.withResolvers(), Promise.withResolvers()];
   const cancelled = [], painted = [], captions = [];
-  const scheduled = new Set(), targets = new WeakMap(), rendering = new Set();
+  const scheduled = new Set(), targets = new WeakMap(), rendering = new Map();
   const context = {
-    scheduled, targets, rendering, visibleMounts: new Set(), matrixAssetsFrom: undefined, sessionProblem: undefined, catalog: {}, colorSpace: undefined, matrix: null, revision: 1,
+    AbortController, scheduled, targets, rendering, visibleMounts: new Set(), matrixAssetsFrom: undefined, sessionProblem: undefined, catalog: {}, colorSpace: undefined, matrix: null, revision: 1,
     observer: { disconnect() {}, unobserve() {} },
     cancelPreviewRender: mount => cancelled.push(mount.name),
     loadComponent: path => path.startsWith('old') ? obsolete[Number(path.at(-1))].promise : Promise.resolve({ path }),
@@ -95,8 +96,10 @@ test('board queue releases obsolete cards while their fetches are pending and re
   enqueue('old0'); enqueue('old1');
   context.drain();
   assert.equal(rendering.size, 2);
+  const oldJobs = [...rendering.values()];
   context.resetCardQueue();
   assert.deepEqual(cancelled, ['old0', 'old1']);
+  assert.ok(oldJobs.every((job) => job.signal.aborted));
   assert.equal(rendering.size, 0);
   context.observer = { disconnect() {}, unobserve() {} };
   enqueue('current0'); enqueue('current1');
@@ -112,9 +115,9 @@ test('board queue releases obsolete cards while their fetches are pending and re
 test('board queue ignores old render results and errors after a new comparison starts', async () => {
   const source = await readStudio('fairy-board');
   const old = [Promise.withResolvers(), Promise.withResolvers()];
-  const scheduled = new Set(), targets = new WeakMap(), rendering = new Set(), finished = [], cancelled = [];
+  const scheduled = new Set(), targets = new WeakMap(), rendering = new Map(), finished = [], cancelled = [];
   const context = {
-    scheduled, targets, rendering, visibleMounts: new Set(), matrixAssetsFrom: undefined, sessionProblem: undefined, catalog: {}, colorSpace: undefined, matrix: null, revision: 1,
+    AbortController, scheduled, targets, rendering, visibleMounts: new Set(), matrixAssetsFrom: undefined, sessionProblem: undefined, catalog: {}, colorSpace: undefined, matrix: null, revision: 1,
     observer: { disconnect() {}, unobserve() {} }, loadComponent: async () => ({}),
     cancelPreviewRender: mount => cancelled.push(mount.name),
     renderPreview: ({ mount }) => mount.name.startsWith('old') ? old[Number(mount.name.at(-1))].promise : Promise.resolve({ committed: true, sourceSize: [20, 10] }),
@@ -147,9 +150,9 @@ test('board queue ignores old render results and errors after a new comparison s
 
 test('matrix cards share decoded assets only within the current comparison queue', async () => {
   const source = await readStudio('fairy-board');
-  const scheduled = new Set(), targets = new WeakMap(), rendering = new Set(), shared = [];
+  const scheduled = new Set(), targets = new WeakMap(), rendering = new Map(), shared = [];
   const context = {
-    scheduled, targets, rendering, visibleMounts: new Set(), matrixAssetsFrom: undefined, sessionProblem: undefined, catalog: {}, colorSpace: undefined, matrix: {}, revision: 1,
+    AbortController, scheduled, targets, rendering, visibleMounts: new Set(), matrixAssetsFrom: undefined, sessionProblem: undefined, catalog: {}, colorSpace: undefined, matrix: {}, revision: 1,
     observer: { disconnect() {}, unobserve() {} }, loadComponent: async () => ({}), cancelPreviewRender() {},
     renderPreview: async ({ mount, assetsFrom }) => { shared.push([mount.name, assetsFrom?.name]); return { committed: true, size: [20, 10] }; },
     apiPath: () => '', dimensions: { format: String }, t: (_tr, en) => en,
@@ -191,7 +194,7 @@ test('board clip tracking keeps drawn cards observed and refreshes only when the
   }
   const mount = { isConnected: true, parentElement: { querySelector: () => ({}) }, firstElementChild: undefined };
   const context = {
-    scheduled: new Set(), targets: new WeakMap(), rendering: new Set(), visibleMounts: new Set(),
+    AbortController, scheduled: new Set(), targets: new WeakMap(), rendering: new Map(), visibleMounts: new Set(),
     observer: undefined, IntersectionObserver, scroll: {}, matrixAssetsFrom: undefined, detachedArtwork: new WeakMap(), sessionProblem: undefined,
     catalog: {}, colorSpace: undefined, matrix: null, revision: 1,
     cancelPreviewRender() {}, loadComponent: async () => ({}),
@@ -234,24 +237,34 @@ test('board clip tracking keeps drawn cards observed and refreshes only when the
   assert.equal(context.visibleMounts.size, 0);
 });
 
-test('matrix mounts only nearby SVGs and restores a completed preview without drawing it again', async () => {
+test('matrix scrolling releases both obsolete slots, retries unfinished cards, and reuses ready artwork', async () => {
   const source = await readStudio('fairy-board');
   const refreshed = [], rendered = [], ready = Promise.withResolvers();
-  const thumbnail = { localName: 'canvas' };
+  const thumbnail = { localName: 'canvas' }, active = new WeakMap(), decoding = Promise.withResolvers();
+  const conversions = [], cancelled = [];
   let settle;
   const context = {
-    matrix: {}, scheduled: new Set(), targets: new WeakMap(), rendering: new Set(), visibleMounts: new Set(),
+    AbortController, matrix: {}, scheduled: new Set(), targets: new WeakMap(), rendering: new Map(), visibleMounts: new Set(),
     detachedArtwork: new WeakMap(), matrixAssetsFrom: undefined, matrixThumbnailAssets: new Map(),
     observer: undefined, scroll: {}, revision: 1,
     sessionProblem: undefined, catalog: {}, colorSpace: undefined,
     clearTimeout() {}, setTimeout(callback) { settle = callback; return 1; },
     IntersectionObserver: class { constructor(publish) { this.publish = publish; } disconnect() {} },
-    cancelPreviewRender() {}, refreshPreviewClips: svg => refreshed.push(svg),
-    createPreviewThumbnail: async art => art.convert ? thumbnail : undefined,
+    cancelPreviewRender(mount) { active.get(mount).cancelled = true; cancelled.push(mount); },
+    refreshPreviewClips: svg => refreshed.push(svg),
+    async createPreviewThumbnail(art, _assets, _current, signal) {
+      if (!art.convert) return;
+      conversions.push(art);
+      if (art.convert === 'pending') await decoding.promise;
+      if (!signal.aborted) return thumbnail;
+    },
     dimensions: { format: String }, t: (_tr, en) => en, apiPath: () => '',
     async renderPreview({ mount }) {
       rendered.push(mount);
-      await ready.promise;
+      const run = {};
+      active.set(mount, run);
+      if (mount.pending) await ready.promise;
+      if (run.cancelled) return { committed: false };
       mount.append(mount.artwork);
       return { committed: true, size: [1920, 1080] };
     },
@@ -275,30 +288,77 @@ test('matrix mounts only nearby SVGs and restores a completed preview without dr
   assert.equal(refreshed.at(-1), cards[6].artwork);
   assert.deepEqual(rendered, []);
 
-  const late = makeCard();
-  context.targets.set(late, { resource: { path: 'Main.xml' }, variant: '', options: { component: {} } });
-  observer.publish([{ target: late, isIntersecting: true }]);
-  observer.publish([{ target: late, isIntersecting: false }]);
-  ready.resolve();
-  await new Promise(setImmediate);
-  assert.equal(late.firstElementChild, undefined);
-  observer.publish([{ target: late, isIntersecting: true }]);
-  assert.equal(late.firstElementChild, late.artwork);
-  assert.deepEqual(rendered, [late]);
-
+  const late = [makeCard(), makeCard()];
+  const schedule = (mount) => context.targets.set(mount, { resource: { path: 'Main.xml' }, variant: '', options: { component: {} } });
+  const publish = (mounts, isIntersecting) => observer.publish(mounts.map(target => ({ target, isIntersecting })));
+  for (const mount of late) { mount.pending = true; schedule(mount); }
+  publish(late, true);
+  assert.equal(context.rendering.size, 2);
   const cached = makeCard();
   cached.artwork.convert = true;
   context.settleMatrixScroll();
-  context.targets.set(cached, { resource: { path: 'Main.xml' }, variant: '', options: { component: {} } });
-  observer.publish([{ target: cached, isIntersecting: true }]);
-  assert.deepEqual(rendered, [late], 'scrolling defers new preview work');
+  publish(late, false);
+  assert.deepEqual(cancelled, late);
+  assert.equal(context.rendering.size, 0);
+  schedule(cached);
+  publish([cached], true);
+  assert.deepEqual(rendered, late, 'scrolling defers new preview work');
   settle();
   await new Promise(setImmediate);
-  assert.equal(cached.firstElementChild, thumbnail);
-  observer.publish([{ target: cached, isIntersecting: false }]);
-  observer.publish([{ target: cached, isIntersecting: true }]);
+  assert.equal(cached.firstElementChild, thumbnail, 'the new card paints before either old job resolves');
+  publish([cached], false);
+  publish([cached], true);
   assert.equal(cached.firstElementChild, thumbnail, 'finished thumbnails stay available for immediate scrollback');
-  assert.deepEqual(rendered, [late, cached]);
+  publish(late, true);
+  publish(late, true);
+  assert.equal(context.rendering.size, 2);
+  ready.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(rendered, [...late, cached, ...late]);
+  for (const mount of late) assert.equal(mount.firstElementChild, mount.artwork);
+
+  const partial = makeCard();
+  partial.artwork.convert = 'pending';
+  schedule(partial);
+  publish([partial], true);
+  await new Promise(setImmediate);
+  publish([partial], false);
+  assert.equal(context.rendering.size, 0);
+  assert.equal(partial.firstElementChild, undefined);
+  partial.artwork.convert = true;
+  publish([partial], true);
+  await new Promise(setImmediate);
+  assert.equal(partial.firstElementChild, thumbnail);
+  decoding.resolve();
+  await new Promise(setImmediate);
+  assert.equal(partial.firstElementChild, thumbnail);
+  assert.equal(rendered.filter(mount => mount === partial).length, 1);
+  assert.equal(conversions.filter(art => art === partial.artwork).length, 2);
+});
+
+test('cancelling a thumbnail discards the image decode and revokes its generated SVG URL', async () => {
+  const controller = new AbortController(), decoding = Promise.withResolvers(), started = Promise.withResolvers();
+  const removed = [], revoked = [];
+  const image = {
+    decode() { started.resolve(); return decoding.promise; },
+    removeAttribute(name) { removed.push(name); decoding.reject(new Error('image source removed')); },
+  };
+  const canvas = { getContext: () => ({ canvas, drawImage: () => assert.fail('cancelled art must not paint') }) };
+  const doc = {
+    defaultView: {
+      Blob, XMLSerializer: class { serializeToString() { return '<svg/>'; } },
+      URL: { createObjectURL: () => 'blob:thumbnail', revokeObjectURL: url => revoked.push(url) },
+    },
+    createElement: tag => tag === 'canvas' ? canvas : image,
+  };
+  const art = { ownerDocument: doc, querySelector: () => null, querySelectorAll: () => [], setAttribute() {} };
+  art.cloneNode = () => ({ ...art });
+  const pending = createPreviewThumbnail(art, new Map(), () => !controller.signal.aborted, controller.signal);
+  await started.promise;
+  controller.abort();
+  assert.equal(await pending, undefined);
+  assert.deepEqual(removed, ['src']);
+  assert.deepEqual(revoked, ['blob:thumbnail']);
 });
 
 test('board wheel zoom applies the latest clamped scale with one layout update per frame', async () => {
@@ -468,7 +528,7 @@ test('an in-flight card keeps asset and nested component reads on its original r
   const resources = [], loads = [], painting = Promise.withResolvers();
   const mount = { isConnected: true, parentElement: { querySelector: () => ({}) }, firstElementChild: {} };
   const context = {
-    rendering: new Set([mount]), matrixAssetsFrom: undefined, sessionProblem: undefined,
+    rendering: new Map([[mount, new AbortController()]]), matrixAssetsFrom: undefined, sessionProblem: undefined,
     catalog: {}, colorSpace: undefined, matrix: null, revision: 4,
     loadComponent: async (path, revision) => { loads.push([path, revision]); return {}; },
     renderPreview(options) { resources.push(options); return painting.promise; },
@@ -477,7 +537,7 @@ test('an in-flight card keeps asset and nested component reads on its original r
     el: () => assert.fail('valid preview must not report an error'),
   };
   runInNewContext(source.slice(source.indexOf('async function renderCard('), source.indexOf('function resetCardQueue(')), context);
-  const pending = context.renderCard(mount, { path: 'Main.xml' }, '');
+  const pending = context.renderCard(mount, { resource: { path: 'Main.xml' }, variant: '' });
   await new Promise(setImmediate);
   context.revision = 5;
   assert.equal(resources[0].assetUrl('icon.png'), 'file?rev=4&path=icon.png');
@@ -501,7 +561,8 @@ test('matrix handoff validates the drafted Controller and adopts its device with
   const context = {
     $: id => controls.get(id), readController, effectiveRoot: () => root,
     draft, inserts, current: { root: parseXml('<component/>') }, pages: new Map(), controllerChanges: [], controllerView: {},
-    visibilityByScope: undefined,
+    objectViews: new Map([["hidden", { visible: false, locked: true }], ["shown", { visible: true }]]),
+    visibilityByScope: undefined, matrixInstance: undefined,
     previewInteractions: new Map([['button', true]]), safeArea: { mode: 'manual', orientation: '4', show: false, insets: [1, 2, 3, 4] },
     canvasLiveView: { followedCanvas: () => ({}), showOwn: () => calls.push('own') },
     finishDrag: () => calls.push('drag'),
@@ -526,6 +587,10 @@ test('matrix handoff validates the drafted Controller and adopts its device with
   assert.deepEqual([context.safeArea.mode, context.safeArea.orientation, context.safeArea.show], ['device', '', true]);
   assert.deepEqual([...context.pages].map(([name, value]) => [name, value.type, value.value]), [['drafted', 'page', '1']]);
   assert.equal(context.previewInteractions.size, 0);
+  assert.deepEqual([...context.objectViews.keys()], ["hidden"]);
+  assert.equal(context.objectViews.get("hidden").visible, undefined);
+  assert.equal(context.objectViews.get("hidden").locked, true);
+  assert.equal(context.visibilityByScope.size, 0);
   assert.equal(context.groupScope, undefined);
   assert.equal(context.previewFit, true);
   assert.equal(JSON.stringify(root), xml);
@@ -599,7 +664,7 @@ test('a rooted handoff selects the host instance and applies draft-aware nested 
     pauseTimeline: noop, canvasPan: { reset: noop }, selectControllerPage: (...args) => steps.push(args),
     status: (...args) => reports.push(args), t: (_tr, en) => en,
     objectViews: new Map([['select', { visible: false, locked: true }], ['stale', { visible: true }]]),
-    visibilityByScope: undefined, safeArea: {}, pages: new Map(), controllerChanges: [], controllerView: {}, previewInteractions: new Map(),
+    visibilityByScope: undefined, matrixInstance: undefined, safeArea: {}, pages: new Map(), controllerChanges: [], controllerView: {}, previewInteractions: new Map(),
     activeKey: '0', selectedKeys: new Set(['0']), stripMode: '', groupScope: undefined, previewFit: false, youTrackProblem: undefined,
   };
   runInNewContext(source.slice(source.indexOf('async function applyMatrixView('), source.indexOf('async function openCurrentMatrixView(')), context);

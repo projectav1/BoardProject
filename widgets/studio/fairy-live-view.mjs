@@ -82,6 +82,7 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
   let peers = new Map(), participants = [];
   let workspaceId, followed, latest, pending, shown, failedVersion, pickerLabels, rosterLabels, playPress;
   let gestureFrame, pendingGesture;
+  let observedFrame, queuedObservation = false;
   let sliderGesture, scrollGesture, nextScrollId = 0;
   const pendingInputs = new Map();
   const treeClicks = {};
@@ -95,33 +96,40 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
     context: noteContext, request: notes.request, onLayout: layoutCanvas,
   });
 
+  function fitArtwork(mount, svg, canvas) {
+    const { width, height } = svg.viewBox?.baseVal ?? {};
+    const { offsetWidth, offsetHeight } = frame;
+    if (!(width > 0 && height > 0 && offsetWidth > 0 && offsetHeight > 0)) return;
+    // Only the first presented frame sets the zoom reference.
+    const reference = fitReference ?? [width, height];
+    const noteClearance = canvasNotes && canvas.editing && !canvas.playing ? 17 : 0;
+    const gutter = Math.min(20, Math.max(5, noteClearance, (window.innerWidth ?? offsetWidth) * .02));
+    const scale = Math.min(Math.max(1, offsetWidth - 2 * gutter) / reference[0],
+      Math.max(1, offsetHeight - 2 * gutter) / reference[1]);
+    const canvasWidth = width * scale, canvasHeight = height * scale;
+    if (canvas.canvasWidth !== canvasWidth || canvas.canvasHeight !== canvasHeight) {
+      sizeCanvasArtwork(svg, canvasWidth, canvasHeight);
+      canvas.canvasWidth = canvasWidth;
+      canvas.canvasHeight = canvasHeight;
+    }
+    const insets = canvasNotes?.insets([width, height]) ?? [0, 0, 0, 0];
+    const padding = insets.map((amount) => gutter + Math.ceil(amount * scale));
+    const basePadding = padding.map((amount) => amount + "px").join(" ");
+    if (canvas.basePadding !== basePadding) {
+      mount.style.padding = canvas.padding = basePadding;
+      canvas.basePadding = basePadding;
+    }
+    return { reference, offsetWidth, offsetHeight, noteClearance, gutter, padding };
+  }
+
   function layoutCanvas() {
     const mount = shown?.mount;
     if (mount) {
       const svg = mount.firstElementChild;
-      const { width, height } = svg.viewBox?.baseVal ?? {};
-      const { offsetWidth, offsetHeight } = frame;
-      if (width > 0 && height > 0 && offsetWidth > 0 && offsetHeight > 0) {
-        // The first followed frame sets the zoom reference. Device changes only resize the artwork.
-        fitReference ??= [width, height];
-        // Reserve the marker radius and its focus ring before any notes arrive.
-        const noteClearance = canvasNotes && shown.editing && !shown.playing ? 17 : 0;
-        const gutter = Math.min(20, Math.max(5, noteClearance, (window.innerWidth ?? offsetWidth) * .02));
-        const scale = Math.min(Math.max(1, offsetWidth - 2 * gutter) / fitReference[0],
-          Math.max(1, offsetHeight - 2 * gutter) / fitReference[1]);
-        const canvasWidth = width * scale, canvasHeight = height * scale;
-        if (shown.canvasWidth !== canvasWidth || shown.canvasHeight !== canvasHeight) {
-          sizeCanvasArtwork(svg, canvasWidth, canvasHeight);
-          shown.canvasWidth = canvasWidth;
-          shown.canvasHeight = canvasHeight;
-        }
-        const insets = canvasNotes?.insets([width, height]) ?? [0, 0, 0, 0];
-        const [top, right, bottom, left] = insets.map((amount) => gutter + Math.ceil(amount * scale));
-        const padding = `${top}px ${right}px ${bottom}px ${left}px`;
-        if (shown.basePadding !== padding) {
-          mount.style.padding = shown.padding = padding;
-          shown.basePadding = padding;
-        }
+      const fit = fitArtwork(mount, svg, shown);
+      if (fit) {
+        fitReference ??= fit.reference;
+        const { offsetWidth, offsetHeight, noteClearance, gutter, padding: [top, right, bottom, left] } = fit;
         // Keep a fitting axis centered when the other axis gains a classic scrollbar.
         const { clientWidth, clientHeight } = frame;
         const centerRoom = noteClearance ? gutter - noteClearance : Infinity;
@@ -197,7 +205,9 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
     clearPendingInputs();
     discardPending();
     pendingGesture = undefined;
+    clearObservedFrame();
     treeClicks.last = undefined;
+    if (shown) cancelPreviewRender(shown.mount);
     latest = shown = failedVersion = undefined;
     artwork.inert = true;
     artwork.setAttribute("aria-hidden", "true");
@@ -536,6 +546,30 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
     paintRoster(followed ?? local);
   }
 
+  function deferObservedFrame() {
+    if (!window.requestAnimationFrame) return false;
+    if (observedFrame !== undefined) {
+      queuedObservation = true;
+      return true;
+    }
+    // Apply the first sample immediately and keep only the latest additional sample in this frame.
+    const frame = window.requestAnimationFrame(() => {
+      if (observedFrame !== frame) return;
+      observedFrame = undefined;
+      if (!queuedObservation) return;
+      queuedObservation = false;
+      drawLatest();
+    });
+    observedFrame = frame;
+    return false;
+  }
+
+  function clearObservedFrame() {
+    if (observedFrame !== undefined) window.cancelAnimationFrame?.(observedFrame);
+    observedFrame = undefined;
+    queuedObservation = false;
+  }
+
   function drawLatest(skippedControllerFrame = false) {
     if (!latest || latest.view.version === failedVersion) return;
     const { signature, view, rootSignature, layoutSignature, buttonLayoutSignature, scrollSignature, frameSignature } = latest;
@@ -570,22 +604,26 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
     const displayed = shown;
     const motionAvailable = () => shown === displayed && !pending && !pendingInputs.size && !sliderGesture && !scrollGesture && !playPress;
     const observation = view.scene.options.observation;
-    if (shown?.playing && shown.rootSignature === rootSignature && shown.buttonLayoutSignature === buttonLayoutSignature &&
+    const buttonSample = shown?.playing && shown.rootSignature === rootSignature && shown.buttonLayoutSignature === buttonLayoutSignature &&
         shown.frameSignature === frameSignature && shown.scrollSignature === scrollSignature &&
-        shown.gesture === "null" && !view.gesture && motionAvailable() &&
-        applyButtons(shown.mount, shown.root, shown.playSession, observation?.buttons)) {
+        shown.gesture === "null" && !view.gesture && motionAvailable();
+    const sameScroll = shown?.scrollSignature === scrollSignature;
+    const positionOrScrollSample = shown?.playing && shown.rootSignature === rootSignature && shown.layoutSignature === layoutSignature &&
+        shown.gesture === "null" && !view.gesture && (sameScroll ? motionAvailable()
+          : shown.frameSignature === frameSignature && !observation?.frames?.length);
+    if ((buttonSample || positionOrScrollSample) && deferObservedFrame()) return;
+    queuedObservation = false;
+    if (buttonSample && applyButtons(shown.mount, shown.root, shown.playSession, observation?.buttons)) {
       shown.signature = signature;
       shown.layoutSignature = layoutSignature;
       shown.version = view.version;
       showPresentedTooltip(shown.mount, view.tooltip);
       return;
     }
-    if (shown?.playing && shown.rootSignature === rootSignature && shown.layoutSignature === layoutSignature &&
-        shown.gesture === "null" && !view.gesture && (shown.scrollSignature === scrollSignature
-          ? motionAvailable() && applyPositions(shown.mount, shown.root, shown.playSession, observation, () =>
+    if (positionOrScrollSample && (sameScroll
+          ? applyPositions(shown.mount, shown.root, shown.playSession, observation, () =>
             motionAvailable() && latest.signature === signature && latest.rootSignature === rootSignature && !latest.view.gesture && !inputComposing())
-          : shown.frameSignature === frameSignature && !observation?.frames?.length &&
-            applyScroll(shown.mount, shown.root, shown.playSession, observation?.scroll))) {
+          : applyScroll(shown.mount, shown.root, shown.playSession, observation?.scroll))) {
       shown.signature = signature;
       shown.scrollSignature = scrollSignature;
       shown.frameSignature = frameSignature;
@@ -593,24 +631,30 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
       showPresentedTooltip(shown.mount, view.tooltip);
       return;
     }
+    clearObservedFrame();
     // Keep SVG measurements available while staging a frame behind the visible one.
     const mount = create("div", "fairy-live-mount");
     mount.dataset.staging = "";
+    const prepared = { editing: view.scene.editing, playing: view.scene.options.playing };
     const job = { signature, view, mount };
     pending = job;
     artwork.append(mount);
     void (async () => {
       let success;
-      try { success = await render(mount, view, (key, value, edit) => shareInput(mount, key, value, edit), shown?.mount); }
+      try {
+        success = await render(mount, view, (key, value, edit) => shareInput(mount, key, value, edit), shown?.mount,
+          (svg) => fitArtwork(mount, svg, prepared));
+      }
       catch { success = false; }
       if (pending !== job) return;
       pending = undefined;
-      if (inputComposing()) { mount.remove(); return; }
+      if (inputComposing()) { cancelPreviewRender(mount); mount.remove(); return; }
       const sameScene = latest.signature === signature && latest.rootSignature === rootSignature;
       // Skip one superseded Controller frame, then allow progress during sustained switches.
       const skipControllerFrame = success && !sameScene && shown && !skippedControllerFrame &&
         controllerPages(view.scene.options) !== controllerPages(latest.view.scene.options);
       if (!success || skipControllerFrame || !sameScene && (shown?.version ?? 0) > view.version) {
+        cancelPreviewRender(mount);
         mount.remove();
         if (!sameScene) drawLatest(skippedControllerFrame || skipControllerFrame);
         else {
@@ -632,14 +676,15 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
       const svg = mount.firstElementChild;
       svg.id = "atolye-followed-canvas";
       if (interactive) svg.style.pointerEvents = "auto";
+      const previousMount = shown?.mount;
+      if (previousMount) cancelPreviewRender(previousMount);
       artwork.replaceChildren(mount);
       artwork.inert = !interactive;
       if (interactive) artwork.removeAttribute("aria-hidden");
       else artwork.setAttribute("aria-hidden", "true");
       const mode = playing ? t("Oynatılıyor", "Playing") : undefined;
-      const previousMount = shown?.mount;
-      shown = { signature, rootSignature, layoutSignature, buttonLayoutSignature, scrollSignature, frameSignature, root: scene.root, mount,
-        version: frame.version, mode, playing, playSession, editing: scene.editing,
+      shown = { ...prepared, signature, rootSignature, layoutSignature, buttonLayoutSignature, scrollSignature, frameSignature, root: scene.root, mount,
+        version: frame.version, mode, playSession,
         selection: scene.selection, gesture: JSON.stringify(frame.gesture ?? null) };
       syncNotes();
       if (latest.view.scene.options.playing && latest.view.scene.options.playSession === playSession) {

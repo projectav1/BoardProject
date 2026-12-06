@@ -310,6 +310,7 @@ button.active-person:hover { background: var(--selection); }
 [data-fairy-type="Group"] { --type-color: #a3b2c7; }
 [data-fairy-type="Label"] { --type-color: #d4a9ed; }
 [data-fairy-type="Component"] { --type-color: #83b9ff; }
+[data-fairy-type="Loader3D"] { --type-color: #78d0e3; }
 .row-main[data-fairy-type] > .row-detail { color: var(--type-color); }
 .fairy-visual-outline { display: none; stroke: var(--type-color); }
 .fairy-visual-outline[data-type-outline] { display: var(--canvas-chrome-display, inline); stroke-opacity: .7; }
@@ -325,9 +326,10 @@ button.active-person:hover { background: var(--selection); }
 .fairy-type-notch[data-inside] .fairy-type-notch-body { transform: none; }
 .fairy-type-notch-body path { fill: var(--type-color); }
 .fairy-type-notch-body text { fill: #182023; font: 650 11px "Segoe UI", sans-serif; }
-[data-compact-notches] [data-fairy-key]:not([data-fairy-selected], [data-fairy-type="Loader"]) > .fairy-type-notch { display: none; }
+[data-compact-notches] [data-fairy-key]:not([data-fairy-selected], [data-fairy-type="Loader"], [data-fairy-type="Loader3D"]) > .fairy-type-notch { display: none; }
 [data-fairy-key]:not([data-fairy-selected]) > .fairy-type-notch[data-selected-only] { display: none; }
-:is(.scene, .fairy-live-mount)[data-object-selection] [data-fairy-key]:not([data-fairy-selected]) > :is(.fairy-visual-outline, .fairy-type-notch) { display: none; }
+:is(.scene, .fairy-live-mount)[data-object-selection] [data-fairy-key]:not([data-fairy-selected]) > .fairy-visual-outline { stroke-opacity: .36; }
+:is(.scene, .fairy-live-mount)[data-object-selection] [data-fairy-key]:not([data-fairy-selected]) > .fairy-type-notch { opacity: .76; }
 [data-fairy-group-dim] { opacity: .3; }
 [data-fairy-group-context] > :is(.fairy-visual-outline, .fairy-type-notch) { display: none; }
 :is([data-fairy-canvas-locked], [data-fairy-canvas-locked] *) { pointer-events: none !important; }

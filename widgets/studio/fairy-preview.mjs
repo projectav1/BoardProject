@@ -1,4 +1,4 @@
-import { highResolutionImageStem, indexHighResolutionImages, listItemDisplayAttrs } from "../../lib/fairy-project.mjs";
+import { canonicalRelationRule, highResolutionImageStem, indexHighResolutionImages, listItemDisplayAttrs } from "../../lib/fairy-project.mjs";
 import { applyJtaPlayCommands, createJtaPlayback, createJtaTimelinePlayback, readJtaResponse, restoreJtaPlayback } from "./fairy-jta.mjs";
 import { controllerHomePage, instanceControllerBindings } from "./fairy-controller-data.mjs";
 import { advanceTransitions, attachTransitionCues, detachTransitions, nestedFrames, reverseTransitionTimeline } from "./fairy-playback.mjs";
@@ -40,6 +40,7 @@ const observedHover = new WeakSet();
 const clipPixelRefresh = new WeakMap();
 const clipPixelDocuments = new WeakSet();
 const clipPixelFrames = new WeakMap();
+const initialClipObservers = new WeakMap();
 const thumbnailFontsByArt = new WeakMap();
 const artworkCopies = new WeakMap();
 const rectangularClipExempt = new WeakSet();
@@ -314,6 +315,7 @@ export function cancelPreviewScrollGesture(mount) {
 
 export function cancelPreviewRender(mount) {
   renderRequests.delete(mount);
+  initialClipObservers.get(mount?.firstElementChild)?.();
 }
 
 export function advancePreviewPositions(mount, root, session, time) {
@@ -393,7 +395,7 @@ export function previewObservation(mount) {
 }
 const outlineTypes = new Map([
   ["Button", "Button"], ["GList", "List"], ["GTree", "Tree"], ["Group", "Group"], ["Label", "Label"], ["Component", "Component"],
-  ["Loader", t("Yükleyici", "Loader")],
+  ["Loader", t("Yükleyici", "Loader")], ["Loader3D", t("3B yükleyici", "3D Loader")],
   ["ComboBox", "ComboBox"], ["Slider", "Slider"], ["ProgressBar", "ProgressBar"], ["ScrollBar", "ScrollBar"]
 ]);
 const axes = {
@@ -2203,7 +2205,7 @@ function buildPositionRelations(root, playing) {
       const pivot = numbers(raw.pivot, [0, 0]);
       const anchored = flag(raw.anchor);
       const sizeFactors = [0, 0], positionFactors = [0, 0];
-      for (const pair of csv(sidePair).map((value) => value.toLowerCase())) {
+      for (const pair of csv(sidePair).map(canonicalRelationRule)) {
         if (pair.endsWith("%")) continue;
         if (pair === "width-width") sizeFactors[0]++;
         else if (pair === "height-height") sizeFactors[1]++;
@@ -2597,16 +2599,14 @@ async function readRasterDataUrl(view, url) {
   return imageDataUrl(blob, view.FileReader);
 }
 
-export async function createPreviewThumbnail(art, assets, current) {
-  const doc = art.ownerDocument;
-  const view = doc?.defaultView;
-  if (!view?.XMLSerializer || art.querySelector("foreignObject")) return;
+async function paintThumbnailSvg(art, fonts, assets, context, current, signal) {
+  const doc = art.ownerDocument, view = doc.defaultView;
   const hrefs = new Map();
   for (const image of art.querySelectorAll("image[href], feImage[href]")) {
     const href = image.getAttribute("href");
     if (!href || href.startsWith("#") || href.startsWith("data:") || hrefs.has(href)) continue;
     const url = normalizeAssetUrl(href, doc);
-    if (!url) return;
+    if (!url) return false;
     hrefs.set(href, url);
   }
   try {
@@ -2616,7 +2616,7 @@ export async function createPreviewThumbnail(art, assets, current) {
     })));
     const usedFonts = new Set([...art.querySelectorAll("[font-family]")].flatMap(node =>
       node.getAttribute("font-family").split(",").map(family => family.trim())));
-    const faces = await Promise.all([...thumbnailFontsByArt.get(art) ?? []]
+    const faces = await Promise.all(fonts
       .filter(([family]) => usedFonts.has(family))
       .map(async ([family, { href, data, type }]) => {
         const key = "font:" + href;
@@ -2633,52 +2633,69 @@ export async function createPreviewThumbnail(art, assets, current) {
         })());
         return `@font-face { font-family: ${JSON.stringify(family)}; src: url(${JSON.stringify(await assets.get(key))}); }`;
       }));
-    if (!current()) return;
-    const staticArt = art.cloneNode(true);
-    const guide = staticArt.querySelector(":scope > [data-fairy-safe-area-guide]");
-    guide?.remove();
-    const canvas = doc.createElement("canvas");
-    // shortcut: Cap card backing stores at 768 px wide, use the editor for native-size detail.
-    canvas.width = 768;
-    canvas.height = 480;
-    const context = canvas.getContext("2d");
-    if (!context) return;
-    staticArt.setAttribute("width", canvas.width);
-    staticArt.setAttribute("height", canvas.height);
+    if (!current()) return false;
+    art.setAttribute("width", context.canvas.width);
+    art.setAttribute("height", context.canvas.height);
     if (faces.length) {
       const style = doc.createElementNS(art.namespaceURI, "style");
       style.textContent = faces.join("\n");
-      staticArt.prepend(style);
+      art.prepend(style);
     }
-    for (const image of staticArt.querySelectorAll("image[href], feImage[href]")) {
+    for (const image of art.querySelectorAll("image[href], feImage[href]")) {
       const value = embedded.get(image.getAttribute("href"));
       if (value) image.setAttribute("href", value);
     }
-    const svg = new view.XMLSerializer().serializeToString(staticArt);
+    const svg = new view.XMLSerializer().serializeToString(art);
     const url = view.URL.createObjectURL(new view.Blob([svg], { type: "image/svg+xml" }));
+    const image = doc.createElement("img");
+    const cancelDecode = () => image.removeAttribute("src");
+    signal?.addEventListener("abort", cancelDecode, { once: true });
     try {
-      const image = doc.createElement("img");
       image.src = url;
       await image.decode();
-      if (!current()) return;
+      if (!current()) return false;
       context.drawImage(image, 0, 0);
-      canvas.setAttribute("role", "img");
-      canvas.setAttribute("aria-label", art.getAttribute("aria-label"));
-      if (!guide) return canvas;
-      const overlay = doc.createElementNS(art.namespaceURI, "svg");
-      overlay.setAttribute("class", "matrix-safe-area");
-      overlay.setAttribute("viewBox", art.getAttribute("viewBox"));
-      overlay.setAttribute("aria-hidden", "true");
-      overlay.append(guide);
-      const thumbnail = doc.createDocumentFragment();
-      thumbnail.append(canvas, overlay);
-      return thumbnail;
+      return true;
     } finally {
+      signal?.removeEventListener("abort", cancelDecode);
       view.URL.revokeObjectURL(url);
     }
   } catch {
     // Keep the original preview if any asset cannot be embedded or drawn.
+    return false;
   }
+}
+
+export async function createPreviewThumbnail(art, assets, current, signal) {
+  const doc = art.ownerDocument, view = doc?.defaultView;
+  if (!view?.XMLSerializer || art.querySelector("foreignObject")) return;
+  if (art.isConnected && clipPixelRefresh.has(art)) {
+    // The first clip frame is queued before renderPreview hands off the SVG.
+    await new Promise((resolve) => view.requestAnimationFrame(resolve));
+  }
+  if (!current()) return;
+  const staticArt = art.cloneNode(true);
+  const guide = staticArt.querySelector(":scope > [data-fairy-safe-area-guide]");
+  guide?.remove();
+  const fonts = [...thumbnailFontsByArt.get(art) ?? []];
+  const canvas = doc.createElement("canvas");
+  // shortcut: Cap card backing stores at 768 px wide, use the editor for native-size detail.
+  canvas.width = 768;
+  canvas.height = 480;
+  const context = canvas.getContext("2d");
+  if (!context) return;
+  if (!await paintThumbnailSvg(staticArt, fonts, assets, context, current, signal) || !current()) return;
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", art.getAttribute("aria-label"));
+  if (!guide) return canvas;
+  const overlay = doc.createElementNS(art.namespaceURI, "svg");
+  overlay.setAttribute("class", "matrix-safe-area");
+  overlay.setAttribute("viewBox", art.getAttribute("viewBox"));
+  overlay.setAttribute("aria-hidden", "true");
+  overlay.append(guide);
+  const thumbnail = doc.createDocumentFragment();
+  thumbnail.append(canvas, overlay);
+  return thumbnail;
 }
 
 async function canPaintEmbeddedHtml(doc) {
@@ -4684,7 +4701,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       }
       const { projected, inverse, tilted } = hardClip;
       const pixels = wholePixelViewport(projected, matrix, ratio);
-      if (tilted || pixels && Object.keys(pixels).some((key) => Math.abs(pixels[key] - projected[key]) > 1e-8)) separateArtwork();
+      if (!options.staticThumbnail && (tilted || pixels && Object.keys(pixels).some((key) => Math.abs(pixels[key] - projected[key]) > 1e-8))) separateArtwork();
       setClip(pixels ?? (tilted ? projected : bounds), pixels || tilted ? inverse : undefined);
     };
 
@@ -4703,7 +4720,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         return;
       }
       write(() => {
-        if (tilted) separateArtwork();
+        if (tilted && !options.staticThumbnail) separateArtwork();
         setClip(tilted ? projected : bounds, tilted ? inverse : undefined);
       });
       const changedAxes = !viewportToStage || ["a", "b", "c", "d"].some((key) => Math.abs(viewportToStage[key] - local[key]) > 1e-8);
@@ -5669,7 +5686,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     if (!sourceOwner) return size;
     const relations = nodesOf(node, "relation");
     if (relations.length !== 1 || attrsOf(relations[0]).target) return size;
-    const rules = new Set(csv(attrsOf(relations[0]).sidePair));
+    const rules = new Set(csv(attrsOf(relations[0]).sidePair).map(canonicalRelationRule));
     const relative = [rules.has("width-width%") && rules.has("center-center%"),
       rules.has("height-height%") && rules.has("middle-middle%")];
     return size.map((value, axis) => {
@@ -9850,8 +9867,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         const childRoot = attrsOf(entry.child?.root);
         const type = entry.node.tag === "component" ? childRoot.extention ?? childRoot.extension ?? "Component" :
           inputText(entry.node, entry.a) ? "InputText" : isTreeList(entry.node) ? "GTree" : ({
-          list: "GList", tree: "GTree", group: "Group", image: "Image", loader: "Loader",
-          text: "Text", richtext: "RichText", movieclip: "MovieClip", graph: "Graph",
+          list: "GList", tree: "GTree", group: "Group", image: "Image", loader: "Loader", loader3d: "Loader3D", loader3D: "Loader3D",
+          text: "Text", richtext: "RichText", movieclip: "MovieClip", jta: "MovieClip", graph: "Graph",
         })[entry.node.tag] ?? entry.node.tag;
         group.setAttribute("data-fairy-key", key);
         if (entry.raw.id) group.setAttribute("data-fairy-object-id", entry.raw.id);
@@ -10408,6 +10425,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     }
     refreshBlendArtwork();
     options.prepareArtwork?.(art, metadata);
+    initialClipObservers.get(mount.firstElementChild)?.();
     mount.replaceChildren(art);
     commitPreviewTooltips(mount, tooltipTargets && { art, targets: tooltipTargets, owner: playOwner, session: options.playSession,
       changed: options.onObservationChange,
@@ -10445,7 +10463,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       function enablePixelRefresh() {
         if (clipPixelRefresh.has(art)) return;
         art.setAttribute("data-fairy-pixel-clips", "");
-        clipPixelRefresh.set(art, () => queueClipPixelRefresh(view, readClipPixels));
+        clipPixelRefresh.set(art, () => {
+          if (!initialClipObservers.has(art)) queueClipPixelRefresh(view, readClipPixels);
+        });
         if (!clipPixelDocuments.has(doc)) {
           clipPixelDocuments.add(doc);
           doc.addEventListener?.("scroll", (event) => refreshPreviewClips(event.target), { capture: true, passive: true });
@@ -10465,8 +10485,23 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         }
       }
       for (const write of clipWrites) write();
-      // Snap hard clips at the fitted canvas position, before its first paint.
-      clipPixelRefresh.get(art)?.();
+      const refreshPixels = clipPixelRefresh.get(art);
+      if (refreshPixels && view.ResizeObserver && options.prepareArtwork && !options.staticThumbnail) {
+        // Read the fitted SVG after the browser lays it out, before its first paint.
+        const observer = new view.ResizeObserver(() => {
+          if (!initialClipObservers.has(art)) return;
+          stop();
+          const writes = [];
+          readClipPixels(writes);
+          for (const write of writes) write();
+        });
+        const stop = () => {
+          observer.disconnect();
+          initialClipObservers.delete(art);
+        };
+        initialClipObservers.set(art, stop);
+        observer.observe(art);
+      } else refreshPixels?.();
       const clipObserver = new view.MutationObserver((records) => {
         const changed = [];
         const structures = [];

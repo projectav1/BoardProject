@@ -478,6 +478,43 @@ test("ordered XY samples keep editor layout idle until the canvas or panel chang
   assert.notEqual(view.followedCanvas().svg, first);
 });
 
+test("Play applies the first observation immediately and coalesces the rest before repaint", async () => {
+  for (const kind of ["position", "scroll", "button"]) {
+    const frames = [], applied = [];
+    const { counts, send, view } = follower({
+      requestAnimationFrame(draw) { return frames.push(draw); },
+      applyPositions: (_mount, _root, _session, observation) => applied.push(observation.frames[0][1][0].time),
+      applyScroll: (_mount, _root, _session, scroll) => applied.push(scroll[0][1][1]),
+      applyButtons: (_mount, _root, _session, buttons) => applied.push(buttons[0][1]),
+    });
+    const root = { tag: "component" };
+    const observation = (value) => kind === "position" ? { frames: [["root", [{ name: "move", time: value }]]] } :
+      kind === "scroll" ? { scroll: [["root:component", [0, value]]] } :
+        { buttons: [["root:button", value % 2 ? "over" : "up"]] };
+    const sample = (value, device) => ({ root, editing: false, options: {
+      playing: true, playSession: "play", device, size: [1920, 1080], observation: observation(value),
+    } });
+    send({ scene: sample(0) });
+    await Promise.resolve();
+    const firstArt = view.followedCanvas().svg;
+    for (let value = 1; value <= 2000; value++) send({ scene: sample(value) });
+    assert.deepEqual(applied, [kind === "button" ? "over" : 1], kind);
+    assert.equal(frames.length, 1, kind);
+    frames.shift()();
+    assert.deepEqual(applied, kind === "button" ? ["over", "up"] : [1, 2000], kind);
+    assert.equal(view.followedCanvas().svg, firstArt, kind);
+    assert.equal(counts.render, 1, kind);
+
+    send({ scene: sample(2001) });
+    send({ scene: sample(0, "phone") });
+    await Promise.resolve();
+    assert.equal(counts.render, 2, kind);
+    assert.notEqual(view.followedCanvas().svg, firstArt, kind);
+    frames.shift()();
+    assert.equal(applied.length, 2, "a full redraw supersedes the queued " + kind + " sample");
+  }
+});
+
 test("gesture updates change positions without resizing the SVG and clear movement", async (t) => {
   const { counts, moves, send } = follower();
   send();

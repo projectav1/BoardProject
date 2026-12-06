@@ -141,6 +141,39 @@ export function canvasGroupOrderEdits(root, key, scopeId, direction) {
   return edits.reverse();
 }
 
+export function childOrderMoves(source, desired, insert) {
+  const indices = new Map(source.map(({ key }, index) => [key, index]));
+  const tails = [];
+  const previous = new Map();
+  // A longest increasing subsequence leaves the most siblings in their original spans.
+  for (const { key } of desired) {
+    const index = indices.get(key);
+    if (index === undefined) continue;
+    let low = 0, high = tails.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (indices.get(tails[middle]) < index) low = middle + 1;
+      else high = middle;
+    }
+    previous.set(key, tails[low - 1]);
+    tails[low] = key;
+  }
+  const anchors = new Set();
+  for (let key = tails.at(-1); key !== undefined; key = previous.get(key)) anchors.add(key);
+  const moves = [];
+  let before = null;
+  for (const node of desired.toReversed()) {
+    const { key } = node;
+    if (anchors.has(key)) before = key;
+    else if (indices.has(key)) moves.push({ type: "move", key, before });
+    else {
+      const operation = insert?.(node, before);
+      if (operation) moves.push(operation);
+    }
+  }
+  return moves.reverse();
+}
+
 export function remapDisplayKeys(previous, current) {
   const display = previous.children.find(({ tag }) => tag === "displayList");
   const entries = current.children.find(({ tag }) => tag === "displayList")?.children ?? [];

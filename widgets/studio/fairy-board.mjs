@@ -20,7 +20,7 @@ if (params.get("role") === "viewer") headers.set("X-Atolye-Role", "viewer");
 const components = new Map();
 const targets = new WeakMap();
 const scheduled = new Set();
-const rendering = new Set();
+const rendering = new Map();
 let project, catalog, packageName, branch, observer, youTrackSession, colorSpace;
 let revision, zoom = 1, groupCount = 0;
 let matrixAssetsFrom;
@@ -190,30 +190,34 @@ function loadComponent(path, atRevision = revision) {
   return components.get(key);
 }
 
-async function renderCard(mount, resource, variant, renderOptions = {}, finished) {
-  const current = () => rendering.has(mount) && mount.isConnected;
+async function renderCard(mount, target) {
+  const job = rendering.get(mount);
+  const current = () => job && rendering.get(mount) === job && mount.isConnected;
   const atRevision = revision;
   const load = (path) => current() ? loadComponent(path, atRevision) : undefined;
   try {
-    const { component: scene, ...previewOptions } = renderOptions;
-    const component = scene ?? await load(resource.path);
-    if (!current()) return;
-    const pending = renderPreview({
-      mount, component, catalog, loadComponent: load, assetsFrom: matrix ? matrixAssetsFrom : undefined,
-      assetUrl: (path) => apiPath("file", path, atRevision),
-      options: { branch: variant, animateMovies: false, colorSpace,
-        ...(matrix && { showSafeArea: true, staticThumbnail: true }), ...previewOptions },
-    });
-    if (matrix) matrixAssetsFrom = mount;
-    const result = await pending;
-    if (!current()) return;
-    if (!result.committed) throw new Error(t("Önizleme hazırlanamadı.", "Could not prepare the preview."));
-    mount.parentElement.querySelector("small").textContent = (matrix ? result.size : result.sourceSize).map((axis) => dimensions.format(axis)).join(" × ");
-    const art = mount.firstElementChild;
-    finished?.(art);
+    let art = target.artwork;
+    if (!art) {
+      const { resource, variant, options: { component: scene, ...previewOptions } = {}, finished } = target;
+      const component = scene ?? await load(resource.path);
+      if (!current()) return;
+      const pending = renderPreview({
+        mount, component, catalog, loadComponent: load, assetsFrom: matrix ? matrixAssetsFrom : undefined,
+        assetUrl: (path) => apiPath("file", path, atRevision),
+        options: { branch: variant, animateMovies: false, colorSpace,
+          ...(matrix && { showSafeArea: true, staticThumbnail: true }), ...previewOptions },
+      });
+      if (matrix) matrixAssetsFrom = mount;
+      const result = await pending;
+      if (!current()) return;
+      if (!result.committed) throw new Error(t("Önizleme hazırlanamadı.", "Could not prepare the preview."));
+      mount.parentElement.querySelector("small").textContent = (matrix ? result.size : result.sourceSize).map((axis) => dimensions.format(axis)).join(" × ");
+      target.artwork = art = mount.firstElementChild;
+      finished?.(art);
+    }
     if (!current()) return;
     if (matrix && art?.localName === "svg") {
-      const thumbnail = await createPreviewThumbnail(art, matrixThumbnailAssets, current);
+      const thumbnail = await createPreviewThumbnail(art, matrixThumbnailAssets, current, job.signal);
       if (!current()) return;
       if (thumbnail) {
         detachedArtwork.delete(mount);
@@ -233,6 +237,14 @@ function detachCardArtwork(mount) {
   artwork.remove();
 }
 
+function cancelCardRender(mount) {
+  const job = rendering.get(mount);
+  if (!job) return;
+  rendering.delete(mount);
+  job.abort();
+  cancelPreviewRender(mount);
+}
+
 function resetCardQueue() {
   observer?.disconnect();
   observer = undefined;
@@ -241,8 +253,7 @@ function resetCardQueue() {
   detachedArtwork = new WeakMap();
   scheduled.clear();
   visibleMounts.clear();
-  for (const mount of rendering) cancelPreviewRender(mount);
-  rendering.clear();
+  for (const mount of rendering.keys()) cancelCardRender(mount);
 }
 
 let matrixScrollTimer;
@@ -253,12 +264,14 @@ function drain() {
     const mount = scheduled.values().next().value;
     scheduled.delete(mount);
     const target = targets.get(mount);
-    if (!target || !mount.isConnected) continue;
-    targets.delete(mount);
-    rendering.add(mount);
-    const { resource, variant, options, finished } = target;
-    renderCard(mount, resource, variant, options, finished).finally(() => {
-      if (rendering.delete(mount)) drain();
+    if (!target || !mount.isConnected || rendering.has(mount)) continue;
+    const job = new AbortController();
+    rendering.set(mount, job);
+    renderCard(mount, target).finally(() => {
+      if (rendering.get(mount) !== job) return;
+      targets.delete(mount);
+      rendering.delete(mount);
+      drain();
     });
   }
 }
@@ -278,19 +291,20 @@ function observeCards() {
       if (!isIntersecting || !mount.isConnected) {
         visibleMounts.delete(mount);
         scheduled.delete(mount);
+        if (matrix) cancelCardRender(mount);
         if (mount.isConnected) detachCardArtwork(mount);
         continue;
       }
       const entered = !visibleMounts.has(mount);
       visibleMounts.add(mount);
-      if (targets.has(mount)) scheduled.add(mount);
-      else if (entered) {
+      if (targets.has(mount) && !rendering.has(mount)) scheduled.add(mount);
+      if (entered) {
         const artwork = detachedArtwork.get(mount);
         if (artwork) {
           detachedArtwork.delete(mount);
           mount.append(artwork);
         }
-        refreshPreviewClips(mount.firstElementChild);
+        if (mount.firstElementChild) refreshPreviewClips(mount.firstElementChild);
       }
     }
     drain();
@@ -343,7 +357,7 @@ function renderGroups(preserveView = false) {
           targets.delete(mount);
           detachedArtwork.delete(mount);
           visibleCards.unobserve(mount);
-          if (rendering.delete(mount)) cancelPreviewRender(mount);
+          cancelCardRender(mount);
         }
         drain();
       },

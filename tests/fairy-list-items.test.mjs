@@ -65,7 +65,9 @@ test("new row overrides survive simultaneous moves and fresh rows in source XML"
   assert.ok(operations.some(({ type, key }) => type === "move" && key === second.key));
   assert.ok(operations.some(({ type, key }) => type === "insert" && key === second.key));
   const foreignChild = root.children.find(({ key }) => key === second.key).children.find(({ tag }) => tag === "foreignChild");
-  assert.throws(() => applyXmlOperations(xml, [...operations, { type: "remove", key: foreignChild.key }]));
+  const withoutForeignChild = applyXmlOperations(xml, [...operations, { type: "remove", key: foreignChild.key }]);
+  assert.ok(!withoutForeignChild.includes("<foreignChild/>"));
+  assert.ok(withoutForeignChild.includes(foreign));
 
   const preview = structuredClone(root);
   showListItemDraft(preview, wanted);
@@ -389,7 +391,7 @@ function createListFromEditor(type, common, at = null) {
   const root = parseXml(xml);
   let form, operation;
   runInNewContext(writeXml + showAdd + "\nshowAdd(at ? type : 'instance', at);", {
-    type, at, current: { root }, busy: false, opening: false, activeKey: root.key, groupScope: null,
+    type, at, current: { root }, effectiveRoot: () => root, busy: false, opening: false, activeKey: root.key, groupScope: null,
     catalog: { settings: { Common: common } },
     t: (_tr, en) => en, displayType: (name) => name,
     editable: () => true, isCanvasEdit: () => true, typeOf: () => "Component",

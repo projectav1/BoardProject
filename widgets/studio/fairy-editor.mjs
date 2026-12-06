@@ -1,3 +1,4 @@
+import { canonicalRelationRule, parseXml } from "../../lib/fairy-project.mjs";
 import { browserUUID } from "./fairy-uuid.mjs";
 import { matchesYouTrackSubject, youTrackSessionError } from "./fairy-youtrack-session.mjs";
 import { assetPreviewUrl } from "./fairy-image-binary.mjs";
@@ -18,7 +19,7 @@ import {
   sourceChoices, sourceColor, textInputFields, textLayoutFields, textSourceFlags, textStyleFields, treeSettingsFields, tupleFields,
 } from "./fairy-fields.mjs";
 import { arrangementEdits, arrangementTargets, createAlignmentGuides, groupResizeFromHandle, measureGrid, movePositions, resizeAnchorDelta, resizeFromHandle, solveCanvasMove } from "./fairy-positions.mjs";
-import { buildCanvasGroups, buildObjectHierarchy, canvasGroupOrderEdits, remapDisplayKeys } from "./fairy-hierarchy.mjs";
+import { buildCanvasGroups, buildObjectHierarchy, canvasGroupOrderEdits, childOrderMoves, remapDisplayKeys } from "./fairy-hierarchy.mjs";
 import { listItemOperations, openListItemsDialog, readListItems, showListItemDraft } from "./fairy-list-items.mjs";
 import { isTreeList, treeBranch, treeRows } from "./fairy-tree.mjs";
 import { dispatchScrollWheel, scrollMotionOptions } from "./fairy-scroll.mjs";
@@ -29,7 +30,7 @@ import { installCanvasPresence, isLatestPlaySample } from "./fairy-presence.mjs"
 import { installFairyLivePanels } from "./fairy-live-panels.mjs";
 import { installFairyLiveView } from "./fairy-live-view.mjs";
 import { createLiveSceneSnapshot } from "./fairy-live-scene.mjs";
-import { createMatrixScenes } from "./fairy-matrix-scenarios.mjs";
+import { createMatrixScenes, matrixPreviewRoot } from "./fairy-matrix-scenarios.mjs";
 import { durationlessTransition, readTransition, readTransitionAnimation, singleTransitionFields, transitionBoundaryEdits,
   transitionSupportsTween, transitionTweenEdit, writeTransitionAnimation } from "./fairy-transition.mjs";
 import { defaultEaseCurve, readCurveKnots, seedMotionPath, writeCurveKnots } from "./fairy-curve.mjs";
@@ -158,6 +159,7 @@ let historicalRevision = null;
 let editorObjects = {};
 let objectViews = new Map();
 let visibilityByScope;
+let matrixInstance;
 let activeKey = "0";
 let selectedKeys = new Set([activeKey]);
 let groupScope;
@@ -409,7 +411,8 @@ function updateCanvasTools() {
   const unavailable = !current || busy || opening;
   const hand = handToolActive();
   const editing = editable() && isCanvasEdit();
-  const selection = editing && !unavailable ? canvasSelection(current.root) : [];
+  const root = current && canvasGroupRoot();
+  const selection = editing && !unavailable ? canvasSelection(root) : [];
   const drawable = new Set(previewResult?.elements.map(({ key }) => key));
   const count = selection.filter(({ key }) => drawable.has(key)).length;
   rail.hidden = !current || Boolean(playSession);
@@ -425,7 +428,7 @@ function updateCanvasTools() {
     const { canvasTool: tool, createTool, arrangeTool, groupTool } = control.dataset;
     const minimum = arrangeTool === "rows" || arrangeTool === "columns" ? 3 : arrangeTool === "grid" ? 2 : 1;
     control.disabled = unavailable || Boolean(arrangeTool && count < minimum) || groupTool === "group" && count < 2 ||
-      groupTool === "ungroup" && !canvasGroupsToUngroup(current.root, selection).size;
+      groupTool === "ungroup" && !canvasGroupsToUngroup(root, selection).size;
     if (tool) control.setAttribute("aria-pressed", String(tool === "hand" ? hand : !hand && !placementTool));
     if (createTool) control.setAttribute("aria-pressed", String(createTool === placementTool));
   }
@@ -567,13 +570,32 @@ function findNode(root, key) {
 const controllerEdits = (state = draft) => [...state.values()].filter((operation) => operation.type === "controller").map(({ edit }) => edit);
 const removalEdits = (state = draft) => [...state.values()].filter(({ type }) => type === "remove");
 const listItemDrafts = (state = draft) => [...state.values()].filter(({ type }) => type === "listItems");
+const childOrderDrafts = (state = draft) => [...state.values()].filter(({ type }) => type === "childOrder");
+const nodeInsertions = (state = draft) => [...state.values()].filter(({ type }) => type === "insertNode");
 const listDraftKey = (key) => "list-items:" + key;
+
+function draftSourceNode(key) {
+  return findNode(current.root, key) ?? draft.get("insert:" + key)?.node;
+}
 
 function rootWithFields(adapters = true, temporary = [], source = current.root, fields = draft, added = inserts) {
   const root = structuredClone(source);
+  for (const { key, node } of nodeInsertions(fields)) findNode(root, key)?.children.push(structuredClone(node));
   for (const { key, rows } of listItemDrafts(fields)) {
     const list = findNode(root, key);
     if (list) showListItemDraft(list, rows);
+  }
+  for (const { key, order } of childOrderDrafts(fields)) {
+    const parent = findNode(root, key);
+    if (!parent) continue;
+    const children = new Map(parent.children.map((node) => [node.key, node]));
+    const reordered = [];
+    for (const childKey of order) {
+      if (!children.has(childKey)) continue;
+      reordered.push(children.get(childKey));
+      children.delete(childKey);
+    }
+    parent.children = [...reordered, ...children.values()];
   }
   for (const { type, key, attribute, value } of fields.values()) {
     if (type !== "set") continue;
@@ -615,16 +637,42 @@ function rootWithFields(adapters = true, temporary = [], source = current.root, 
   return root;
 }
 
+let draftProjection;
+
+function sameDraftEntries(entries, current) {
+  if (entries.length !== current.size) return false;
+  let index = 0;
+  for (const [key, operation] of current) {
+    const [previousKey, previousOperation] = entries[index++];
+    if (key !== previousKey || operation !== previousOperation) return false;
+  }
+  return true;
+}
+
+function freezeDraftRoot(node) {
+  for (const child of node.children) freezeDraftRoot(child);
+  Object.freeze(node.attrs);
+  Object.freeze(node.children);
+  return Object.freeze(node);
+}
+
 function effectiveRoot(withNumbers = false, transient = []) {
   const temporary = withNumbers && !playSession && numberEdit?.owner === current ? numberEdit.operations : transient;
+  // Draft entries are replaced on edit. Temporary number and drag samples are mutable.
+  if (!temporary.length && draftProjection?.source === current.root &&
+      sameDraftEntries(draftProjection.fields, draft) && sameDraftEntries(draftProjection.added, inserts)) return draftProjection.root;
   const root = rootWithFields(true, temporary);
   const edits = controllerEdits();
-  return edits.length ? controllerPatch(root, edits).root : root;
+  const projected = edits.length ? controllerPatch(root, edits).root : root;
+  if (!temporary.length) {
+    draftProjection = { source: current.root, fields: [...draft], added: [...inserts], root: freezeDraftRoot(projected) };
+  }
+  return projected;
 }
 
 function prepareSet(key, attribute, value, adapter, update = true) {
   if (!current || busy || opening || !editable() || !isCanvasEdit()) return false;
-  const source = findNode(current.root, key);
+  const source = draftSourceNode(key);
   const inserted = !source && !adapter && inserts.get(key);
   if (inserted?.tag === "item" && inserted.childKey === key) {
     if ((inserted.attrs[attribute] ?? null) === value) return false;
@@ -648,7 +696,7 @@ function prepareSet(key, attribute, value, adapter, update = true) {
     const rows = structuredClone(change.rows);
     const { attrs } = lookup(rows);
     if (value === null) delete attrs[attribute]; else attrs[attribute] = value;
-    const original = findNode(current.root, change.key);
+    const original = draftSourceNode(change.key);
     if (listItemOperations(original, rows, xmlTag).length) draft.set(listDraftKey(change.key), { ...change, rows });
     else draft.delete(listDraftKey(change.key));
     if (before) recordDraft(before);
@@ -678,7 +726,7 @@ function prepareSet(key, attribute, value, adapter, update = true) {
 let componentPropertySequence = 0;
 
 function stageComponentProperty(owner, key, tag, entry, attrs) {
-  if (current !== owner || busy || opening || !editable() || !isCanvasEdit() || !findNode(owner.root, key)) return false;
+  if (current !== owner || busy || opening || !editable() || !isCanvasEdit() || !draftSourceNode(key)) return false;
   if (entry && attrs && Object.keys(entry.attrs).length === Object.keys(attrs).length &&
       Object.entries(attrs).every(([name, value]) => entry.attrs[name] === value)) return false;
   const before = draftState();
@@ -750,6 +798,13 @@ function xmlTag(tag, attrs = {}, content = "") {
   return content ? "<" + tag + pairs + ">" + content + "</" + tag + ">" : "<" + tag + pairs + "/>";
 }
 
+function draftNodeXml(node, parentTag) {
+  const attrs = node.tag === "item" && parentTag === "transition" && durationlessTransition(node.attrs)
+    ? Object.fromEntries(Object.entries({ ...node.attrs, ...singleTransitionFields(node.attrs) }).filter(([, value]) => value != null))
+    : node.attrs;
+  return xmlTag(node.tag, attrs, node.children.map((child) => draftNodeXml(child, node.tag)).join(""));
+}
+
 function pendingControllerPlan() {
   const edits = controllerEdits();
   return edits.length ? controllerPatch(rootWithFields(false), edits) : { operations: [], issues: [], referenceChanges: [] };
@@ -788,7 +843,7 @@ function pendingOperations(plan = pendingControllerPlan()) {
   const listEdits = lists.flatMap(({ key }) => {
     const source = findNode(current.root, key);
     const preview = findNode(projected, key);
-    if (!preview) return [];
+    if (!preview || !source) return [];
     const wanted = readListItems(preview);
     for (const row of [...readListItems(source), ...wanted]) {
       covered.add(row.key);
@@ -796,8 +851,20 @@ function pendingOperations(plan = pendingControllerPlan()) {
     }
     return listItemOperations(source, wanted, xmlTag);
   });
-  const planned = [...plan.operations.filter(({ type, key }) => type !== "set" || !covered.has(key)),
-    ...removals.filter(({ key }) => findNode(current.root, key)), ...listEdits];
+  const inserted = nodeInsertions();
+  const parents = new Set([...childOrderDrafts(), ...inserted].map(({ key }) => key));
+  const insertKeys = new Set(inserted.map(({ node }) => node.key));
+  const rendered = inserted.length ? effectiveRoot() : null;
+  const orderedRoot = parents.size ? rendered ?? plan.root ?? rootWithFields(false) : null;
+  const structure = Array.from(parents).flatMap((key) => {
+    const source = findNode(current.root, key);
+    const desired = findNode(orderedRoot, key);
+    return source && desired ? childOrderMoves(source.children, desired.children, (node, before) =>
+      insertKeys.has(node.key) ? { type: "insert", key, before, xml: draftNodeXml(node, source.tag) } : null) : [];
+  });
+  const saved = (key) => !inserted.length || Boolean(findNode(current.root, key));
+  const planned = [...plan.operations.filter(({ type, key }) => saved(key) && (type !== "set" || !covered.has(key))),
+    ...removals.filter(({ key }) => findNode(current.root, key)), ...listEdits, ...structure];
   const removed = new Set(planned.filter(({ type }) => type === "remove").map(({ key }) => key));
   const removedKeys = [...removed];
   const hasDeletedParent = (key) => removedKeys.some((parent) => key.startsWith(parent + ":"));
@@ -810,9 +877,9 @@ function pendingOperations(plan = pendingControllerPlan()) {
     return true;
   });
   const replaced = new Set(operations.filter(({ type }) => type === "set").map(({ key, attribute }) => key + "|" + attribute));
-  const rendered = operations.length && inserts.size ? effectiveRoot() : null;
-  const additions = [...inserts.values()].filter(({ key }) => retained(key)).map(({ key, tag, attrs, childKey = key + ":draft" }) => {
-    const adapter = rendered && findNode(rendered, key)?.children.find((node) => node.key === childKey && node.tag === tag);
+  const adapterRoot = rendered ?? (operations.length && inserts.size ? effectiveRoot() : null);
+  const additions = [...inserts.values()].filter(({ key }) => saved(key) && retained(key)).map(({ key, tag, attrs, childKey = key + ":draft" }) => {
+    const adapter = adapterRoot && findNode(adapterRoot, key)?.children.find((node) => node.key === childKey && node.tag === tag);
     let source = adapter?.attrs ?? attrs;
     if (tag === "item" && findNode(current.root, key)?.tag === "transition" && durationlessTransition(source)) {
       source = Object.fromEntries(Object.entries({ ...source, ...singleTransitionFields(source) }).filter(([, value]) => value != null));
@@ -820,7 +887,7 @@ function pendingOperations(plan = pendingControllerPlan()) {
     return { type: "insert", key, xml: xmlTag(tag, source) };
   });
   return finalizeTransitionTweens(current.root, [
-    ...fields.filter(({ key, attribute }) => retained(key) && !covered.has(key) && !replaced.has(key + "|" + attribute)),
+    ...fields.filter(({ key, attribute }) => saved(key) && retained(key) && !covered.has(key) && !replaced.has(key + "|" + attribute)),
     ...operations, ...additions]);
 }
 
@@ -1041,7 +1108,7 @@ function canvasLayoutOptions(component, editing) {
     colorSpace: previewColorSpace || nativeColorSpace,
     branch: $("branch").value || currentResource()?.branch || "",
     transition: timeline, sampleValues: testValues,
-    hiddenIds: editing ? new Set(Object.keys(editorObjects).filter((id) => editorObjects[id]?.hidden)) : undefined,
+    hiddenIds: editing && !visibilityByScope ? new Set(Object.keys(editorObjects).filter((id) => editorObjects[id]?.hidden)) : undefined,
     objectVisibility: objectViews, visibilityByScope, interactions: previewInteractions,
   };
 }
@@ -1282,7 +1349,7 @@ function clipLivePreview(svg) {
   svg.append(group);
 }
 
-async function renderLiveCanvas(mount, view, onSharedInput, assetsFrom) {
+async function renderLiveCanvas(mount, view, onSharedInput, assetsFrom, prepareArtwork) {
   const project = workspace?.id;
   if (!project) return false;
   const { path, revision, scene } = view;
@@ -1315,7 +1382,7 @@ async function renderLiveCanvas(mount, view, onSharedInput, assetsFrom) {
     options: {
       ...options, pages: new Map(pages), hiddenIds: new Set(hiddenIds), objectVisibility: new Map(objectVisibility),
       visibilityByScope: scopedVisibility && new Map(scopedVisibility.map(([key, items]) => [key, new Map(items)])),
-      interactions: new Map(interactions), onInteraction: playing ? () => {} : undefined, onSharedInput,
+      interactions: new Map(interactions), onInteraction: playing ? () => {} : undefined, onSharedInput, prepareArtwork,
       movieAge: (at) => canvasPresence.movieAge(at, view.movieClock),
     },
   });
@@ -1394,6 +1461,21 @@ function preserveCanvasZoom() {
   return [frame.left + frame.width / 2, frame.top + frame.height / 2];
 }
 
+function reuseDevicePreview() {
+  const layout = lastLivePaint?.layout;
+  const device = $("device").value;
+  if (!device || !layout?.device || lastLivePaint.owner !== current || !previewResult?.committed ||
+      previewRendering || drag || opening || busy || numberEdit || numberCommit || safeArea.mode === "manual" ||
+      layout.orientation !== (safeArea.orientation || undefined) || (layout.safeArea === false) !== (safeArea.mode === "off")) return false;
+  const settings = catalog.settings?.Adaptation ?? catalog.settings?.["Adaptation.json"];
+  const viewport = (name) => previewViewport(previewResult.sourceSize, settings, catalog.deviceProfiles,
+    { device: name, orientation: layout.orientation });
+  if (JSON.stringify(viewport(device)) !== JSON.stringify(viewport(layout.device))) return false;
+  layout.device = device;
+  queueLiveCanvas();
+  return true;
+}
+
 function updateSafeAreaMeasure(result) {
   const measure = $("safe-area-measure");
   if (!measure) return;
@@ -1435,7 +1517,8 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
   const numberPreview = editing && !playing && numberEdit?.owner === owner && numberEdit.operations.length;
   // Motion frames change runtime state. Structural edits request a normal draw.
   const motionRoot = motionFrame && playing && lastPaint?.playToken === playing.token ? lastPaint?.sourceRoot : undefined;
-  const root = resizing?.root ?? motionRoot ?? (hasDraft() || numberPreview ? effectiveRoot(editing) : owner.root);
+  const root = motionRoot ?? matrixPreviewRoot(
+    resizing?.root ?? (hasDraft() || numberPreview ? effectiveRoot(editing) : owner.root), matrixInstance);
   const steps = controllerChangeOwner === current ? controllerChanges.slice() : [];
   if (motionRoot && !timeline && !steps.length && !playing.events.length && !previewRendering &&
       advancePreviewPositions($("scene"), motionRoot, playing.token)) {
@@ -2049,11 +2132,13 @@ async function closeComponentTab(path) {
       clearDraft();
       objectViews = new Map();
       visibilityByScope = undefined;
+      matrixInstance = undefined;
       parentComponents = [];
       diagnostics = [];
       $("preview-strip").hidden = true;
       renderStates();
       for (const id of ["preview-states", "transitions", "safe-area"]) $(id).disabled = true;
+      cancelPreviewRender($("scene"));
       $("scene").replaceChildren();
       canvasPresence.refresh();
       $("object-tree").replaceChildren();
@@ -2091,7 +2176,7 @@ function referenceResource(root, node) {
 async function openReference(key) {
   if (!current || opening || busy) return;
   const root = effectiveRoot();
-  const node = findNode(root, key);
+  const node = key === matrixInstance?.key ? matrixInstance : findNode(root, key);
   if (!node) return;
   if (node.tag === "group") return enterGroup(key);
   const resource = referenceResource(root, node);
@@ -2142,9 +2227,8 @@ function paintObjectViews() {
   }
 }
 
-function renderTree() {
+function renderTree(root = current && (hasDraft() ? effectiveRoot(false) : current.root)) {
   if (!current) return;
-  const root = hasDraft() ? effectiveRoot(false) : current.root;
   const fragment = document.createDocumentFragment();
   const transitionsOnly = objectPane === "transitions";
   for (const tab of $("hierarchy-tabs").children) tab.setAttribute("aria-pressed", tab.dataset.objectPane === objectPane);
@@ -2341,9 +2425,10 @@ function paintGroupScope() {
 }
 
 function selectNode(key, extend = false) {
-  const root = current && (inserts.has(key) || controllerEdits().length || removalEdits().length || listItemDrafts().length ? effectiveRoot() : current.root);
+  const root = current && (inserts.has(key) || /:node-/.test(key) || nodeInsertions().length || controllerEdits().length ||
+    removalEdits().length || listItemDrafts().length ? effectiveRoot() : current.root);
   if (!root || !findNode(root, key)) return;
-  const display = (item) => /^0:\d+:\d+$/.test(item) && child(current.root, "displayList")?.children.some((node) => node.key === item);
+  const display = (item) => child(root, "displayList")?.children.some((node) => node.key === item);
   if (extend && display(key)) {
     selectedKeys = new Set([...selectedKeys].filter(display));
     if (selectedKeys.has(key)) selectedKeys.delete(key);
@@ -2376,7 +2461,7 @@ function selectNode(key, extend = false) {
 
 function paintSelection() {
   const scene = $("scene");
-  const drawables = new Set((child(current?.root, "displayList")?.children ?? []).map(({ key }) => key));
+  const drawables = new Set((child(canvasGroupRoot(), "displayList")?.children ?? []).map(({ key }) => key));
   const selectedObjects = new Set();
   for (const selected of selectedKeys) {
     let key = selected;
@@ -3350,15 +3435,9 @@ function openComboBoxItems(key) {
   if (!node || typeOf(node) !== "ComboBox") return;
   const canEdit = editable() && isCanvasEdit();
   const metadata = child(node, "ComboBox");
-  const feedback = element("p", "error");
   const reopen = () => { if (current?.path === owner.path) openComboBoxItems(key); };
-  const savedStructure = () => {
-    if (!hasDraft()) return true;
-    feedback.textContent = t("Önce özellik değişikliklerini kaydet.", "Save the property changes first.");
-    return false;
-  };
-  const changeStructure = async (operation) => {
-    if (current === owner && savedStructure() && await structural(operation)) reopen();
+  const changeStructure = (operation) => {
+    if (current === owner && structural(operation)) reopen();
   };
   const clear = compositeCheck(metadata ?? { attrs: {} }, "autoClearItems", (attribute, value) => {
     if (current !== owner) return;
@@ -3370,13 +3449,14 @@ function openComboBoxItems(key) {
   const panels = rows.map((row, index) => {
     const details = element("details");
     const rowLabel = (title, value) => title || value || t(`Öğe ${index + 1}`, `Item ${index + 1}`);
-    const caption = element("summary", "", rowLabel(row.attrs.title, row.attrs.value));
+    const captionAttrs = { ...row.attrs };
+    const caption = element("summary", "", rowLabel(captionAttrs.title, captionAttrs.value));
     const fields = element("div", "property-stack");
     const rowContext = { parent: metadata, restoreResourceDialog: reopen };
     fields.append(...propertyFields.ComboBoxItem.map((attribute) => propertyInput(row, attribute, (name, value) => {
       if (current !== owner || !prepareSet(row.key, name, value)) return;
-      if (value === null) delete row.attrs[name]; else row.attrs[name] = value;
-      caption.textContent = rowLabel(row.attrs.title, row.attrs.value);
+      captionAttrs[name] = value;
+      caption.textContent = rowLabel(captionAttrs.title, captionAttrs.value);
     }, rowContext)));
     details.append(caption, fields);
     if (!canEdit) return details;
@@ -3390,7 +3470,6 @@ function openComboBoxItems(key) {
     up.disabled = index === 0;
     down.disabled = index === rows.length - 1;
     const remove = button(t("Öğeyi kaldır", "Remove item"), () => {
-      if (!savedStructure()) return;
       dialog(t("Öğeyi kaldır", "Remove item"), [
         element("p", "", t(`${caption.textContent} açılır listeden çıkarılacak.`, `${caption.textContent} will be removed from the dropdown.`)),
         button(t("Kaldır", "Remove"), () => changeStructure({ type: "remove", key: row.key }), "delete", "primary"),
@@ -3400,7 +3479,7 @@ function openComboBoxItems(key) {
     actions.append(up, down, remove);
     if (row.attrs.title && rows.find(({ attrs }) => attrs.title === row.attrs.title) === row) {
       actions.append(button(t("Başlangıç başlığı yap", "Use as starting title"), () => {
-        if (current === owner && prepareSet(metadata.key, "title", row.attrs.title)) renderInspector();
+        if (current === owner && prepareSet(metadata.key, "title", captionAttrs.title)) renderInspector();
       }, null, "quiet"));
     }
     details.append(actions);
@@ -3409,18 +3488,19 @@ function openComboBoxItems(key) {
 
   if (!panels.length) panels.push(element("p", "empty-note", t("Bu örnekte kayıtlı öğe yok.", "This instance has no authored items.")));
   if (canEdit) panels.push(button(t("Öğe ekle", "Add item"), () => {
-    if (!savedStructure()) return;
     const title = element("input", "field-input");
     const value = element("input", "field-input");
     const add = button(t("Ekle", "Add"), () => {
       const item = xmlTag("item", { title: title.value, value: value.value });
-      return changeStructure({ type: "insert", key: metadata?.key ?? node.key, xml: metadata ? item : xmlTag("ComboBox", {}, item) });
+      const currentMetadata = child(findNode(effectiveRoot(), key), "ComboBox");
+      return changeStructure({ type: "insert", key: currentMetadata?.key ?? node.key,
+        xml: currentMetadata ? item : xmlTag("ComboBox", {}, item) });
     }, "plus", "primary");
     dialog(t("Açılır listeye öğe ekle", "Add dropdown item"), [field(fieldLabels.title, title), field(fieldLabels.value, value),
       add, button(t("Geri", "Back"), reopen, null, "quiet")]);
     title.focus();
   }, "plus"));
-  dialog(t("Açılır liste öğeleri", "Dropdown items"), [clear, ...panels, feedback]);
+  dialog(t("Açılır liste öğeleri", "Dropdown items"), [clear, ...panels]);
 }
 
 const typedTransitionValues = new Set(["Shake", "Sound", "Transition"]);
@@ -4200,11 +4280,17 @@ function relationsSection(node, root, canEdit) {
     targetField.append(actions);
     row.append(targetField);
     const rules = (relation.attrs.sidePair ?? "").split(",").filter(Boolean);
-    rules.forEach((rule, index) => row.append(choiceInput(t("Bağlantı", "Relation"), relationRules, rule, (value) => {
-      setRules(rules.map((entry, position) => position === index ? value : entry));
-    }, canEdit ? () => setRules(rules.filter((_, position) => position !== index)) : null, canEdit)));
+    const canonicalRules = rules.map(canonicalRelationRule);
+    const unusedRules = relationRules.filter(([rule]) => !canonicalRules.includes(rule));
+    rules.forEach((_, index) => {
+      const selected = canonicalRules[index];
+      const choices = relationRules.filter(([rule]) => rule === selected || !canonicalRules.includes(rule));
+      row.append(choiceInput(t("Bağlantı", "Relation"), choices, selected, (value) => {
+        setRules(rules.map((entry, position) => position === index ? value : entry));
+      }, canEdit ? () => setRules(rules.filter((_, position) => position !== index)) : null, canEdit));
+    });
     if (canEdit) {
-      const add = options([["", t("Bağlantı ekle", "Add relation rule")], ...relationRules.filter(([rule]) => !rules.includes(rule))], "", t("Bağlantı ekle", "Add relation rule"));
+      const add = options([["", t("Bağlantı ekle", "Add relation rule")], ...unusedRules], "", t("Bağlantı ekle", "Add relation rule"));
       add.addEventListener("change", () => { if (add.value) setRules([...rules, add.value]); });
       row.append(add);
     }
@@ -5008,7 +5094,7 @@ function renderMultiSelectionInspector(target, root) {
   }
   const canEdit = () => current === owner && selectedKeys === selection && editable() && isCanvasEdit() && !busy && !opening;
   const write = (attribute, value, baseline, basePreview) => {
-    if (!canEdit() || nodes.some(({ key }) => !findNode(current.root, key))) return false;
+    if (!canEdit() || nodes.some(({ key }) => !draftSourceNode(key))) return false;
     const before = draftState();
     let changed = false;
     for (const edit of edits(attribute, value, baseline, basePreview)) {
@@ -5520,8 +5606,7 @@ function renderInspector() {
 
   if (isDrawing && node.attrs.name) panels.push(section(t("Önizleme verisi", "Preview data"), [button(t("Geçici metin veya ikon", "Temporary text or icon"), () => sampleDialog(node), "text")]));
   if (source.key !== "0" && canEdit) {
-    const parent = findNode(current.root, source.key.split(":").slice(0, -1).join(":"));
-    const index = parent?.children.indexOf(source) ?? -1;
+    const index = parent?.children.indexOf(node) ?? -1;
     const actions = element("div", "property-actions");
     const branch = treeItem ? treeBranch(treeItems, treeItem) : null;
     const siblings = treeItem ? treeItems.filter((row) => row.parent === treeItem.parent) : null;
@@ -5531,8 +5616,8 @@ function renderInspector() {
     const move = (before) => structural(branch ? branch.map(({ item }) => ({ type: "move", key: item.key, before })) :
       { type: "move", key: source.key, before });
     const layer = parent?.tag === "displayList";
-    const higher = layer && canvasGroupOrderEdits(current.root, source.key, groupScope, 1);
-    const lower = layer && canvasGroupOrderEdits(current.root, source.key, groupScope, -1);
+    const higher = layer && canvasGroupOrderEdits(root, source.key, groupScope, 1);
+    const lower = layer && canvasGroupOrderEdits(root, source.key, groupScope, -1);
     const up = button(layer ? t("Öne getir", "Bring forward") : t("Yukarı taşı", "Move up"), () => layer ? structural(higher) :
       move(previous?.item.key ?? parent.children[index - 1].key), "up", "icon");
     const down = button(layer ? t("Arkaya gönder", "Send backward") : t("Aşağı taşı", "Move down"), () => layer ? structural(lower) : move(following ?
@@ -5584,17 +5669,7 @@ function editListItems(key, activeKey) {
       const visible = findNode(effectiveRoot(), key);
       const edited = listItemOperations(visible, rows, xmlTag).length > 0;
       const before = draftState();
-      if (edited) {
-        const source = findNode(owner.root, key);
-        const keys = new Set(source.children.filter(({ tag }) => tag === "item")
-          .flatMap(({ key, children }) => [key, ...children.filter(({ tag }) => tag === "property").map(({ key }) => key)]));
-        for (const [id, operation] of draft) {
-          if (operation.type === "set" && keys.has(operation.key)) draft.delete(id);
-        }
-        if (listItemOperations(source, rows, xmlTag).length) {
-          draft.set(listDraftKey(key), { type: "listItems", key, rows: structuredClone(rows) });
-        } else draft.delete(listDraftKey(key));
-      }
+      if (edited) stageListRows(key, rows);
       const resourceChanged = prepareSet(key, "defaultItem", defaultItem, undefined, false);
       const publishChanged = prepareSet(key, "autoClearItems", autoClearItems, undefined, false);
       if (edited || resourceChanged || publishChanged) {
@@ -5710,7 +5785,7 @@ function captureComponentView() {
   const viewport = $("canvas-viewport");
   return {
     revision: current.revision, hash: current.hash, draft, inserts, draftUndo, draftRedo,
-    activeKey, selectedKeys, groupScope, collapsed, parentComponents, testValues, previewFit, zoom, objectViews, visibilityByScope,
+    activeKey, selectedKeys, groupScope, collapsed, parentComponents, testValues, previewFit, zoom, objectViews, visibilityByScope, matrixInstance,
     canvasOffset: canvasPan.offset(), canvasScroll: [viewport.scrollLeft, viewport.scrollTop],
     pages: playSession?.pages ?? pages, controllerView, mode: playSession?.mode ?? $("canvas-mode").value,
     controllerChanges: !playSession && controllerChangeOwner === current ? controllerChanges.slice() : [],
@@ -5721,11 +5796,12 @@ function captureComponentView() {
 
 function restoreComponentView(view) {
   ({ draft, inserts, draftUndo, draftRedo, activeKey, selectedKeys, collapsed, parentComponents, testValues, previewFit, zoom, pages, controllerView } = view);
-  groupScope = buildCanvasGroups(current.root, view.groupScope).group?.attrs.id;
+  groupScope = buildCanvasGroups(hasDraft() ? effectiveRoot() : current.root, view.groupScope).group?.attrs.id;
   controllerChangeOwner = current;
   controllerChanges = view.controllerChanges?.slice() ?? [];
   objectViews = view.objectViews ?? new Map();
   visibilityByScope = view.visibilityByScope;
+  matrixInstance = view.matrixInstance;
   const transition = view.transitionView;
   timeline = transition?.applied ? { name: transition.name, time: transition.time, ...(transition.reverse && { reverse: true }) } : undefined;
   $("node-search").value = view.search;
@@ -5796,12 +5872,12 @@ async function applyMatrixView(value, { internal = false } = {}) {
   controllerChanges = [];
   controllerView = {};
   previewInteractions.clear();
-  if (scene || visibilityByScope) {
-    const views = new Map(scene?.options.objectVisibility);
-    for (const [id, { locked }] of objectViews) if (locked !== undefined) views.set(id, { ...views.get(id), locked });
-    objectViews = views;
-  }
-  visibilityByScope = scene && new Map([...scene.options.visibilityByScope].filter(([scope]) => scope !== "root"));
+  const views = new Map(scene?.options.objectVisibility);
+  for (const [id, { locked }] of objectViews) if (locked !== undefined) views.set(id, { ...views.get(id), locked });
+  objectViews = views;
+  visibilityByScope = new Map(scene?.options.visibilityByScope);
+  visibilityByScope.delete("root");
+  matrixInstance = scene?.previewInstance;
   if (scene) {
     for (const [name, id] of scene.options.pages) selectControllerPage(name, id);
     for (const [name, selection, button, scope] of scene.options.controllerSteps) selectControllerPage(name, selection.value, button, scope);
@@ -5834,7 +5910,7 @@ async function openCurrentMatrixView(matrixView) {
   await drawPreview();
 }
 
-async function openComponent(path, { revision = historicalRevision ?? workspace?.revision, preserve = false, internal = false, matrixView } = {}) {
+async function openComponent(path, { revision = historicalRevision ?? workspace?.revision, preserve = false, internal = false, matrixView, selectionRoot } = {}) {
   if (!workspace || !path || !internal && (busy || opening)) return false;
   const request = ++openId;
   const oldPath = current?.path;
@@ -5859,7 +5935,7 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
     if (oldPath !== path && current && openComponents.has(oldPath)) openComponents.set(oldPath, captureComponentView());
     const savedView = !preserve && saved?.hash === snapshot.hash ? saved : null;
     if (preserve && current?.path === path && current.hash !== snapshot.hash) {
-      const remap = remapDisplayKeys(current.root, snapshot.root);
+      const remap = remapDisplayKeys(selectionRoot ?? current.root, snapshot.root);
       activeKey = remap(activeKey) ?? "0";
       selectedKeys = new Set([...selectedKeys].map(remap).filter(Boolean));
       collapsed = new Set([...collapsed].map(remap).filter(Boolean));
@@ -5877,6 +5953,7 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
       previewInteractions.clear();
       objectViews = new Map();
       visibilityByScope = undefined;
+      matrixInstance = undefined;
       testValues = {};
       parentComponents = [];
       $("node-search").value = "";
@@ -5906,14 +5983,15 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
     if (oldPath !== path) status();
     const matrixApplied = !preserve && matrixView && await applyMatrixView(matrixView, { internal });
     if (request !== openId) return false;
-    if (groupScope && !buildCanvasGroups(current.root, groupScope).group) groupScope = undefined;
-    if (!findNode(current.root, activeKey)) activeKey = "0";
-    selectedKeys = new Set([...selectedKeys].filter((key) => findNode(current.root, key)));
+    const visibleRoot = hasDraft() ? effectiveRoot() : current.root;
+    if (groupScope && !buildCanvasGroups(visibleRoot, groupScope).group) groupScope = undefined;
+    if (!findNode(visibleRoot, activeKey)) activeKey = "0";
+    selectedKeys = new Set([...selectedKeys].filter((key) => findNode(visibleRoot, key)));
     selectedKeys.add(activeKey);
     openComponents.set(path, null);
     $("preview-states").disabled = false;
     $("safe-area").disabled = false;
-    $("transitions").disabled = !current.root.children.some((node) => node.tag === "transition");
+    $("transitions").disabled = !visibleRoot.children.some((node) => node.tag === "transition");
     updateBackLink();
     updateDeviceArrows();
     updateWorkspaceLinks();
@@ -6471,6 +6549,7 @@ function advanceLinkedDrafts(files, beforeRevision, afterRevision) {
         if (operation.type === "listItems") {
           return unstable(operation.key) || operations.some(({ key }) => key === operation.key || inside(key, operation.key));
         }
+        if (operation.type === "childOrder") return operation.order.some(unstable);
         return unstable(operation.key) || operations.some((entry) =>
           entry.type === "set" && entry.key === operation.key && entry.attribute === operation.attribute);
       })
@@ -6525,11 +6604,12 @@ async function applyEdits(path, hash, operations, message, revision = current?.r
       undo.push({ before: request.baseRevision, after: response.revision, files: changed, ...(request.requireCurrentBase && { linkedPrimary: path }) });
       redo = [];
     }
+    const selectionRoot = path === current?.path && nodeInsertions().length ? effectiveRoot() : undefined;
     if (path === current?.path) clearDraft();
     workspace.revision = response.revision;
     try {
       await refreshCatalog(workspace.revision);
-      if (current) await openComponent(current.path, { preserve: true, internal: true, revision: hasDraft() ? current.revision : undefined });
+      if (current) await openComponent(current.path, { preserve: true, internal: true, revision: hasDraft() ? current.revision : undefined, selectionRoot });
     } catch {
       status("R" + response.revision + t(" kaydedildi. Görünümü yeniden yüklemek için projeyi yeniden aç.", " saved. Reopen the project to reload the view."), true);
       return true;
@@ -6612,7 +6692,8 @@ async function replay(redoing) {
     const before = draftState();
     localTo.push(before);
     ({ draft, inserts } = localFrom.pop());
-    const structural = (state) => controllerEdits(state).length || removalEdits(state).length || listItemDrafts(state).length;
+    const structural = (state) => controllerEdits(state).length || removalEdits(state).length || listItemDrafts(state).length ||
+      childOrderDrafts(state).length || nodeInsertions(state).length;
     if (structural(before.draft) || structural(draft) || [...before.inserts.values(), ...inserts.values()].some(({ tag }) => tag === "item")) refreshControllerTree();
     else if ([...before.draft.values(), ...draft.values()].some(({ attribute }) =>
       ["name", "treeView", "level", "isFolder", "type", "tween"].includes(attribute))) renderTree();
@@ -6675,10 +6756,133 @@ async function save() {
 }
 
 function structural(operation) {
-  if (!current) return;
-  if (hasDraft()) { status(t("Önce özellik değişikliklerini kaydet.", "Save the property changes first."), true); return; }
+  if (!current || busy || opening || !editable() || !isCanvasEdit()) return false;
   const operations = Array.isArray(operation) ? operation : [operation];
-  return applyEdits(current.path, current.hash, operations, t("Hiyerarşi · ", "Hierarchy · ") + componentName(current.path));
+  if (!operations.length) return false;
+  const first = operations[0];
+  const root = effectiveRoot();
+  const before = draftState();
+  if (operations.length === 1 && first.type === "insert") {
+    if (!stageNodeInsertion(root, first)) return false;
+  } else if (operations.every(({ type }) => type === "move")) {
+    const parent = findNode(root, first.key.slice(0, first.key.lastIndexOf(":")));
+    if (!parent || !stageChildOrder(parent, operations)) return false;
+  } else if (operations.every(({ type, key }) => type === "remove" && findNode(root, key) && key !== "0")) {
+    removeDraftNodes(root, operations.map(({ key }) => key));
+  } else {
+    return false;
+  }
+  refreshControllerTree();
+  renderInspector();
+  recordDraft(before);
+  return true;
+}
+
+function rememberChildOrder(key, order) {
+  const initial = (draftSourceNode(key)?.children ?? []).map(({ key }) => key);
+  initial.push(...nodeInsertions().filter((entry) => entry.key === key).map(({ node }) => node.key));
+  const retained = new Set(order);
+  const natural = initial.filter((childKey) => retained.has(childKey));
+  const id = "child-order:" + key;
+  if (natural.length === order.length && natural.every((childKey, index) => childKey === order[index])) draft.delete(id);
+  else draft.set(id, { type: "childOrder", key, order });
+}
+
+function stageNodeInsertion(root, { key, xml, before }) {
+  const parent = findNode(root, key);
+  if (!parent) return false;
+  const order = parent.children.map(({ key }) => key);
+  const index = before == null ? order.length : order.indexOf(before);
+  if (index < 0) return false;
+  let fragment;
+  try { fragment = parseXml(xml); }
+  catch (error) { status(error.message, true); return false; }
+  function add(parentKey, { tag, attrs, children }) {
+    const node = { key: parentKey + ":node-" + newNodeId(), tag, attrs, children: [] };
+    draft.set("insert:" + node.key, { type: "insertNode", key: parentKey, node });
+    for (const child of children) add(node.key, child);
+    return node.key;
+  }
+  if (fragment.tag === "item" && (parent.tag === "list" || isTreeList(parent))) {
+    const rows = readListItems(parent);
+    const row = { key: key + ":row-" + newNodeId(), attrs: fragment.attrs, properties: [] };
+    const rowIndex = before == null ? rows.length : rows.findIndex(({ key }) => key === before);
+    if (rowIndex < 0) return false;
+    rows.splice(rowIndex, 0, row);
+    stageListRows(key, rows);
+  } else if (parent.tag === "ComboBox" && key.endsWith(":draft")) {
+    const owner = key.slice(0, key.lastIndexOf(":"));
+    add(owner, { ...parent, children: [fragment] });
+    inserts.delete(owner + ":ComboBox");
+  } else {
+    order.splice(index, 0, add(key, fragment));
+    rememberChildOrder(key, order);
+  }
+  return true;
+}
+
+function stageListRows(key, rows) {
+  const source = draftSourceNode(key);
+  const keys = new Set(readListItems(source).flatMap(({ key, properties }) => [key, ...properties.map(({ key }) => key)]));
+  for (const [id, operation] of draft) {
+    if (operation.type === "set" && keys.has(operation.key)) draft.delete(id);
+  }
+  if (listItemOperations(source, rows, xmlTag).length) draft.set(listDraftKey(key), { type: "listItems", key, rows: structuredClone(rows) });
+  else draft.delete(listDraftKey(key));
+}
+
+function removeDraftNodes(root, keys) {
+  const lists = new Map();
+  for (const key of keys) {
+    const node = findNode(root, key);
+    const parent = findNode(root, key.slice(0, key.lastIndexOf(":")));
+    if (node?.tag === "item" && (parent?.tag === "list" || isTreeList(parent))) {
+      if (!lists.has(parent)) lists.set(parent, new Set());
+      lists.get(parent).add(key);
+    } else removeDraftNode(key);
+  }
+  for (const [list, removed] of lists) stageListRows(list.key, readListItems(list).filter(({ key }) => !removed.has(key)));
+}
+
+function removeDraftNode(key) {
+  if (inserts.get(key)?.childKey === key) {
+    inserts.delete(key);
+    return;
+  }
+  if (!draft.has("insert:" + key)) {
+    draft.set("remove:" + key, { type: "remove", key });
+    return;
+  }
+  const inside = (other) => other === key || other?.startsWith(key + ":");
+  for (const [id, entry] of draft) if (inside(entry.node?.key ?? entry.key)) draft.delete(id);
+  for (const [id, entry] of inserts) if (inside(entry.key)) inserts.delete(id);
+  const parent = key.slice(0, key.lastIndexOf(":"));
+  const order = draft.get("child-order:" + parent)?.order;
+  if (order) rememberChildOrder(parent, order.filter((entry) => entry !== key));
+}
+
+function stageChildOrder(parent, moves) {
+  const movesByKey = new Map(moves.map((move) => [move.key, move]));
+  const original = parent.children.map(({ key }) => key);
+  const known = new Set(original);
+  if (moves.some(({ key, before }) => !known.has(key) ||
+      (before !== null && (!known.has(before) || movesByKey.has(before))))) return false;
+  const order = [];
+  const fragments = new Map();
+  for (const { key, before } of moves) {
+    if (!fragments.has(before)) fragments.set(before, []);
+    fragments.get(before).push(key);
+  }
+  for (const childKey of original) {
+    if (!movesByKey.has(childKey)) order.push(...(fragments.get(childKey) ?? []), childKey);
+  }
+  order.push(...(fragments.get(null) ?? []));
+  if (order.every((key, index) => key === original[index])) return false;
+  if (parent.tag === "list" || isTreeList(parent)) {
+    const rows = new Map(readListItems(parent).map((row) => [row.key, row]));
+    stageListRows(parent.key, order.filter((key) => rows.has(key)).map((key) => rows.get(key)));
+  } else rememberChildOrder(parent.key, order);
+  return true;
 }
 
 function canvasSelection(root) {
@@ -6724,9 +6928,7 @@ function removeSelectedLayers(keys = selectedKeys) {
   const before = draftState();
   const ids = new Set(layers.filter(node => selected.has(node) && node.attrs.id).map(({ attrs }) => attrs.id));
   const groups = new Map(layers.filter(node => selected.has(node) && node.tag === "group" && node.attrs.id).map(({ attrs }) => [attrs.id, attrs.group]));
-  const remove = ({ key }) => {
-    if (findNode(current.root, key)) draft.set("remove:" + key, { type: "remove", key });
-  };
+  const remove = ({ key }) => removeDraftNode(key);
   for (const node of layers) {
     if (selected.has(node) || !groups.has(node.attrs.group)) continue;
     let group = node.attrs.group;
@@ -6753,7 +6955,7 @@ function removeSelectedLayers(keys = selectedKeys) {
     const actions = operation.edit.actions.filter(({ objectId }) => !ids.has(objectId));
     draft.set(key, { ...operation, edit: { ...operation.edit, actions } });
   }
-  selected.forEach(remove);
+  removeDraftNodes(root, Array.from(selected, ({ key }) => key));
   finishDrag(null, true);
   refreshControllerTree();
   renderInspector();
@@ -6834,13 +7036,9 @@ function canvasGroupsToUngroup(root, selected) {
     !display.some((member) => member.attrs.group === node.attrs.id && objectLocked(member.attrs.id))).map((node) => [node.attrs.id, node]));
 }
 
-async function changeCanvasGroup(command) {
+function changeCanvasGroup(command) {
   if (!current || busy || opening || !editable() || !isCanvasEdit()) return;
-  if (hasDraft()) {
-    status(t("Önce özellik değişikliklerini kaydet.", "Save the property changes first."), true);
-    return;
-  }
-  const { path, hash, root } = current;
+  const root = effectiveRoot();
   const display = child(root, "displayList");
   const selected = canvasSelection(root);
   if (!display || !selected.length) return;
@@ -6891,12 +7089,21 @@ async function changeCanvasGroup(command) {
     }
     for (const node of groups.values()) operations.push({ type: "remove", key: node.key });
   }
-  const message = command === "group" ? t("Seçimi grupla", "Group selection") : t("Grubu çöz", "Ungroup selection");
-  if (await applyEdits(path, hash, operations, message) && current?.path === path) {
-    const keys = (child(current.root, "displayList")?.children ?? []).filter((node) => nextSelection.includes(node.attrs.id)).map((node) => node.key);
-    if (!keys.length) selectNode("0");
-    else keys.forEach((key, index) => selectNode(key, index > 0));
+  const before = draftState();
+  const insertion = operations.find(({ type }) => type === "insert");
+  if (insertion && !stageNodeInsertion(root, insertion)) return;
+  for (const { type, key, attribute, value } of operations) {
+    if (type === "set") prepareSet(key, attribute, value, undefined, false);
+    else if (type === "remove") removeDraftNode(key);
   }
+  const keys = (child(effectiveRoot(), "displayList")?.children ?? [])
+    .filter((node) => nextSelection.includes(node.attrs.id)).map(({ key }) => key);
+  if (!keys.length) keys.push("0");
+  selectedKeys = new Set(keys);
+  activeKey = keys.at(-1);
+  refreshControllerTree();
+  renderInspector();
+  recordDraft(before);
 }
 
 function canvasGroupTarget(groups, key) {
@@ -6910,8 +7117,7 @@ function canvasGroupLayer(art, layer, groups) {
   return node && (node.key === key ? layer : art.querySelector(`[data-fairy-key="${CSS.escape(node.key)}"]`));
 }
 
-function canvasLayersAt(event, art, groups) {
-  const hits = document.elementsFromPoint(event.clientX, event.clientY);
+function canvasLayersAt(event, art, groups, hits = document.elementsFromPoint(event.clientX, event.clientY)) {
   const layers = hits.map((hit) => hit.closest("[data-fairy-key]")).filter((layer) => layer && art.contains(layer));
   return [...new Set(groups ? layers.map((layer) => canvasGroupLayer(art, layer, groups)).filter(Boolean) : layers)];
 }
@@ -7127,7 +7333,7 @@ async function projectResize(state, geometry, paint = false) {
   }
   if (!draft.changes.length) return draft;
   const { owner } = state;
-  const component = { ...owner, root: draft.root };
+  const component = { ...owner, root: matrixPreviewRoot(draft.root, matrixInstance) };
   // Measure the resized pivot and relations before aligning the stationary handle.
   const projected = await renderPreview({
     mount: state.measure, measureFrom: $("scene"), component, catalog, assetUrl,
@@ -7417,7 +7623,7 @@ async function commitMove(state) {
         const result = await solveCanvasMove(initial, expected, async (deltas) => {
           if (!valid()) return null;
           const edits = changesFor(deltas);
-          const component = { ...owner, root: edits.length ? effectiveRoot(false, edits) : root };
+          const component = { ...owner, root: matrixPreviewRoot(edits.length ? effectiveRoot(false, edits) : root, matrixInstance) };
           const projected = await renderPreview({
             mount, measureFrom: $("scene"), component, catalog, assetUrl, options, onSelect: () => {},
             loadComponent: previewComponentLoader(owner.revision),
@@ -7563,11 +7769,12 @@ function showNewComponent() {
 
 function showAdd(initialType = "instance", at = null) {
   if (!current || busy || opening || !editable() || !isCanvasEdit()) return;
-  const selected = findNode(current.root, activeKey) || current.root;
-  const displayList = child(current.root, "displayList");
-  const scope = buildCanvasGroups(current.root, groupScope).group;
+  const root = effectiveRoot();
+  const selected = findNode(root, activeKey) || root;
+  const displayList = child(root, "displayList");
+  const scope = buildCanvasGroups(root, groupScope).group;
   const selectedType = typeOf(selected);
-  const sourceParent = selected.tag === "item" && findNode(current.root, selected.key.slice(0, selected.key.lastIndexOf(":")));
+  const sourceParent = selected.tag === "item" && findNode(root, selected.key.slice(0, selected.key.lastIndexOf(":")));
   const treeItems = isTreeList(sourceParent) ? treeRows(sourceParent.children.filter((entry) => entry.tag === "item")) : null;
   const selectedTreeNode = treeItems?.find((row) => row.item === selected);
   const definitions = [
@@ -7702,13 +7909,15 @@ function refreshTimeline(root, activate = false, name) {
 
 function refreshControllerTree() {
   const root = effectiveRoot();
+  if (groupScope && !buildCanvasGroups(root, groupScope).group) groupScope = undefined;
   selectedKeys = new Set([...selectedKeys].filter((key) => findNode(root, key)));
   if (!selectedKeys.has(activeKey)) {
     activeKey = [...selectedKeys].at(-1) ?? "0";
     selectedKeys.add(activeKey);
   }
   previewResult = undefined;
-  renderTree();
+  $("transitions").disabled = !root.children.some(({ tag }) => tag === "transition");
+  renderTree(root);
   renderStates(root);
 }
 
@@ -7900,7 +8109,7 @@ function renderStates(root = current && effectiveRoot()) {
   restoreFocus?.focus({ preventScroll: true });
 }
 
-function showStrip(kind, { refresh = false, transitionName, viewCenter } = {}) {
+function showStrip(kind, { refresh = false, transitionName, viewCenter, reuseArtwork = false } = {}) {
   if (!current) return;
   const strip = $("preview-strip");
   if (kind === "safe" && !refresh) viewCenter ??= preserveCanvasZoom();
@@ -7964,7 +8173,7 @@ function showStrip(kind, { refresh = false, transitionName, viewCenter } = {}) {
     });
     strip.append(mode, orientation, overlay, bounds, measure);
     strip.hidden = false;
-    if (refresh || restoreScene || !refreshSafeAreaPreview(viewCenter)) drawPreview({ viewCenter });
+    if (!reuseArtwork && (refresh || restoreScene || !refreshSafeAreaPreview(viewCenter))) drawPreview({ viewCenter });
   } else if (refreshTimeline(undefined, !refresh || transitionName !== undefined, transitionName)) strip.append(transitionStrip.element);
   strip.hidden = !strip.childElementCount;
 }
@@ -8208,7 +8417,7 @@ $("import-resource").addEventListener("click", () => $("resource-input").click()
 $("folder-input").addEventListener("change", importFolder);
 $("resource-input").addEventListener("change", importResource);
 $("component-search").addEventListener("input", renderLibrary);
-$("node-search").addEventListener("input", renderTree);
+$("node-search").addEventListener("input", () => renderTree());
 $("library-tabs").addEventListener("click", (event) => {
   const tab = event.target.closest("[data-library-pane]");
   if (!tab) return;
@@ -8236,8 +8445,9 @@ $("device").addEventListener("change", () => {
   updateDeviceArrows();
   updateWorkspaceLinks();
   const viewCenter = preserveCanvasZoom();
-  if (stripMode === "safe") showStrip("safe", { refresh: true, viewCenter });
-  else drawPreview({ viewCenter });
+  const reuseArtwork = reuseDevicePreview();
+  if (stripMode === "safe") showStrip("safe", { refresh: true, viewCenter, reuseArtwork });
+  else if (!reuseArtwork) drawPreview({ viewCenter });
 });
 $("device-prev").addEventListener("click", () => stepDevice(-1));
 $("device-next").addEventListener("click", () => stepDevice(1));
@@ -8256,7 +8466,6 @@ $("canvas-rail").addEventListener("click", (event) => {
     placementTool = undefined;
     updateActions();
   } else if (control.dataset.createTool && editable() && isCanvasEdit()) {
-    if (hasDraft()) { status(t("Önce özellik değişikliklerini kaydet.", "Save the property changes first."), true); return; }
     finishDrag(null, true);
     canvasTool = "select";
     placementTool = placementTool === control.dataset.createTool ? undefined : control.dataset.createTool;
@@ -8287,16 +8496,6 @@ let doubleClickSelection;
 $("canvas-viewport").addEventListener("click", (event) => {
   if (event.detail < 2) doubleClickSelection = undefined;
   if (event.target.closest(".canvas-note-marker")) return;
-  if (relationTargetPick && !handToolActive() && event.button === 0) {
-    const art = $("scene").querySelector(":scope > svg");
-    if (!art?.contains(event.target)) return;
-    const keys = canvasLayersAt(event, art).filter((layer) => !layer.hasAttribute("data-fairy-alpha-zero"))
-      .map((layer) => layer.dataset.fairyKey);
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    pickRelationTarget(keys.length ? keys : ["0"]);
-    return;
-  }
   if (skipCanvasClick && event.detail) {
     skipCanvasClick = false;
     event.preventDefault();
@@ -8544,7 +8743,22 @@ for (const [type, action] of [["pointerdown", startDrag], ["pointermove", moveDr
   $("canvas-viewport").addEventListener(type, action);
 }
 $("canvas-viewport").addEventListener("pointerdown", (event) => {
-  if (relationTargetPick && !handToolActive() && event.button === 0) event.stopImmediatePropagation();
+  if (!relationTargetPick || handToolActive() || event.button !== 0) return;
+  skipCanvasClick = true;
+  const art = $("scene").querySelector(":scope > svg");
+  // A redraw can replace the pressed SVG node before the browser dispatches click.
+  if (art?.contains(event.target)) event.currentTarget.setPointerCapture(event.pointerId);
+  event.stopImmediatePropagation();
+}, true);
+$("canvas-viewport").addEventListener("pointerup", (event) => {
+  if (!relationTargetPick || event.button !== 0 || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+  event.stopImmediatePropagation();
+  const art = $("scene").querySelector(":scope > svg");
+  const hits = document.elementsFromPoint(event.clientX, event.clientY);
+  if (!art || !hits.some((hit) => art.contains(hit))) return;
+  const keys = canvasLayersAt(event, art, undefined, hits).filter((layer) => !layer.hasAttribute("data-fairy-alpha-zero"))
+    .map((layer) => layer.dataset.fairyKey);
+  pickRelationTarget(keys.length ? keys : ["0"]);
 }, true);
 $("canvas-viewport").addEventListener("pointerdown", startPolygonDrag, true);
 $("canvas-viewport").addEventListener("pointermove", movePolygonDrag, true);

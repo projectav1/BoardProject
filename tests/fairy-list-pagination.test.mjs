@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseXml } from "../lib/fairy-project.mjs";
-import { applyObservedPreviewScroll, applyPreviewScrollGesture, controllerKey, previewObservation, refreshPreviewClips, renderPreview, setPreviewClipMounts } from "../widgets/studio/fairy-preview.mjs";
+import { applyObservedPreviewScroll, applyPreviewScrollGesture, cancelPreviewRender, controllerKey, previewObservation, refreshPreviewClips, renderPreview, setPreviewClipMounts } from "../widgets/studio/fairy-preview.mjs";
 import { dispatchScrollWheel, encodeScrollWheel, scrollRefreshGeometry } from "../widgets/studio/fairy-scroll.mjs";
 
 function element(tag) {
@@ -277,6 +277,56 @@ test("hard list clips exclude partial device pixels before first paint and as th
   assert.deepEqual(clipBounds(), [7, 3, 100, 60]);
 });
 
+test("prepared canvases snap the first clip after layout and cancel superseded observations", async () => {
+  const clock = frameClock();
+  const mount = createMount(clock.view);
+  const observers = new Map();
+  clock.view.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(target) { this.target = target; observers.set(target, this.callback); }
+    disconnect() { observers.delete(this.target); }
+  };
+  let rootReads = 0;
+  let screen = screenMatrix(.56, 13.35, 11.7);
+  mount.ownerDocument.createElementNS = (_ns, tag) => Object.assign(element(tag), { getScreenCTM: () => {
+    if (tag === "svg") rootReads++;
+    return screen;
+  } });
+  const draw = () => fixture({ mount, overflow: 'overflow="scroll" scrollBar="hidden"', options: { prepareArtwork() {} } });
+  await draw();
+  const abandoned = mount.firstElementChild;
+  const callback = observers.get(abandoned);
+  assert.ok(callback);
+  const artwork = await draw();
+  const art = mount.firstElementChild;
+  assert.ok(!observers.has(abandoned));
+  callback();
+  refreshPreviewClips(art);
+  clock.advance(16);
+  assert.equal(rootReads, 0);
+  const clipId = scrollContent(artwork).parentNode.getAttribute("clip-path").slice(5, -1);
+  const rect = artwork.find((node) => node.id === clipId).firstElementChild;
+  const deviceEdges = () => {
+    const [x, y, w, h] = ["x", "y", "width", "height"].map((attr) => Number(rect.getAttribute(attr)));
+    return [x * screen.a + screen.e, y * screen.d + screen.f, (x + w) * screen.a + screen.e, (y + h) * screen.d + screen.f]
+      .map((value) => Number((value * (clock.view.devicePixelRatio || 1)).toFixed(6)));
+  };
+  observers.get(art)();
+  assert.equal(rootReads, 1);
+  assert.ok(!observers.has(art));
+  assert.deepEqual(deviceEdges(), [18, 14, 73, 46]);
+  clock.view.devicePixelRatio = 1.25;
+  screen = screenMatrix(.56, 13.95, 12.22);
+  refreshPreviewClips(art);
+  clock.advance(32);
+  assert.deepEqual(deviceEdges(), [23, 18, 92, 59]);
+  await draw();
+  const last = mount.firstElementChild;
+  assert.ok(observers.has(last));
+  cancelPreviewRender(mount);
+  assert.ok(!observers.has(last));
+});
+
 test("board clip refresh measures only registered card mounts and snaps a newly observed card", async () => {
   const clock = frameClock();
   const surface = element("div"), mounts = [], rectangles = [];
@@ -350,6 +400,10 @@ test("static thumbnails batch clip reads and preserve clips across whole physica
   }));
 
   clock.advance(16);
+  for (const art of arts) {
+    assert.equal([...descendants(art)].some((node) => node.hasAttribute("data-fairy-viewport-input")), false);
+    assert.ok([...descendants(art)].some((node) => node.tag === "rect" && node.hasAttribute("transform")));
+  }
   calls.length = 0;
   screen = screenMatrix(.56, 13.35, 11.7 + 8);
   arts.forEach(refreshPreviewClips);

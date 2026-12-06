@@ -18,7 +18,7 @@ const settings = { scaleMode: "ScaleWithScreenSize", designResolutionX: 1920, de
 
 test("a narrow team editing canvas reserves note focus clearance without refitting on note arrival", () => {
   const liveView = readFileSync(new URL("../widgets/studio/fairy-live-view.mjs", import.meta.url), "utf8");
-  const code = liveView.slice(liveView.indexOf("  function layoutCanvas()"), liveView.indexOf("  function syncNotes()"));
+  const code = liveView.slice(liveView.indexOf("  function fitArtwork("), liveView.indexOf("  function syncNotes()"));
   const svg = { viewBox: { baseVal: { width: 1920, height: 1080 } }, setAttribute() {}, style: {} };
   const mount = { firstElementChild: svg, offsetWidth: 310, offsetHeight: 170, style: {} };
   const shown = { mount, editing: true };
@@ -283,6 +283,33 @@ test("changing the device or orientation from the Safe Area strip keeps the disp
   assert.equal(state.zoom, initialZoom);
   assert.equal(svg.style.height, 2339 * initialZoom + "px");
   assert.deepEqual(centerOf(svg), initialCenter);
+});
+
+test("device changes reuse the canvas only when the resolution and Safe Area are identical", () => {
+  const { state, device, strip, svg } = canvasFixture();
+  const presets = ["Apple iPhone 8", "Equivalent preset", "Notched preset"].map(name => ({ name, resolutionX: 1334, resolutionY: 750 }));
+  state.catalog.settings = { Adaptation: { ...settings, devices: presets } };
+  state.catalog.deviceProfiles.push({ ...presets.at(-1), orientations: [
+    { orientation: 3, safeArea: { x: 30, y: 0, width: 1304, height: 750 } },
+  ] });
+  Object.assign(state, { busy: false, opening: false, drag: undefined, numberEdit: undefined, numberCommit: undefined, previewViewport });
+  Object.assign(state.lastLivePaint.layout, { device: device.value, orientation: "3" });
+  state.previewResult.sourceSize = source;
+  state.showStrip("safe");
+  strip.children.at(-1).textContent = "1334 × 750 px safe area";
+  const before = { draws: state.draws, shares: state.shares, center: centerOf(svg) };
+
+  device.value = "Equivalent preset";
+  device.dispatchEvent(new Event("change"));
+  assert.equal(state.draws, before.draws);
+  assert.equal(state.shares, before.shares + 1);
+  assert.equal(state.lastLivePaint.layout.device, device.value);
+  assert.deepEqual(centerOf(svg), before.center);
+  assert.equal(strip.children.at(-1).textContent, "1334 × 750 px safe area");
+
+  device.value = "Notched preset";
+  device.dispatchEvent(new Event("change"));
+  assert.equal(state.draws, before.draws + 1, "matching resolution does not bypass changed safe insets");
 });
 
 test("a rounded or clamped scroll keeps the fractional canvas origin when changing devices", () => {

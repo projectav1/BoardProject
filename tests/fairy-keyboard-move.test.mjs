@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { applyXmlOperations, parseXml } from "../lib/fairy-project.mjs";
+import { applyXmlOperations, canonicalRelationRule, parseXml } from "../lib/fairy-project.mjs";
 import { geometrySourceValue } from "../widgets/studio/fairy-fields.mjs";
+import { childOrderMoves } from "../widgets/studio/fairy-hierarchy.mjs";
+import { listItemOperations, readListItems, showListItemDraft } from "../widgets/studio/fairy-list-items.mjs";
+import { matrixPreviewRoot } from "../widgets/studio/fairy-matrix-scenarios.mjs";
 import { movePositions, solveCanvasMove } from "../widgets/studio/fairy-positions.mjs";
 import { isTreeList } from "../widgets/studio/fairy-tree.mjs";
 
@@ -17,9 +20,11 @@ const keyboardCode = [
   section("const relationRules =", "function detailList("),
   section("async function stepDevice(", "function renderCatalogFilters("),
   section("function removeSelectedLayers(", "function selectedCanvasLayout("),
+  section("function canvasGroupsToUngroup(", "function canvasGroupTarget("),
   section("function canMoveCanvasObjects(", "function moveDrag("),
   section("function restoreMovedLayers(", "const newNodeId"),
   section("async function replay(", "async function save("),
+  section("function structural(operation)", "function removeSelectedLayers("),
   section("const sharedViewHasFocus =", '$("new-component").addEventListener('),
   section('window.addEventListener("keydown", (event) => {\n  if (sharedViewHasFocus(event)) return;', 'new ResizeObserver(() => {\n  if (previewFit'),
   `function inspectorRemoval(source, branch, layer) {
@@ -32,6 +37,7 @@ function keyboardFixture() {
   const base = `<component size="100,100" mask="group" hitTest="group"><displayList>
     <group id="group" xy="5,5"/>
     <graph id="member" group="group" xy="20,30" pivot=".5,.5" anchor="true">
+      <!-- Keep the authored note with the moved node. -->
       <gearXY controller="mode" pages="0,1" values="20,30|40,50"/>
       <relation target="group" sidePair="left-left"/>
     </graph>
@@ -56,10 +62,12 @@ function keyboardFixture() {
   const art = { isConnected: true };
   const listeners = [], deviceSteps = [];
   const device = { options: [0, 1, 2], selectedIndex: 1, dispatchEvent: () => deviceSteps.push(device.selectedIndex - 1) };
+  let nodeSequence = 0;
   const state = {
     current: { root }, workspace: {}, previewFit: true, renderId: 0, moveTool: true, canvasTool: "select",
     drag: null, busy: false, opening: false, numberEdit: undefined, numberCommit: undefined, previewRendering: false,
     playSession: false, placementTool: undefined, relationTargetPick: undefined, polygonEdit: undefined,
+    matrixPreviewRoot, matrixInstance: undefined,
     dialogOpen: false, editing: true, following: false, activeKey: group.key,
     draft: new Map(), inserts: new Map(), draftUndo: [], draftRedo: [], selectedKeys: new Set([group.key, sibling.key]),
     previewResult: { committed: true, elements: positions(root), size: [100, 100], sourceSize: [100, 100], controllers },
@@ -72,7 +80,8 @@ function keyboardFixture() {
     handToolActive: () => state.canvasTool === "hand", objectLocked: (id) => id === locked.attrs.id,
     Event, geometrySourceValue, movePositions, solveCanvasMove, element: () => ({}),
     setBusy: (busy) => { state.busy = busy; },
-    structuredClone, isTreeList, refreshControllerTree: () => {}, paintResizeHandles: () => {},
+    structuredClone, parseXml, isTreeList, canonicalRelationRule, childOrderMoves, listItemOperations, readListItems, showListItemDraft,
+    newNodeId: () => String(++nodeSequence), refreshControllerTree: () => {}, paintResizeHandles: () => {},
     button: (_label, click) => ({ click, setAttribute() {} }), dialog: (_label, [, confirm]) => confirm.click(),
     updateActions() {},
     titleOf: (node) => node.attrs.id,
@@ -128,6 +137,99 @@ test("Relations retargets to Container and removes the relation through reversib
   assert.equal(state.current.root.children[0].children[1].children.find(item => item.tag === "relation").attrs.target, group.attrs.id);
   assert.ok(state.pendingOperations().some(({ type, key }) => type === "remove" && key === relation.key));
   assert.equal(state.draftUndo.length, 2);
+});
+
+test("display order stays in the same undoable draft as a layer and its relation edits", async () => {
+  const { state, member, sibling, xml, savedXml } = keyboardFixture();
+  const ids = (nodes) => Array.from(nodes, ({ attrs }) => attrs.id);
+  const relation = member.children.find(({ tag }) => tag === "relation");
+  assert.equal(state.prepareSet(member.key, "xy", "25,35"), true);
+  assert.equal(state.prepareSet(relation.key, "sidePair", "center-center"), true);
+  assert.equal(state.structural({ type: "move", key: member.key, before: sibling.key }), true);
+  assert.equal(state.structural({ type: "move", key: member.key, before: null }), true);
+  assert.deepEqual(ids(xml()), ["group", "locked", "sibling", "member"]);
+  assert.equal(xml().at(-1).key, member.key);
+  await state.replay(false);
+  assert.deepEqual(ids(xml()), ["group", "locked", "member", "sibling"]);
+  await state.replay(true);
+  assert.deepEqual(ids(state.current.root.children[0].children), ["group", "member", "locked", "sibling"]);
+  const written = savedXml();
+  const saved = parseXml(written).children[0].children;
+  assert.deepEqual(ids(saved), ids(xml()));
+  assert.equal(saved.at(-1).attrs.xy, "25,35");
+  assert.equal(saved.at(-1).children.find(({ tag }) => tag === "relation").attrs.sidePair, "center-center");
+  assert.match(written, /id="member"[^>]*>\s*<!-- Keep the authored note with the moved node\. -->/);
+});
+
+test("an inserted list and its rows are editable, ordered and removable before saving", async () => {
+  const { state, sibling, member, xml, savedXml } = keyboardFixture();
+  const display = state.current.root.children[0];
+  state.prepareSet(member.key, "xy", "25,35");
+  assert.equal(state.structural({ type: "insert", key: display.key, before: sibling.key, xml: '<list id="fresh" xy="10,20"/>' }), true);
+  const list = xml().find(({ attrs }) => attrs.id === "fresh");
+  assert.equal(state.prepareSet(list.key, "xy", "25,45"), true);
+  assert.equal(state.structural({ type: "insert", key: list.key, xml: '<item title="Initial"/>' }), true);
+  const [item] = state.findNode(state.effectiveRoot(), list.key).children;
+  assert.equal(state.prepareSet(item.key, "title", "Edited"), true);
+  assert.equal(state.structural({ type: "move", key: sibling.key, before: member.key }), true);
+  const written = parseXml(savedXml()).children[0].children;
+  assert.deepEqual(written.map(({ attrs }) => attrs.id), ["group", "sibling", "member", "locked", "fresh"]);
+  assert.equal(written[2].attrs.xy, "25,35");
+  assert.equal(written.at(-1).attrs.xy, "25,45");
+  assert.equal(written.at(-1).children[0].attrs.title, "Edited");
+  state.selectedKeys = new Set([list.key]);
+  state.removeSelectedLayers();
+  assert.ok(!savedXml().includes('id="fresh"'));
+  await state.replay(false);
+  assert.ok(savedXml().includes('<item title="Edited"/>'));
+});
+
+test("ComboBox rows extend an unsaved adapter and keep its properties", () => {
+  const { state, sibling, savedXml } = keyboardFixture();
+  assert.equal(state.prepareSet(sibling.key, "autoClearItems", "true", "ComboBox"), true);
+  assert.equal(state.structural({ type: "insert", key: sibling.key + ":draft", xml: '<item title="First"/>' }), true);
+  const metadata = () => state.findNode(state.effectiveRoot(), sibling.key).children[0];
+  const { key } = metadata();
+  const [first] = metadata().children;
+  assert.equal(state.structural({ type: "insert", key, xml: '<item title="Second"/>' }), true);
+  assert.equal(state.structural({ type: "move", key: first.key, before: null }), true);
+  assert.equal(state.prepareSet(first.key, "title", "Updated"), true);
+  const [saved] = parseXml(savedXml()).children[0].children.at(-1).children;
+  assert.equal(saved.tag, "ComboBox");
+  assert.equal(saved.attrs.autoClearItems, "true");
+  assert.deepEqual(saved.children.map(({ attrs }) => attrs.title), ["Second", "Updated"]);
+});
+
+test("successive inserts into a new Display List save as one native subtree", () => {
+  const { state } = keyboardFixture();
+  const xml = '<component size="100,100"/>';
+  state.current.root = parseXml(xml);
+  assert.equal(state.structural({ type: "insert", key: "0", xml: '<displayList><graph id="first" xy="0,0"/></displayList>' }), true);
+  const [display] = state.effectiveRoot().children;
+  const [first] = display.children;
+  assert.equal(state.structural({ type: "insert", key: display.key, before: first.key, xml: '<graph id="second" xy="10,0"/>' }), true);
+  assert.equal(state.prepareSet(first.key, "xy", "20,0"), true);
+  const operations = state.pendingOperations();
+  assert.equal(operations.length, 1);
+  const [saved] = parseXml(applyXmlOperations(xml, operations)).children;
+  assert.equal(saved.tag, "displayList");
+  assert.deepEqual(saved.children.map(({ attrs }) => [attrs.id, attrs.xy]), [["second", "10,0"], ["first", "20,0"]]);
+});
+
+test("group and ungroup are reversible with other changes in the draft", async () => {
+  const { state, sibling, xml, savedXml } = keyboardFixture();
+  assert.equal(state.prepareSet(sibling.key, "alpha", ".5"), true);
+  state.changeCanvasGroup("group");
+  const selected = state.findNode(state.effectiveRoot(), state.activeKey);
+  assert.equal(selected.tag, "group");
+  assert.notEqual(selected.attrs.id, "group");
+  assert.equal(xml().at(-1).attrs.group, selected.attrs.id);
+  assert.ok(savedXml().includes('alpha=".5"'));
+  state.changeCanvasGroup("ungroup");
+  assert.ok(!savedXml().includes('id="' + selected.attrs.id + '"'));
+  assert.ok(savedXml().includes('alpha=".5"'));
+  await state.replay(false);
+  assert.ok(savedXml().includes('id="' + selected.attrs.id + '"'));
 });
 
 test("canvas arrows move the selected group and sibling in one undoable step", async () => {

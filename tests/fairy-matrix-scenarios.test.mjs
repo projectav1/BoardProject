@@ -151,7 +151,7 @@ test("Lobby cases route root flow and nested delete Controller through their rea
   assert.equal(deletion.options.visibilityByScope.get("root/" + selection.key).get(child.attrs.id).visible, true);
 });
 
-test("an external Faction popup attaches centered to its owner preview without mutating the source", async () => {
+test("an external Faction popup opens the same centered owner scene shown on its card", async () => {
   const f = fixture("LobbyPackage", [["pageHome.xml", '<component size="1920,1080"><controller name="controllerHomeFlow" pages="10,Server,8,CharacterSelect"/><displayList/></component>'],
     ["popupFaction.xml", '<component size="640,480"><controller name="c1" pages="0,,1,"/><controller name="cFactions" pages="0,1,1,2"/><displayList/></component>', { id: "faction" }]]);
   const original = structuredClone(f.source("pageHome.xml"));
@@ -159,12 +159,14 @@ test("an external Faction popup attaches centered to its owner preview without m
   assert.equal(scene.error, undefined);
   assert.deepEqual([...scene.options.pages], [["controllerHomeFlow", "8"]]);
   const inserted = scene.options.component.root.children.find(({ tag }) => tag === "displayList").children[0];
-  assert.equal(scene.editorPath, planner.resources.find(({ name }) => name === "popupFaction.xml").path);
-  assert.equal(scene.editorView.scenario, undefined);
+  assert.equal(scene.editorPath, planner.host.path);
+  assert.deepEqual(scene.editorView, { scenario: scene.name, target: planner.resources.find(({ name }) => name === "popupFaction.xml").path });
+  assert.equal(scene.previewInstance, inserted);
   assert.equal(inserted.attrs.xy, "640,300");
   assert.equal(inserted.attrs.src, "faction");
   assert.equal(inserted.children[0].attrs.sidePair, "center-center,middle-middle");
-  assert.ok(scene.options.controllerSteps.every(([, , , scope]) => scope === "root/" + inserted.key));
+  assert.deepEqual(scene.options.controllerSteps.map(([name, { value }, , scope]) => [name, value, scope]),
+    [["c1", "0", "root/" + inserted.key], ["cFactions", "0", "root/" + inserted.key]]);
   assert.deepEqual(f.source("pageHome.xml"), original);
 });
 

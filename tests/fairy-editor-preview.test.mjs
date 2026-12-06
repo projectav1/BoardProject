@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { applyXmlOperations, parseXml } from "../lib/fairy-project.mjs";
+import { applyXmlOperations, canonicalRelationRule, parseXml } from "../lib/fairy-project.mjs";
 import { controllerPatch } from "../widgets/studio/fairy-controller-data.mjs";
 import { colorFields, fieldChoices, fieldLabels, geometrySourceValue, graphInspectorFields, imageBrightnessColor, imageBrightnessValue,
   imageFillFieldEnabled, imageFillFields, imageFlipAxis, initialRangeValues, listLayoutFields, listPropertyFields, nativeExtensionDefault, nativeNumberLimits,
@@ -15,6 +15,7 @@ import { scrollMotionOptions } from "../widgets/studio/fairy-scroll.mjs";
 import { isSkeletonLoader, skeletonSourceDimensions, skeletonSourceFormat } from "../widgets/studio/fairy-skeleton.mjs";
 import { isTreeList } from "../widgets/studio/fairy-tree.mjs";
 import { buildCanvasGroups } from "../widgets/studio/fairy-hierarchy.mjs";
+import { matrixPreviewRoot } from "../widgets/studio/fairy-matrix-scenarios.mjs";
 
 const source = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8");
 const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
@@ -153,7 +154,7 @@ test("opening a Loader uses the resource painted for its current Controller page
   const [loader] = root.children[0].children;
   const current = { path: "assets/Test/host.xml" };
   const calls = [];
-  const editor = { current, opening: false, busy: false, parentComponents: [], catalog: { resources: [image, alternate] },
+  const editor = { current, opening: false, busy: false, matrixInstance: undefined, parentComponents: [], catalog: { resources: [image, alternate] },
     effectiveRoot: () => root, findNode: () => loader, referencedComponent: () => null, child: () => null,
     resourceFromUrl: (url) => url === loader.attrs.url ? image : null,
     openImageSource: (resource) => calls.push(["image", resource.path]),
@@ -221,7 +222,7 @@ test("selection repaint writes only changed accessibility attributes and retains
   const scene = { toggleAttribute() {}, querySelectorAll: () => entries };
   let groupPaints = 0, liveQueue = 0;
   const [first, second] = list.children;
-  const state = { current: { root }, selectedKeys: new Set([first.key]), $: () => scene,
+  const state = { current: { root }, canvasGroupRoot: () => root, selectedKeys: new Set([first.key]), $: () => scene,
     child: (owner, tag) => owner.children.find((entry) => entry.tag === tag),
     paintGroupScope() { groupPaints++; }, queueLiveCanvas() { liveQueue++; } };
   runInNewContext(section("function paintSelection(", "function field("), state);
@@ -261,7 +262,7 @@ test("read-only Relations locates Container and sibling targets through the hier
   const panels = { "node-search": search, "object-tree": tree, inspector };
   const makeElement = () => ({ children: [], append(...items) { this.children.push(...items); } });
   const state = {
-    current: { root }, hasDraft: () => false, groupScope: "group", objectPane: "hierarchy", buildCanvasGroups,
+    current: { root }, hasDraft: () => false, groupScope: "group", objectPane: "hierarchy", buildCanvasGroups, canonicalRelationRule,
     $: id => panels[id], CSS: { escape: key => key }, t: (_tr, en) => en,
     child: (node, tag) => node.children.find(entry => entry.tag === tag), renderTree() {},
     selectNode: (key, extend) => calls.push(["select", key, extend, state.groupScope]),
@@ -287,7 +288,7 @@ test("read-only Relations locates Container and sibling targets through the hier
   assert.equal(search.value, "outside", "a filter that shows the target remains active");
 });
 
-test("Relations picker retargets a single draft using a sibling ID without changing the selected source", () => {
+test("Relations picker survives a redraw and consumes the viewport click without changing selection", () => {
   const root = parseXml(`<component><displayList>
     <graph id="source"><relation target="" sidePair="right-right,bottom-bottom"/><relation target="used" sidePair="top-top"/></graph>
     <graph id="used"/><graph id="new-sibling"/>
@@ -295,19 +296,37 @@ test("Relations picker retargets a single draft using a sibling ID without chang
   const [owner, used, sibling] = root.children[0].children;
   const calls = [], attributes = new Map(), classes = new Set();
   const el = () => ({ children: [], append(...items) { this.children.push(...items); } });
+  const handlers = new Map();
+  let captured, hits = [], art = { contains: (layer) => layer === oldLayer };
+  const layer = (key) => ({
+    dataset: { fairyKey: key }, closest() { return this; }, hasAttribute: () => false,
+  });
+  const oldLayer = layer(sibling.key);
+  const viewport = {
+    classList: classes, addEventListener: (type, action) => handlers.set(type, action),
+    setPointerCapture: (pointerId) => { captured = pointerId; },
+    hasPointerCapture: (pointerId) => captured === pointerId,
+  };
   const state = {
     current: { root }, activeKey: owner.key, relationTargetPick: undefined, busy: false, opening: false, polygonEdit: undefined,
+    skipCanvasClick: false,
     isCanvasEdit: () => true, editable: () => true, effectiveRoot: () => root,
     canvasLiveView: { followedCanvas: () => false },
-    $: id => ({ classList: classes }), status() {}, finishDrag() {}, updateActions() {},
+    document: { elementsFromPoint: () => hits }, handToolActive: () => false,
+    $: id => id === "scene" ? { querySelector: () => art } : viewport,
+    status() {}, finishDrag() {}, updateActions() {},
     element: el, choiceInput: el, options: () => ({ addEventListener() {} }),
     button: (label, action) => ({ label, action, setAttribute: (name, value) => attributes.set(name, value) }),
     section: (_title, rows) => rows, t: (_tr, en) => en,
     child: (node, tag) => node.children.find(entry => entry.tag === tag),
-    stageComponentProperty: (...args) => calls.push(args),
+    stageComponentProperty: (...args) => calls.push(args), canonicalRelationRule,
   };
   classes.remove = name => classes.delete(name);
-  runInNewContext(section("function findNode(", "\nfunction ") + section("const relationRules =", "function detailList("), state);
+  const clickHandler = section("let doubleClickSelection;", '$("canvas-viewport").addEventListener("dblclick"');
+  const pointerHandlers = section('  if (!relationTargetPick || handToolActive()', '$("canvas-viewport").addEventListener("pointerdown", startPolygonDrag');
+  runInNewContext(section("function findNode(", "\nfunction ") + section("const relationRules =", "function detailList(") +
+    section("function canvasLayersAt(", "function toolPoint(") +
+    clickHandler + '$("canvas-viewport").addEventListener("pointerdown", (event) => {\n' + pointerHandlers, state);
   const relation = state.relationsSection(owner, root, true)[0];
   const pick = relation.children[0].children[0].children[0];
   pick.action();
@@ -315,7 +334,15 @@ test("Relations picker retargets a single draft using a sibling ID without chang
   assert.ok(classes.has("is-picking-relation"));
   assert.equal(state.pickRelationTarget([owner.key, used.key]), true);
   assert.equal(calls.length, 0);
-  assert.equal(state.pickRelationTarget([owner.key, used.key, sibling.key]), true);
+  const pointer = { pointerId: 1, button: 0, currentTarget: viewport, stopImmediatePropagation() {} };
+  handlers.get("pointerdown")({ ...pointer, target: oldLayer });
+  assert.equal(captured, 1);
+  hits = [layer(owner.key), layer(used.key), layer(sibling.key)];
+  art = { contains: (entry) => hits.includes(entry) };
+  handlers.get("pointerup")({ ...pointer, target: viewport });
+  const click = { detail: 1, target: { closest: () => null }, stopPropagation() {}, preventDefault() { this.defaultPrevented = true; } };
+  handlers.get("click")(click);
+  assert.equal(click.defaultPrevented, true);
   assert.equal(attributes.get("aria-pressed"), "false");
   assert.equal(classes.size, 0);
   assert.equal(state.activeKey, owner.key);
@@ -353,6 +380,7 @@ test("the multi-selection Inspector stages mixed object edits in selection order
   };
   runInNewContext([
     section("const child = (node, name)", "const controllerEdits"),
+    section("function draftSourceNode(", "function rootWithFields("),
     section("function prepareSet(", "let componentPropertySequence"),
     section("function draftState(", "function clearDraft("),
     section("function inspectorSizeEdits(", "function setInspectorSize("),
@@ -931,7 +959,8 @@ function editor(root, renderPreview) {
     controllerChangeOwner: undefined, controllerChanges: [], pages: new Map(), stripMode: "", lastLivePaint: undefined,
     previewRendering: false, previewResult: undefined, selectedKeys: new Set(), groupScope: undefined, timeline: undefined,
     dimensions: [], editorOverflow: [], diagnostics: [], previewFit: false, locale: "en", safeArea: {},
-    showListItemDraft, controllerPatch, geometrySourceValue, structuredClone, renderPreview, isCanvasEdit: () => state.editing,
+    showListItemDraft, controllerPatch, geometrySourceValue, structuredClone, renderPreview, matrixPreviewRoot, matrixInstance: undefined,
+    isCanvasEdit: () => state.editing,
     canvasLayoutOptions: () => ({ pages: state.pages }), $: () => element,
     assetUrl: noop, selectCanvasNode: noop, openCanvasReference: noop, queueLiveCanvas: noop, queueLiveMotion: noop,
     clearTimeout: noop, cancelAnimationFrame: noop, queuePlaybackFrame: noop,
@@ -944,6 +973,28 @@ function editor(root, renderPreview) {
   runInNewContext(drawCode, state);
   return state;
 }
+
+test("a matrix popup renders and publishes with the owner without entering its editable draft", async () => {
+  const root = parseXml('<component size="200,100"><displayList><text id="label" text="Saved"/></displayList></component>');
+  const display = root.children[0], label = display.children[0], rendered = [];
+  const state = editor(root, async ({ component }) => {
+    rendered.push(component.root.children[0].children);
+    return { committed: true, elements: [], size: [200, 100], diagnostics: [] };
+  });
+  state.matrixInstance = { tag: "component", key: display.key + ":matrix_popup",
+    attrs: { id: "matrix_popup", src: "popup" }, children: [] };
+  state.draft.set(label.key + ":text", { type: "set", key: label.key, attribute: "text", value: "Draft" });
+  await state.drawPreview();
+  assert.deepEqual(rendered[0].map(({ attrs }) => attrs.id), ["label", "matrix_popup"]);
+  assert.equal(rendered[0][0].attrs.text, "Draft");
+  assert.deepEqual(Array.from(state.lastLivePaint.root.children[0].children, ({ attrs }) => attrs.id), ["label", "matrix_popup"]);
+  assert.equal(display.children.length, 1);
+  assert.equal(state.effectiveRoot().children[0].children.length, 1);
+  assert.equal(state.draft.size, 1);
+  state.matrixInstance = undefined;
+  await state.drawPreview();
+  assert.equal(rendered[1].length, 1);
+});
 
 test("owner renders read a matching open template draft without replacing the saved snapshot", async () => {
   const owner = parseXml('<component size="200,100"><displayList><component src="foo" id="child"/></displayList></component>');
@@ -1008,8 +1059,11 @@ test("published roots survive Play motion and are replaced only by a successful 
   assert.equal(state.lastLivePaint.root, next.root);
 
   state.playSession = { token: Symbol(), events: [] };
+  const count = attempts.length;
   assert.equal(await state.drawPreview({ motionFrame: true }), true);
-  assert.notEqual(state.lastLivePaint.sourceRoot, next.sourceRoot);
+  assert.equal(attempts.length, count + 1);
+  assert.equal(state.lastLivePaint.playToken, state.playSession.token);
+  assert.equal(state.lastLivePaint.sourceRoot, next.sourceRoot);
 });
 
 test("editor preserves committed handlers during in-place motion and renders new runtime events normally", async () => {
@@ -1073,6 +1127,9 @@ test("preview reuses the saved source for redraws and applies pending edits in o
   const number = { key: shape.key, attribute: "xy", value: "40,50" };
   state.numberEdit = { owner: state.current, operations: [number] };
   assert.equal((await draw({ numberFrame: true })).children[0].children[0].attrs.xy, "40,50");
+  number.value = "41,50";
+  assert.equal((await draw({ numberFrame: true })).children[0].children[0].attrs.xy, "41,50");
+  number.value = "40,50";
   state.editing = false;
   state.playSession = { token: Symbol(), events: [] };
   assert.equal(await draw(), root);
@@ -1096,7 +1153,16 @@ test("preview reuses the saved source for redraws and applies pending edits in o
   assert.equal(latest.children[0].children[1].children[0].attrs.title, "Updated");
   assert.equal(latest.children[1].attrs.name, "layout");
   state.numberEdit.operations = [];
-  assert.equal((await draw()).children[0].children[0].attrs.xy, "25,35");
+  const committedDraft = await draw();
+  assert.equal(committedDraft.children[0].children[0].attrs.xy, "25,35");
+  assert.equal(await draw(), committedDraft);
+  assert.ok(Object.isFrozen(committedDraft.children[0].children[0].attrs));
+  const previous = state.draft.get("shape");
+  state.draft.set("shape", { ...previous, value: "26,35" });
+  const next = await draw();
+  assert.notEqual(next, committedDraft);
+  assert.equal(next.children[0].children[0].attrs.xy, "26,35");
+  assert.equal(committedDraft.children[0].children[0].attrs.xy, "25,35");
   state.draft.clear();
   state.inserts.clear();
   assert.equal(await draw(), root);

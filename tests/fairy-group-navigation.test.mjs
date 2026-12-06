@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { applyXmlOperations, parseXml } from "../lib/fairy-project.mjs";
 import { openFairyStore } from "../lib/fairy-store.mjs";
-import { buildCanvasGroups, canvasGroupOrderEdits, remapDisplayKeys } from "../widgets/studio/fairy-hierarchy.mjs";
+import { buildCanvasGroups, canvasGroupOrderEdits, childOrderMoves, remapDisplayKeys } from "../widgets/studio/fairy-hierarchy.mjs";
 import { createServer } from "../server.mjs";
 
 const xml = `<component><displayList>
@@ -23,6 +23,33 @@ const xml = `<component><displayList>
 </displayList></component>`;
 const layers = (root) => root.children.find(({ tag }) => tag === "displayList").children;
 const key = (root, id) => layers(root).find(({ attrs }) => attrs.id === id).key;
+
+test("a moved display object keeps nested ComboBox order, field edits and authored XML", () => {
+  const xml = `<component><displayList>
+    <component id="combo"><ComboBox>
+      <item title="First"><!-- Keep this comment. --><property value='Original'/></item>
+      <item title="Second"/>
+      <item title="Third"/>
+    </ComboBox></component>
+    <graph id="overlay"/>
+  </displayList></component>`;
+  const root = parseXml(xml);
+  const [combo, overlay] = layers(root);
+  const [metadata] = combo.children;
+  const [first, second, third] = metadata.children;
+  const result = applyXmlOperations(xml, [
+    ...childOrderMoves([combo, overlay], [overlay, combo]),
+    ...childOrderMoves(metadata.children, [second, third, first]),
+    { type: "set", key: first.children[0].key, attribute: "value", value: "Updated" },
+    { type: "insert", key: first.key, xml: '<property target="icon"/>' },
+  ]);
+  const saved = layers(parseXml(result));
+  assert.deepEqual(saved.map(({ attrs }) => attrs.id), ["overlay", "combo"]);
+  const rows = saved[1].children[0].children;
+  assert.deepEqual(rows.map(({ attrs }) => attrs.title), ["Second", "Third", "First"]);
+  assert.deepEqual(rows[2].children.map(({ attrs }) => attrs), [{ value: "Updated" }, { target: "icon" }]);
+  assert.match(result, /<!-- Keep this comment\. --><property value='Updated'\/>/);
+});
 
 test("a physical hit selects the direct member of the current FairyGUI group scope", () => {
   const root = parseXml(xml);

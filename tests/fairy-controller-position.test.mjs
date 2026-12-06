@@ -23,7 +23,7 @@ function replay(root, sequences, { playing = false } = {}) {
   });
 }
 
-function containerFixture({ movingTarget = false, anchored = false, scaleOnly = false } = {}) {
+function containerFixture({ movingTarget = false, anchored = false, scaleOnly = false, sidePair = "rightext-right,height-height" } = {}) {
   const move = movingTarget ? '<gearXY controller="layout" pages="1" values="10,0"/>' : "";
   const anchor = anchored ? 'pivot="0.5,0.5" anchor="true"' : "";
   const fullSize = scaleOnly ? "140,120,2,2" : "200,160,1,1";
@@ -40,7 +40,7 @@ function containerFixture({ movingTarget = false, anchored = false, scaleOnly = 
         <relation target="marker" sidePair="left-left,top-top"/>
       </graph>
     </displayList>
-    <relation target="extent" sidePair="rightext-right,height-height"/>
+    <relation target="extent" sidePair="${sidePair}"/>
   </component>`);
 }
 
@@ -95,6 +95,14 @@ test("an immediate GearSize resize writes its linked position before the followe
   const [moved] = replay(containerFixture({ movingTarget: true, anchored: true }), [["1"]]);
   assert.deepEqual(moved.current[1], [45, 40]);
   assert.deepEqual(moved.current[2], [25, 25]);
+});
+
+test("Container width and height aliases preserve the same GearXY positions and history", () => {
+  const steps = [["1"], ["2"], ["0"]];
+  const positions = (sidePair) => replay(containerFixture({ sidePair }), steps)
+    .map(({ current, pages, corrections }) => ({ current, pages, corrections }));
+  assert.deepEqual(positions("width,height"), positions("width-width,height-height"));
+  assert.deepEqual(positions("width,height").map(({ current }) => current[1]), [[50, 40], [80, 60], [30, 20]]);
 });
 
 test("an interrupted size tween rebases the new page only while the old tween is active", () => {
