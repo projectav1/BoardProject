@@ -5,7 +5,24 @@ import { join } from "node:path";
 import test from "node:test";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 import { opaquePng } from "../widgets/studio/fairy-image-binary.mjs";
-import { readStaticPngSize } from "../lib/fairy-image.mjs";
+import { readImageResource, readStaticPngSize, updateImageResource } from "../lib/fairy-image.mjs";
+
+test("stored Slice rectangles permit a collapsed axis and omit an empty native rectangle", () => {
+  const assetPath = "assets/Test/Icon.png", registryPath = "assets/Test/package.xml";
+  const source = '<packageDescription><resources><image id="icon" name="Icon.png" path="/" scale="9grid" scale9grid="3,1,0,4"/></resources></packageDescription>';
+  const image = readImageResource(source, registryPath, assetPath);
+  assert.deepEqual(image.settings.grid, [3, 1, 0, 4]);
+  const update = (values) => updateImageResource(source, image, { ...image.settings, ...values }, [9, 6]);
+  const changed = readImageResource(update({ grid: [2, 2, 4, 0], smoothing: false }), registryPath, assetPath);
+  assert.deepEqual(changed.settings.grid, [2, 2, 4, 0]);
+  assert.equal(changed.attrs.scale9grid, "2,2,4,0");
+  assert.equal(changed.attrs.smoothing, "false");
+  const empty = readImageResource(update({ grid: [3, 2, 0, 0] }), registryPath, assetPath);
+  assert.equal(empty.attrs.scale, "9grid");
+  assert.equal(empty.attrs.scale9grid, undefined);
+  assert.deepEqual(empty.settings.grid, [0, 0, 0, 0]);
+  assert.throws(() => update({ grid: [10, 1, 0, 4] }), /görselin içinde/);
+});
 
 const signature = Buffer.from("89504e470d0a1a0a", "hex");
 const adam7 = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]];

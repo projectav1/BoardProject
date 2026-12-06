@@ -265,6 +265,70 @@ test("Edit snaps each Safe Area display position once and keeps fractional layou
   assert.deepEqual((await measure(false)).elements.map(({ visualBounds }) => visualBounds), base.elements.map(({ visualBounds }) => visualBounds));
 });
 
+test("layout approval shares measured Edit geometry and rejection preserves artwork and controller history", async () => {
+  function element() {
+    const attributes = new Map();
+    return {
+      children: [], style: {},
+      get firstElementChild() { return this.children[0]; },
+      get childElementCount() { return this.children.length; },
+      setAttribute(name, value) { attributes.set(name, String(value)); },
+      getAttribute(name) { return attributes.get(name) ?? null; },
+      hasAttribute(name) { return attributes.has(name); },
+      removeAttribute(name) { attributes.delete(name); },
+      append(...nodes) { this.children.push(...nodes); },
+      prepend(...nodes) { this.children.unshift(...nodes); },
+      replaceChildren(...nodes) { this.children = nodes; },
+      contains(node) { return this === node || this.children.some((child) => child.contains(node)); },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+    };
+  }
+  const ownerDocument = { createElement: () => ({ getContext: () => null }), createElementNS: element };
+  const mount = Object.assign(element(), { ownerDocument, isConnected: true });
+  const component = { path: "assets/Test/LayoutApproval.xml", root: parseXml(`<component size="1920,1080">
+    <controller name="mode" pages="0,Small,1,Large"/>
+    <displayList>
+      <graph id="target" xy="43,20" size="74,84" pivot=".5,.5" scale="1.1,.9" rotation="30" anchor="true">
+        <gearSize controller="mode" pages="0,1" values="74,84,1.1,.9|110,100,1.1,.9"/>
+      </graph>
+      <graph id="follower" xy="160,40" size="20,15"><relation target="target" sidePair="left-right"/></graph>
+    </displayList>
+  </component>`) };
+  const options = { safeArea: [87, 25, 1646, 1030], controllerView: {} };
+  const render = (extra) => renderPreview({ mount, component, onSelect() {}, options: { ...options, ...extra } });
+  const measured = await renderPreview({ mount: { ownerDocument }, measureFrom: mount, component,
+    onSelect() {}, options });
+  let approved;
+  const first = await render({ approveLayout(metadata) {
+    approved = metadata;
+    assert.equal(mount.firstElementChild, undefined);
+    assert.deepEqual(metadata.elements.map(({ bounds, layoutBounds, editTransform }) => ({ bounds, layoutBounds, editTransform })),
+      measured.elements.map(({ bounds, layoutBounds, editTransform }) => ({ bounds, layoutBounds, editTransform })));
+    return true;
+  } });
+  assert.equal(first, approved);
+  assert.equal(first.committed, true);
+  const artwork = mount.firstElementChild;
+  assert.ok(artwork.childElementCount > 0);
+  const observation = previewObservation(mount);
+  let rejected;
+  const discarded = await render({ pages: { mode: "1" }, approveLayout(metadata) {
+    rejected = metadata;
+    assert.notDeepEqual(metadata.elements[0].bounds, first.elements[0].bounds);
+    assert.equal(mount.firstElementChild, artwork);
+    return false;
+  }, prepareArtwork() { assert.fail("rejected layout reached artwork commit"); } });
+  assert.equal(discarded, rejected);
+  assert.notEqual(discarded.committed, true);
+  assert.equal(mount.firstElementChild, artwork);
+  assert.deepEqual(previewObservation(mount), observation);
+  const replay = await render({ approveLayout: () => true });
+  assert.equal(replay.committed, true);
+  assert.deepEqual(replay.elements.map(({ bounds }) => bounds), first.elements.map(({ bounds }) => bounds));
+  assert.deepEqual(previewObservation(mount), observation);
+});
+
 test("Edit projects Safe Area from the Editor's displayed position for pivoted layers", async () => {
   const component = { path: "assets/Test/SafeAreaPivot.xml", root: parseXml(`<component size="1920,1080"><displayList>
     <graph id="pivoted" xy="43,20" size="74,84" pivot=".5,.5" scale="1.1,.9"/>
@@ -562,6 +626,71 @@ test("a recursive size notification updates each relation baseline without reent
   const second = controllerResponsiveRelations(entries, [100, 50], [140, 50], context, false, first, root);
   assert.deepEqual(second.containerSize, [100, 50]);
   assert.deepEqual(second.boxes[0][1], [40, 0, 60, 50]);
+});
+
+test("container size Relations preserve zero while their followers use the same owner size", async () => {
+  const component = { path: "assets/Test/ZeroContainer.xml", root: parseXml(`<component size="100,50">
+    <controller name="mode" exported="true" pages="0,Open,1,Closed"/>
+    <displayList>
+      <graph id="child" size="100,50"><gearSize controller="mode" pages="1" values="0,0,1,1"/></graph>
+      <graph id="follower" xy="100,50" size="10,10"><relation target="" sidePair="right-right,bottom-bottom"/></graph>
+    </displayList>
+    <relation target="child" sidePair="width-width,height-height"/>
+  </component>`) };
+  const ownerDocument = {
+    createElement: () => ({ getContext: () => null }),
+    createElementNS: () => ({ append() {}, setAttribute() {} }),
+  };
+  for (const playing of [false, true]) {
+    for (const closed of [false, true]) {
+      const result = await renderPreview({ mount: { ownerDocument }, measureFrom: {}, component,
+        onSelect() {}, ...(playing ? { onInteraction() {} } : {}), options: { pages: { mode: closed ? "1" : "0" } } });
+      const [width, height] = closed ? [0, 0] : [100, 50];
+      assert.deepEqual(result.containerSize, [width, height]);
+      assert.ok(result.size.every((extent) => extent > 0), "SVG presentation frame stays positive");
+      assert.deepEqual(result.elements.find(({ id }) => id === "child").bounds, { x: 0, y: 0, width, height });
+      assert.deepEqual(result.elements.find(({ id }) => id === "follower").bounds, { x: width, y: height, width: 10, height: 10 });
+    }
+    const host = { path: "assets/Test/ZeroContainerHost.xml", root: parseXml(`<component size="100,50">
+      <displayList><component id="card" src="card" controller="mode,1"/></displayList>
+      <relation target="card" sidePair="width-width,height-height"/>
+    </component>`) };
+    const nested = await renderPreview({ mount: { ownerDocument }, measureFrom: {}, component: host,
+      catalog: { resources: [{ path: component.path, packageName: "Test", packageId: "test", id: "card", kind: "component" }] },
+      loadComponent: () => component, onSelect() {}, ...(playing ? { onInteraction() {} } : {}) });
+    assert.deepEqual(nested.containerSize, [0, 0]);
+    assert.deepEqual(nested.elements[0].bounds, { x: 0, y: 0, width: 0, height: 0 });
+  }
+});
+
+test("percentage Relations use the target's anchor when an initially zero extent receives a size event", async () => {
+  const ownerDocument = {
+    createElement: () => ({ getContext: () => null }),
+    createElementNS: () => ({ append() {}, setAttribute() {} }),
+  };
+  const fixtures = [
+    { size: [100, 50], expected: [[20, 10, 0, 0], [50, 33, 10, 8], [60, 35, 10, 8], [70, 35, 18, 14], [30, 22, 30, 15]] },
+    { size: [200, 150], expected: [[20, 10, 100, 100], [20, 10, 10, 8], [15, 6, 10, 8], [70, 35, 100, 100], [20, 10, 40, 27]] },
+    { size: [100, 150], expected: [[20, 10, 0, 100], [20, 10, 10, 8], [15, 6, 10, 8], [70, 35, 0, 100], [20, 10, 40, 27]] },
+    { size: [200, 150], anchored: true,
+      expected: [[20, 10, 100, 100], [70, 35, 10, 8], [65, 31, 10, 8], [70, 35, 100, 100], [70, 35, 0, 2]] },
+  ];
+  for (const { size, anchored, expected } of fixtures) {
+    const component = { path: "assets/Test/ZeroPercent.xml", root: parseXml(`<component size="100,50"><displayList>
+      <graph id="driver" xy="20,10" size="0,0" ${anchored ? 'pivot="0.5,0.25" anchor="true"' : ""}>
+        <relation target="" sidePair="width-width,height-height"/>
+      </graph>
+      <graph id="left" xy="50,33" size="10,8"><relation target="driver" sidePair="left-left%,top-top%"/></graph>
+      <graph id="middle" xy="60,35" size="10,8"><relation target="driver" sidePair="center-center%,middle-middle%"/></graph>
+      <graph id="scaled" xy="70,35" size="18,14"><relation target="driver" sidePair="width-width%,height-height%"/></graph>
+      <graph id="leading" xy="30,22" size="30,15"><relation target="driver" sidePair="leftext-left%,topext-top%"/></graph>
+    </displayList></component>`) };
+    for (const playing of [false, true]) {
+      const { elements } = await renderPreview({ mount: { ownerDocument }, measureFrom: {}, component, onSelect() {},
+        options: { size, ...(playing && { onInteraction() {} }) } });
+      assert.deepEqual(elements.map(({ bounds: { x, y, width, height } }) => [x, y, width, height]), expected);
+    }
+  }
 });
 
 test("the canvas and its enclosing component measure the same ordered AutoSize geometry", async () => {

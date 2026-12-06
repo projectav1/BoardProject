@@ -1527,7 +1527,10 @@ if (host) {
       fairy_unavailable: t("Atölye bağlantısı şu anda kullanılamıyor. Tekrar deneyin.", "The Atölye connection is unavailable. Try again.")
     };
     try {
+      const requestedAt = Date.now();
+      const requestedTick = performance.now();
       const session = await host.fetchApp("backend/fairySession", { scope: true, method: "POST" });
+      if (!content.isConnected || !ui.dialog.open) return;
       const target = typeof session?.url === "string" && URL.parse(session.url);
       if (!target || target.protocol !== "https:" || target.username || target.password || target.search ||
           target.pathname !== "/fairy/connect" || !/^#[A-Za-z0-9_-]{43}$/.test(target.hash)) {
@@ -1541,8 +1544,29 @@ if (host) {
       const actions = el("div", "dialog-actions");
       actions.append(link);
       content.append(actions);
+      // Include request latency and a navigation margin; the server remains authoritative.
+      const lifetime = (Number.isFinite(session.expiresInMs) && session.expiresInMs > 0 ? session.expiresInMs : 60000) - 5000;
+      const remaining = () => lifetime - Math.max(Date.now() - requestedAt, performance.now() - requestedTick);
+      const expire = () => {
+        link.removeAttribute("href");
+        if (!content.isConnected || !ui.dialog.open) return;
+        message.textContent = t("Bağlantının süresi doldu. Yeni bir bağlantı hazırlayın.", "The connection expired. Prepare a new connection.");
+        actions.replaceChildren(button(t("Yeniden hazırla", "Prepare again"), "", () => launcher.click(), "button button-primary", true));
+      };
+      if (remaining() <= 0) expire();
+      else {
+        const timer = setTimeout(expire, remaining());
+        ui.dialog.addEventListener("close", () => clearTimeout(timer), { once: true });
+        link.addEventListener("click", (event) => {
+          if (remaining() <= 0) {
+            event.preventDefault();
+            clearTimeout(timer);
+            expire();
+          }
+        });
+      }
     } catch {
-      message.textContent = errors.fairy_unavailable;
+      if (content.isConnected && ui.dialog.open) message.textContent = errors.fairy_unavailable;
     } finally {
       launcher.disabled = false;
     }

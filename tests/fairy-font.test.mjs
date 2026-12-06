@@ -261,9 +261,9 @@ test("malformed TrueType collection indices yield no metrics", () => {
   }
 });
 
-function packagedFontFixture(bytes, extension = "ttf", builtin, atlas) {
+function packagedFontFixture(bytes, extension = "ttf", builtin, atlas, fontAttrs) {
   const origin = "https://fixture.invalid";
-  const file = { path: "assets/Test/Test." + extension, name: "Test." + extension, packageId: "fixture1", packageName: "Test", id: "font", kind: "font" };
+  const file = { path: "assets/Test/Test." + extension, name: "Test." + extension, packageId: "fixture1", packageName: "Test", id: "font", kind: "font", attrs: fontAttrs };
   let fetches = 0;
   const fallback = [];
   const fontSources = [];
@@ -406,6 +406,19 @@ test("Text stencil keeps opaque effect quads outside the field and clips interac
     if (reversed) assert.ok(filter.children.some((node) => node.tag === "feComposite" && node.getAttribute("operator") === "out"));
     else assert.ok(Number(filter.getAttribute("x")) < 24 && Number(filter.getAttribute("height")) > 12);
   }
+});
+
+test("large synthetic-bold TrueType text draws the stencil mesh in Play", async () => {
+  const fixture = packagedFontFixture(fontFixture({ outlineFormat: 0 }), "ttf", undefined, undefined, { renderMode: "HintedSmooth" });
+  const { rendered } = await fixture.renderDocument(`<component size="240,120" mask="writer"><displayList>
+    <text id="writer" xy="12,8" size="200,100" autoSize="none" singleLine="true"
+      font="ui://fixture1font" fontSize="64" bold="true" text="AB"/>
+    <graph id="target" size="240,120" type="rect" lineSize="0" fillColor="#ffffff"/>
+  </displayList></component>`, { onInteraction() {} });
+  const mesh = rendered.find((node) => node.hasAttribute("data-fairy-text-stencil"));
+  const mask = rendered.find(({ tag }) => tag === "mask");
+  assert.ok(mask?.contains(mesh));
+  assert.equal(mesh.getAttribute("d").match(/M/g)?.length, 2);
 });
 
 test("an alpha-zero system font uses measured stencil geometry", async () => {

@@ -3,6 +3,28 @@ export const livePanelNames = ["library", "hierarchy", "inspector", "states", "t
 export const livePanelFields = [...livePanelNames, "scroll", "layout", "popup"];
 export const liveSceneFields = [...canvasFields, "panels", ...livePanelFields];
 
+export function createLiveSceneSnapshot() {
+  let sourceRoot, rootJSON, rootSnapshot, fieldsJSON, snapshot;
+  let sourcePanels, panelsJSON, panelSnapshot;
+  return ({ root, panels, ...fields }) => {
+    // Committed liveXml roots stay unchanged until the next preview render.
+    const nextRootJSON = root === sourceRoot ? rootJSON : JSON.stringify(root);
+    const nextPanelsJSON = panels === sourcePanels && Object.isFrozen(panels) ? panelsJSON : JSON.stringify(panels);
+    const nextFieldsJSON = JSON.stringify(fields);
+    sourceRoot = root;
+    sourcePanels = panels;
+    if (snapshot && nextRootJSON === rootJSON && nextPanelsJSON === panelsJSON && nextFieldsJSON === fieldsJSON) return snapshot;
+    if (nextRootJSON !== rootJSON) rootSnapshot = nextRootJSON === undefined ? undefined : JSON.parse(nextRootJSON);
+    if (nextPanelsJSON !== panelsJSON) panelSnapshot = nextPanelsJSON === undefined ? undefined : JSON.parse(nextPanelsJSON);
+    rootJSON = nextRootJSON;
+    panelsJSON = nextPanelsJSON;
+    fieldsJSON = nextFieldsJSON;
+    snapshot = { ...(rootJSON === undefined ? {} : { root: rootSnapshot }), ...JSON.parse(fieldsJSON),
+      ...(panelsJSON === undefined ? {} : { panels: panelSnapshot }) };
+    return snapshot;
+  };
+}
+
 export function liveSceneField(scene, field) {
   if (canvasFields.includes(field)) return scene[field];
   if (field === "panels") return scene.panels !== undefined;

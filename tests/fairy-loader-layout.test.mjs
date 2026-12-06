@@ -3,8 +3,10 @@ import test from "node:test";
 import { parseXml } from "../lib/fairy-project.mjs";
 import { pixelHitPath, pixelHitRuns } from "../widgets/studio/fairy-hit-test.mjs";
 import { controllerKey, previewObservation, renderPreview } from "../widgets/studio/fairy-preview.mjs";
+import { applyJtaPlayCommands, createJtaPlayback, createJtaTimelinePlayback, restoreJtaPlayback } from "../widgets/studio/fairy-jta.mjs";
 import { toLinearColor, toLinearVertexColor, toScreenColor } from "../widgets/studio/fairy-blend.mjs";
-import { readSkeletonAsset, skeletonChoices, skeletonColorMatrix, skeletonFrameTime, skeletonPatches, unpremultiplyAtlas } from "../widgets/studio/fairy-skeleton.mjs";
+import { canCombineSkeletonPatches, readSkeletonAsset, skeletonChoices, skeletonColorMatrix, skeletonFrameTime, skeletonPatches,
+  unpremultiplyAtlas } from "../widgets/studio/fairy-skeleton.mjs";
 import { createRectPaintBranches, paintingClipPoints } from "../widgets/studio/fairy-rect-paint.mjs";
 
 function element(tag) {
@@ -256,6 +258,21 @@ test("Edit snaps drawable origins locally without moving model bounds or Unity P
   assert.ok(transforms(play).includes("translate(83 23.5) rotate(0) scale(1 1) translate(-33.5 0)"));
 });
 
+test("Edit matches the settled FairyGUI pixel position of pivoted HUD text", async () => {
+  const xml = `<text id="level" xy="264,127" size="64,39" pivot=".5,.5" autoSize="shrink" fontSize="26" singleLine="true" text="Lv. 15">
+    <relation target="" sidePair="center-center,bottom-bottom"/>
+  </text>
+  <text id="xp" xy="332,125" size="124,39" autoSize="shrink" fontSize="25" singleLine="true" text="Exp. %76.7">
+    <relation target="level" sidePair="middle-middle,left-right"/>
+  </text>`;
+  for (const [playing, visualLevelY] of [[false, 126], [true, 127]]) {
+    const { elements } = await skeletonPreview({ playing }).draw(xml);
+    const [level, xp] = elements;
+    assert.deepEqual([level.bounds.y, level.visualBounds.y], [127, visualLevelY]);
+    assert.deepEqual([xp.bounds.y, xp.visualBounds.y], [125, 125]);
+  }
+});
+
 test("Slice maps the full flipped texture through shared crisp edges and keeps partial tiles clipped", async () => {
   const resource = (gridTile) => skeletonAsset("image", "slice", "slice.png", {
     attrs: { scale: "9grid", scale9grid: "4,0,8,16", gridTile },
@@ -280,6 +297,35 @@ test("Slice maps the full flipped texture through shared crisp edges and keeps p
   assert.deepEqual(uses.map((node) => measures(node, ["x", "y"])), [[4, 0], [12, 0], [20, 0]]);
   const partialClip = tiledNodes.find((node) => `url(#${node.id})` === uses[0].parentNode.getAttribute("clip-path"));
   assert.deepEqual(measures(partialClip.firstElementChild, ["x", "width"]), [4, 19]);
+});
+
+test("Image and Loader sample collapsed 9-grid regions at the native constant texture coordinates", async () => {
+  const slice = (id, attrs) => skeletonAsset("image", id, id + ".png", { pixelSize: [9, 6], attrs: { scale: "9grid", ...attrs } });
+  const view = skeletonPreview({ components: [slice("zeroX", { scale9grid: "3,1,0,4" }),
+    slice("zeroY", { scale9grid: "2,2,4,0", smoothing: "false" }), slice("empty", {})] });
+  const doc = view.mount.ownerDocument;
+  const createElement = doc.createElement;
+  const samples = [];
+  doc.createElement = (tag) => {
+    if (tag === "img") return Object.assign(createElement(tag), { naturalWidth: 9, naturalHeight: 6 });
+    if (tag !== "canvas") return createElement(tag);
+    const context = {
+      translate() {}, scale() {},
+      drawImage(image, ...rectangles) { samples.push([image.src.split("/").at(-1), this.imageSmoothingEnabled, ...rectangles]); },
+    };
+    return { getContext: () => context, toDataURL: () => "data:image/png;base64,AAAA" };
+  };
+  const result = await view.draw('<image id="image" src="zeroX" size="23,16"/>' +
+    '<loader id="loader" url="ui://fixture1zeroY" size="23,16" fill="scaleFree" xy="0,30"/>' +
+    '<image id="empty" src="empty" size="23,16" xy="0,60"/>');
+  assert.deepEqual(result.diagnostics, []);
+  assert.ok(samples.some(row => row.join() === "zeroX.png,true,2.5,0,1,6,0,0,1,6"));
+  assert.ok(samples.some(row => row.join() === "zeroY.png,false,0,1.5,9,1,0,0,9,1"));
+  assert.ok(samples.some(row => row.join() === "empty.png,true,0,0,1,1,0,0,1,1"));
+  const images = [...descendants(view.mount)].filter((node) => node.tag === "image" && node.getAttribute("href")?.startsWith("data:"));
+  const [x, y, width, height] = ["x", "y", "width", "height"];
+  assert.ok(images.some((node) => measures(node, [x, y, width, height]).join() === "3,-2.5,14,21"));
+  assert.ok(images.some((node) => measures(node, [x, y, width, height]).join() === "-7,2,40.5,10"));
 });
 
 test("device previews use the published texture slot without changing Image, Loader or Slice geometry", async () => {
@@ -325,6 +371,68 @@ test("device previews use the published texture slot without changing Image, Loa
 // Two RGBA texels, including a transparent, non-black first texel.
 const hiddenRgbPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGNIdD7AYCQn0gAACzACSeb+EWIAAAAASUVORK5CYII=", "base64");
 
+test("seeking a JTA clip crosses delayed and swing frames and skips complete loops", () => {
+  const clip = { interval: 100, repeatDelay: 50, swing: true, frames: [0, 50, 0].map((addDelay) => ({ addDelay })) };
+  const cases = [[99, 0], [100, 1], [249, 1], [250, 2], [350, 1], [500, 0], [649, 0], [650, 1], [800, 2], [550000800, 2]];
+  for (const [milliseconds, frame] of cases) assert.equal(createJtaPlayback(clip, 0, milliseconds).frame, frame);
+  assert.equal(createJtaPlayback({ ...clip, swing: false }, 0, 350).frame, 0);
+  assert.equal(createJtaPlayback({ ...clip, swing: false }, 1, 250).frame, 0);
+  assert.equal(createJtaPlayback({ ...clip, frames: clip.frames.slice(0, 2) }, 0, 400).frame, 0);
+});
+
+test("a nested MovieClip seek distinguishes the authored frame from the displayed frame", () => {
+  const clip = { interval: 125, repeatDelay: 0, swing: false, frames: Array.from({ length: 8 }, () => ({ addDelay: 0 })) };
+  const start = { frame: 2, milliseconds: 500 };
+  const pause = { frame: undefined, milliseconds: 0 };
+  assert.equal(createJtaTimelinePlayback(clip, 0, [start, { ...pause, atStart: true }]).frame, 6);
+  assert.equal(createJtaTimelinePlayback(clip, 0, [start, pause]).frame, 2);
+  assert.equal(createJtaTimelinePlayback(clip, 0, [start, { frame: 6, milliseconds: 0 }, pause]).frame, 2);
+  assert.equal(createJtaTimelinePlayback(clip, 0, [start, { frame: 5, milliseconds: 0 }, pause]).frame, 5);
+  assert.equal(createJtaTimelinePlayback(clip, 0, [start, { ...pause, milliseconds: 250 }]).frame, 4);
+});
+
+test("a live MovieClip checkpoint retains the swing direction, repeat delay and partial frame", () => {
+  const clip = { interval: 100, repeatDelay: 50, swing: true, frames: [0, 50, 0].map((addDelay) => ({ addDelay })) };
+  const presenter = createJtaPlayback(clip, 0);
+  for (const tick of [100, 150, 100, 80]) presenter.advance(tick);
+  const checkpoint = presenter.snapshot();
+  assert.deepEqual(checkpoint, { frame: 1, elapsed: 80, reversed: true, repeated: true });
+  const receiver = restoreJtaPlayback(clip, checkpoint, 160);
+  assert.deepEqual(receiver.snapshot(), { frame: 0, elapsed: 90, reversed: false, repeated: true });
+  assert.equal(receiver.advance(59), 0);
+  assert.equal(receiver.advance(1), 1);
+  assert.deepEqual(restoreJtaPlayback(clip, checkpoint, -1000).snapshot(), checkpoint);
+  assert.deepEqual(restoreJtaPlayback(clip, checkpoint, 550000160).snapshot(), {
+    frame: 0, elapsed: 90, reversed: false, repeated: true,
+  });
+});
+
+test("normal Play applies repeated frame and pause commands using each MovieClip owner's setters", () => {
+  const clip = { frames: Array.from({ length: 8 }, () => ({ addDelay: 0 })), interval: 125, repeatDelay: 0, swing: false };
+  const source = { frame: 2, playing: true };
+  const sameKey = { frame: 2, playing: true };
+  const pause = { playing: false };
+  const resume = { playing: true };
+  for (const loader of [false, true]) {
+    const first = applyJtaPlayCommands(clip, undefined, source, [sameKey], loader);
+    first.clock.advance(125);
+    first.clock.advance(125);
+    const repeat = applyJtaPlayCommands(clip, first, source, [sameKey], loader);
+    assert.equal(repeat.clock.frame, loader ? 4 : 2);
+    assert.equal(first.clock.frame, 4, "preparing the next render does not mutate the mounted clock");
+    repeat.clock.advance(125);
+    const stopped = applyJtaPlayCommands(clip, repeat, source, [pause], loader);
+    assert.equal(stopped.clock.frame, loader ? 5 : 2);
+    assert.equal(stopped.playing, false);
+    const continued = applyJtaPlayCommands(clip, stopped, source, [resume], loader);
+    assert.equal(continued.clock, stopped.clock);
+    assert.equal(continued.playing, true);
+    const next = applyJtaPlayCommands(clip, continued, source, [{ frame: 6, playing: false }], loader);
+    assert.equal(next.clock.frame, 6);
+    assert.equal(next.playing, false);
+  }
+});
+
 test("None uses straight RGB through image fill and loader fit while stencils keep texture alpha", async () => {
   for (const plusLighter of [true, false]) {
     const view = skeletonPreview({ playing: true, bitmaps: new Map([[texture.path, hiddenRgbPng]]), plusLighter });
@@ -368,7 +476,7 @@ test("None uses straight RGB through image fill and loader fit while stencils ke
   }
 });
 
-test("MovieClip uses one clock for the original and straight RGB frame, including blank frames and Loader fill", async () => {
+function movieFixture(options = {}) {
   const shorts = (...values) => {
     const data = Buffer.alloc(values.length * 2);
     values.forEach((value, index) => data.writeInt16BE(value, index * 2));
@@ -381,14 +489,17 @@ test("MovieClip uses one clock for the original and straight RGB frame, includin
     shorts(0, -1, 4, 4, 2, 0), shorts(0, 3, 6, 4, 2, 0), shorts(0, 0, 0, 0, 0, -1),
     shorts(1), shorts(0, hiddenRgbPng.length), hiddenRgbPng,
   ]);
+  return skeletonPreview({ components: [movie], bitmaps: new Map([[movie.path, clip]]), ...options });
+}
+
+test("MovieClip uses one clock for the original and straight RGB frame, including blank frames and Loader fill", async () => {
   const frame = screenMatrix(1, 0, 0, 1, 0, 0);
-  const view = skeletonPreview({ playing: true, components: [movie], bitmaps: new Map([[movie.path, clip]]),
-    plusLighter: true, screenMatrix: () => frame });
+  const view = movieFixture({ playing: true, plusLighter: true, screenMatrix: () => frame });
   const xml = `<movieclip id="direct" src="film" size="24,20" blend="none"/>
     <loader id="fit" url="ui://fixture1film" xy="40,0" size="48,30" align="center" vAlign="middle"
       blend="none" fillMethod="hz" fillAmount="50" playing="false" frame="1"/>`;
   assert.deepEqual((await view.draw(xml)).diagnostics, []);
-  assert.deepEqual(view.requests, [movie.path]);
+  assert.deepEqual(view.requests, ["assets/Test/Film.jta"]);
   const nodes = [...descendants(view.mount)];
   const input = nodes.find(node => node.hasAttribute("data-fairy-blend-input"));
   const originals = [...descendants(input)].filter(node => node.tag === "image");
@@ -417,6 +528,122 @@ test("MovieClip uses one clock for the original and straight RGB frame, includin
   assert.ok(!normal.some(node => node.hasAttribute("data-fairy-blend-layer")));
   const loader = normal.filter(node => node.tag === "image").at(-1);
   assert.deepEqual(box(loader), [0, 0, 12, 10]);
+
+  const scrub = movieFixture();
+  const timeline = `<transition name="seek" frameRate="10">
+    <item time="0" type="Animation" target="direct" value="0,p"/>
+    <item time="2" type="Animation" target="direct" value="-,s"/>
+    <item time="0" type="Animation" target="fit" value="0,p"/>
+    <item time="2" type="Animation" target="fit" value="-,s"/>
+  </transition>`;
+  for (const [time, visible] of [[.1, "visible"], [.2, "hidden"], [.3, "hidden"], [.1, "visible"]]) {
+    const result = await scrub.draw(xml.replaceAll('blend="none"', 'blend="normal"'), { transition: { name: "seek", time } }, timeline);
+    assert.equal(result.committed, true);
+    assert.deepEqual([...descendants(scrub.mount)].filter(({ tag }) => tag === "image")
+      .map((image) => image.getAttribute("visibility")), [visible, visible]);
+    assert.equal(scrub.frames.length, 0);
+  }
+
+  const nested = `<transition name="outer" frameRate="10">
+    <item time="0" type="Transition" value="first,1"/>
+    <item time="1" type="Transition" value="later,1"/>
+  </transition>
+  <transition name="first" frameRate="10">
+    <item time="0" type="Animation" target="direct" value="0,p"/>
+    <item time="5" type="Visible" target="direct" value="true"/>
+  </transition>
+  <transition name="later" frameRate="10">
+    <item time="4" type="Animation" target="direct" value="2,s"/>
+  </transition>`;
+  await scrub.draw('<movieclip id="direct" src="film" size="24,20"/>', { transition: { name: "outer", time: .2 } }, nested);
+  assert.equal([...descendants(scrub.mount)].find(({ tag }) => tag === "image").getAttribute("visibility"), "hidden");
+  assert.equal(scrub.frames.length, 0);
+
+  const pause = nested.replace('<item time="5" type="Visible" target="direct" value="true"/>', "")
+    .replace('<item time="4" type="Animation" target="direct" value="2,s"/>', '<item time="0" type="Animation" target="direct" value="-,s"/>');
+  for (const [time, x] of [[.1, 10], [.2, 2], [.1, 10]]) {
+    await scrub.draw('<movieclip id="direct" src="film" size="24,20"/>', { transition: { name: "outer", time } }, pause);
+    assert.equal(measures([...descendants(scrub.mount)].find(({ tag }) => tag === "image"), ["x"])[0], x);
+    assert.equal(scrub.frames.length, 0);
+  }
+});
+
+test("a new Team view mount restores the presenter's MovieClip and Loader checkpoints", async () => {
+  const scene = () => movieFixture({ playing: true, screenMatrix: () => screenMatrix(1, 0, 0, 1, 0, 0) });
+  const epoch = 1_800_000_000_000;
+  const presenter = scene();
+  presenter.mount.ownerDocument.defaultView.performance.timeOrigin = epoch;
+  const xml = '<movieclip id="direct" src="film" size="24,20"/>' +
+    '<loader id="fit" url="ui://fixture1film" size="24,20"/>';
+  const transitions = `<transition name="auto" frameRate="10" autoPlay="true">
+    <item time="0" type="Animation" target="direct" value="0,p"/>
+    <item time="0" type="Animation" target="fit" value="0,p"/>
+    <item time="3" type="Animation" target="direct" value="-,s"/>
+    <item time="3" type="Animation" target="fit" value="-,s"/>
+    </transition>`;
+  const state = (view) => [...descendants(view.mount)].filter(({ tag }) => tag === "image")
+    .map((node) => node.getAttribute("visibility") === "hidden" ? ["hidden"] : ["visible", Number(node.getAttribute("x"))]);
+  const observation = () => JSON.parse(JSON.stringify(previewObservation(presenter.mount)));
+  const play = { playSession: "MovieClip", playTime: 0 };
+  await presenter.draw(xml, play, transitions);
+  const active = observation();
+  assert.equal(active.movies.length, 2);
+  assert.ok(active.movies.every(([, value]) => value.at === epoch));
+  presenter.time(100);
+  presenter.time(200);
+  assert.deepEqual(observation().movies, active.movies, "playing frames do not change the published checkpoint");
+
+  const joined = scene();
+  joined.mount.ownerDocument.defaultView.performance.timeOrigin = epoch + 250;
+  await joined.draw(xml, { ...play, observation: active }, transitions);
+  assert.deepEqual(state(joined), state(presenter), "a later join advances from the last shared checkpoint");
+  joined.time(50);
+  assert.deepEqual(state(joined).map(([visibility]) => visibility), ["visible", "visible"]);
+
+  const skewed = scene();
+  skewed.mount.ownerDocument.defaultView.performance.timeOrigin = epoch + 60_375 + 250;
+  await skewed.draw(xml, { ...play, observation: active, movieAge: (at) => epoch + 250 - at }, transitions);
+  assert.deepEqual(state(skewed), state(presenter), "the calibrated age overrides the skewed local clock");
+
+  await presenter.draw(xml, { ...play, playTime: .3 }, transitions);
+  const paused = observation();
+  assert.deepEqual(paused.movies.map(([, value]) => [value.frame, value.at]), [[0, undefined], [2, undefined]]);
+  const watcher = scene();
+  watcher.mount.ownerDocument.defaultView.performance.timeOrigin = epoch + 600;
+  await watcher.draw(xml, { ...play, observation: paused }, transitions);
+  assert.deepEqual(state(watcher), state(presenter));
+  assert.deepEqual(state(watcher).map(([visibility]) => visibility), ["visible", "hidden"]);
+  assert.equal(watcher.frames.length, 0);
+
+  const wrongResource = scene();
+  paused.movies[1][1].path = "assets/Test/Other.jta";
+  await wrongResource.draw(xml, { ...play, observation: paused }, transitions);
+  assert.deepEqual(state(wrongResource).map(([visibility]) => visibility), ["visible", "visible"]);
+
+  const stalled = scene();
+  stalled.mount.ownerDocument.defaultView.performance.timeOrigin = epoch;
+  let changes = 0;
+  await stalled.draw(xml, { ...play, onObservationChange() { changes++; } });
+  stalled.time(100);
+  assert.equal(changes, 0);
+  stalled.time(650);
+  assert.ok(previewObservation(stalled.mount).movies.every(([, value]) => value.at === epoch + 650));
+  assert.equal(changes, 2);
+  stalled.time(950);
+  assert.equal(changes, 2, "consecutive stalls coalesce");
+  stalled.time(1650);
+  assert.ok(previewObservation(stalled.mount).movies.every(([, value]) => value.at === epoch + 1650));
+  assert.equal(changes, 4);
+
+  const redrawn = scene();
+  let now = 0;
+  redrawn.mount.ownerDocument.defaultView.performance.now = () => now;
+  await redrawn.draw(xml, play);
+  now = 60;
+  await redrawn.draw(xml, play);
+  now = 100;
+  for (const callback of redrawn.frames.splice(0)) callback();
+  assert.deepEqual(state(redrawn), [["visible", 10], ["visible", 5]], "a redraw preserves the gap since the last movie tick");
 });
 
 test("Graph None keeps emitted zero-alpha fragments and sums overlapping native polygon strokes", async () => {
@@ -437,6 +664,8 @@ test("Graph None keeps emitted zero-alpha fragments and sums overlapping native 
   assert.ok(raw.every(node => node.style.isolation === "isolate" &&
     node.children.every(part => part.style.mixBlendMode === "plus-lighter" && part.getAttribute("shape-rendering") === "crispEdges")));
   assert.deepEqual(raw[0].children.map(node => node.getAttribute("fill")), Array(4).fill("rgba(64,33,32,1)"));
+  assert.equal(raw[1].children[0].getAttribute("d"), "M1 3L26 3L20 17ZM1 3L20 17L5 12Z");
+  assert.equal(raw[1].children[1].getAttribute("d"), "M1 4.5L1 1.5L26 1.5L26 4.5Z");
   assert.ok(nodes.some(node => node.tag === "path" && !input.contains(node) && node.getAttribute("fill") === "rgba(48,80,112,1)"));
   assert.ok(nodes.some(node => node.tag === "rect" && !input.contains(node) && node.getAttribute("fill") === "none"));
   assert.ok(nodes.some(node => node.tag === "path" && !input.contains(node) && node.getAttribute("fill") === "rgba(51,68,85,1)"));
@@ -1136,6 +1365,141 @@ test("Loader3D advances across redraws, stops a non-looping clip and wraps a loo
   }
 });
 
+test("Team view restores Loader3D poses across clock skew, redraws, pause and clip completion", async () => {
+  const epoch = 1_800_000_000_000;
+  const fixture = () => skeletonPreview({ playing: true, screenMatrix: () => screenMatrix(1, 0, 0, 1, 0, 0) });
+  const presenter = fixture();
+  let now = 0;
+  let changes = 0;
+  Object.assign(presenter.mount.ownerDocument.defaultView.performance, { timeOrigin: epoch, now: () => now });
+  const source = {
+    playSession: "loader3d",
+    onObservationChange() { changes++; },
+  };
+  const spineXml = '<loader3D id="spine" size="50,30" url="ui://fixture1spn" animation="move" loop="true"/>';
+  const dragonXml = '<loader3D id="dragon" size="50,30" url="ui://fixture1drg" animation="stand" loop="false"/>';
+  const scene = spineXml + dragonXml;
+  const paused = spineXml.replace('/>', ' playing="false" frame="25"/>') + dragonXml;
+  const observation = () => JSON.parse(JSON.stringify(previewObservation(presenter.mount)));
+  const pose = (view) => [...descendants(view.mount)].filter(({ tag }) => tag === "image")
+    .map((image) => Math.round(Number(image.getAttribute("transform").slice(7, -1).split(" ")[4]) * 1e6) / 1e6);
+  const tick = (at) => {
+    now = at;
+    for (const callback of presenter.frames.splice(0)) callback();
+  };
+  await presenter.draw(scene, source);
+  const initial = observation();
+  assert.deepEqual(initial.skeletons.map(([, { animation, time, at }]) => [animation, time, at]),
+    [["move", 0, epoch], ["stand", 0, epoch]]);
+  now = 200;
+  await presenter.draw(scene, source);
+  tick(500);
+  assert.deepEqual(pose(presenter), [11, 15]);
+  assert.deepEqual(observation().skeletons, initial.skeletons, "running poses keep stable checkpoints through redraws");
+  assert.equal(changes, 0);
+
+  const viewer = fixture();
+  viewer.mount.ownerDocument.defaultView.performance.timeOrigin = epoch + 60_375 + 500;
+  const skewed = { playSession: source.playSession, movieAge: (at) => epoch + 500 - at };
+  await viewer.draw(scene, { ...skewed, observation: initial });
+  assert.deepEqual(pose(viewer), pose(presenter));
+
+  const slowViewer = fixture();
+  let viewerNow = 0;
+  const document = slowViewer.mount.ownerDocument;
+  const createElementNS = document.createElementNS;
+  document.defaultView.performance.now = () => viewerNow;
+  document.createElementNS = (namespace, tag) => {
+    if (tag === "image") viewerNow = 80;
+    return createElementNS(namespace, tag);
+  };
+  await slowViewer.draw(spineXml, { ...skewed, observation: initial, movieAge: (at) => epoch + 500 + viewerNow - at });
+  viewerNow = 100;
+  for (const callback of slowViewer.frames.splice(0)) callback();
+  assert.deepEqual(pose(slowViewer), [14], "time spent building the follower mesh contributes to its first tick");
+
+  const oldViewer = fixture();
+  await oldViewer.draw(scene, { ...skewed, observation: { ...initial, skeletons: undefined } });
+  assert.deepEqual(pose(oldViewer), [-4, 0], "an older payload retains the authored starting pose");
+  const wrongSource = structuredClone(initial);
+  wrongSource.skeletons[0][1].path = "assets/Test/other.json";
+  const replaced = fixture();
+  await replaced.draw(scene, { ...skewed, observation: wrongSource });
+  assert.deepEqual(pose(replaced), [-4, 15]);
+
+  await presenter.draw(paused, source);
+  assert.deepEqual(observation().skeletons.map(([, { time, at }]) => [time, at]),
+    [[.25, undefined], [0, epoch]]);
+  tick(1000);
+  assert.deepEqual(pose(presenter), [3.5, 30]);
+  assert.equal(changes, 1, "the non-looping clip publishes its terminal pose once");
+  assert.deepEqual(observation().skeletons.map(([, { time, at }]) => [time, at]),
+    [[.25, undefined], [1, undefined]]);
+  const completed = fixture();
+  await completed.draw(paused, { ...skewed, observation: observation() });
+  assert.deepEqual(pose(completed), [3.5, 30]);
+  assert.equal(completed.frames.length, 0);
+
+  await presenter.draw(scene, source);
+  const resumed = observation();
+  assert.deepEqual(resumed.skeletons.map(([, { time, at }]) => [time, at]),
+    [[.25, epoch + 1000], [1, undefined]]);
+  tick(1250);
+  const resumedViewer = fixture();
+  await resumedViewer.draw(scene, { playSession: source.playSession, observation: resumed, movieAge: (at) => epoch + 1250 - at });
+  assert.deepEqual(pose(resumedViewer), [11, 30]);
+  assert.deepEqual(pose(resumedViewer), pose(presenter));
+});
+
+test("Loader3D timeline seeks use authored poses at the key and hold accumulated poses after a pause", async () => {
+  const view = skeletonPreview();
+  const xml = `<loader3D id="rig" size="50,30" url="ui://fixture1spn" animation="move" playing="false" frame="50"/>`;
+  const transition = `<transition name="seek" frameRate="10">
+    <item time="0" type="Animation" target="rig" value="50,s,move,-"/>
+    <item time="1" type="Animation" target="rig" value="-,p"/>
+    <item time="3" type="Animation" target="rig" value="-,s"/>
+    <item time="4" type="Animation" target="rig" value="-,s,,-"/>
+    <item time="5" type="Animation" target="rig" value="75,s,move,-"/>
+  </transition>`;
+  for (const [time, x] of [[0, 11], [.1, 11], [.2, -1], [.3, 2], [.4, 2], [.5, 18.5], [.2, -1], [.4, -1]]) {
+    const result = await view.draw(xml, { transition: { name: "seek", time } }, transition);
+    assert.deepEqual(result.diagnostics, []);
+    const image = [...descendants(view.mount)].find(({ tag }) => tag === "image");
+    assert.ok(Math.abs(Number(image.getAttribute("transform").slice(7, -1).split(" ")[4]) - x) < 1e-6);
+    assert.equal(view.frames.length, 0);
+  }
+});
+
+test("Spine timeline caps elapsed time at the clip end before sampling the loop boundary", async () => {
+  const view = skeletonPreview();
+  const transition = `<transition name="seek" frameRate="10">
+    <item time="0" type="Animation" target="rig" value="0,p"/>
+    <item time="15" type="Visible" target="rig" value="true"/>
+  </transition>`;
+  for (const [loop, time, x] of [[true, .9, 23], [true, 1, -4], [true, 1.3, -4], [false, 1.3, 26]]) {
+    await view.draw(`<loader3D id="rig" size="50,30" url="ui://fixture1spn" animation="move" loop="${loop}"/>`,
+      { transition: { name: "seek", time } }, transition);
+    const image = [...descendants(view.mount)].find(({ tag }) => tag === "image");
+    assert.ok(Math.abs(Number(image.getAttribute("transform").slice(7, -1).split(" ")[4]) - x) < 1e-6);
+  }
+});
+
+test("DragonBones Loader3D timeline retains authored frames through elapsed playing intervals", async () => {
+  const view = skeletonPreview();
+  const xml = '<loader3D id="rig" size="50,30" url="ui://fixture1drg" animation="stand" playing="false" frame="15"/>';
+  const transition = `<transition name="seek" frameRate="10">
+    <item time="0" type="Animation" target="rig" value="15,p"/>
+    <item time="4" type="Animation" target="rig" value="-,s"/>
+  </transition>`;
+  for (const time of [0, .2, .4, .1]) {
+    const result = await view.draw(xml, { transition: { name: "seek", time } }, transition);
+    assert.deepEqual(result.diagnostics, []);
+    const image = [...descendants(view.mount)].find(({ tag }) => tag === "image");
+    assert.ok(Math.abs(Number(image.getAttribute("transform").slice(7, -1).split(" ")[4]) - 15) < 1e-6);
+    assert.equal(view.frames.length, 0);
+  }
+});
+
 test("skeletal atlases resolve only registered textures and deforming quads keep both affine faces", async () => {
   for (const page of ["../rig.png", "other.png"]) {
     await assert.rejects(readSkeletonAsset(spine, (path) => skeletonFiles.get(path).replace("rig.png", page)), /skeleton atlas page/);
@@ -1147,6 +1511,108 @@ test("skeletal atlases resolve only registered textures and deforming quads keep
   const pixels = new Uint8ClampedArray([64, 18, 128, 128, 0, 0, 0, 0, 80, 31, 230, 255]);
   unpremultiplyAtlas(pixels);
   assert.deepEqual([...pixels], [128, 36, 255, 128, 0, 0, 0, 0, 80, 31, 230, 255]);
+});
+
+test("mesh coverage combines only for disjoint faces with a simple outline", () => {
+  const triangles = [0, 1, 2, 0, 2, 3];
+  const quad = [[0, 0], [8, 0], [11, 8], [0, 8]];
+  assert.equal(canCombineSkeletonPatches({ vertices: quad, triangles }), true);
+  assert.equal(canCombineSkeletonPatches({ vertices: quad.map(([x, y]) => [-x, y]), triangles }), true);
+  assert.equal(canCombineSkeletonPatches({ vertices: [...quad.slice(0, 3), [3, 1]], triangles }), false);
+  assert.equal(canCombineSkeletonPatches({ vertices: quad, triangles: [...triangles, 0, 1, 2] }), false);
+  const star = [[0, 0], ...Array.from({ length: 5 }, (_, index) => {
+    const angle = index * 4 * Math.PI / 5;
+    return [Math.cos(angle), Math.sin(angle)];
+  })];
+  assert.equal(canCombineSkeletonPatches({ vertices: star, triangles: [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5, 0, 5, 1] }), false);
+});
+
+test("Loader3D combines static mesh coverage without changing slot opacity, tint or blend", async () => {
+  const makeMesh = (vertices) => ({ type: "mesh", vertices, uvs: [0, 0, 1, 0, 1, 1, 0, 1], triangles: [0, 1, 2, 0, 2, 3] });
+  const mesh = skeletonAsset("spine", "coverage", "coverage.json", { attrs: spine.attrs, dependencies: spine.dependencies });
+  skeletonFiles.set(mesh.path, JSON.stringify({ skeleton: { spine: "4.2.22" }, bones: [{ name: "root" }], slots: [
+    { name: "flat", bone: "root", attachment: "box", color: "80ffff80", blend: "additive" },
+    { name: "folded", bone: "root", attachment: "box" },
+  ], skins: [{ name: "default", attachments: {
+    flat: { box: makeMesh([0, 0, 8, 0, 11, 8, 0, 8]) },
+    folded: { box: makeMesh([0, 0, 8, 0, 11, 8, 3, 1]) },
+  } }], animations: {
+    fold: { attachments: { default: { flat: { box: { deform: [{ time: 0 }, { time: .5, offset: 6, vertices: [3, -7] }] } } } } },
+    settle: { bones: { root: { translate: [{ time: 0, x: 0 }, { time: .5, x: 2 }] } } },
+    square: { attachments: { default: { flat: { box: { deform: [{ time: 0 }, { time: .5, offset: 4, vertices: [-3, 0] }] } } } } },
+  } }));
+  const { model } = await readSkeletonAsset(mesh, (path) => skeletonFiles.get(path));
+  const outlineFor = (mount, image) => {
+    const reference = image.getAttribute("clip-path");
+    return [...descendants(mount)].find((node) => "url(#" + node.id + ")" === reference).firstElementChild;
+  };
+  for (const plusLighter of [false, true]) {
+    const view = skeletonPreview({ components: [mesh], plusLighter });
+    const rig = '<loader3D id="rig" url="ui://fixture1coverage" size="20,32" animation="fold"';
+    const result = await view.draw(rig + ' playing="false"/>');
+    assert.deepEqual(result.diagnostics, []);
+    const actor = [...descendants(view.mount)].find((node) => node.hasAttribute("data-fairy-skeleton"));
+    const [flat, folded] = actor.firstElementChild.children;
+    assert.equal(flat.children.length, 2);
+    assert.equal(flat.style.mixBlendMode, "plus-lighter");
+    assert.equal(Number(flat.getAttribute("opacity")), 128 / 255);
+    assert.ok(flat.hasAttribute("filter"));
+    assert.equal(flat.style.isolation ?? "", plusLighter ? "isolate" : "");
+    assert.deepEqual(flat.children.map(({ style }) => style.mixBlendMode ?? ""), Array(2).fill(plusLighter ? "plus-lighter" : ""));
+    assert.equal(folded.children.length, 2);
+    assert.equal(folded.style.isolation ?? "", "");
+    assert.ok(folded.children.every(({ style }) => !style.mixBlendMode));
+    await view.draw(rig + '/>');
+    const moving = [...descendants(view.mount)].find((node) => node.hasAttribute("data-fairy-skeleton")).firstElementChild.children[0];
+    assert.equal(moving.style.isolation ?? "", "");
+    assert.ok(moving.children.every(({ style }) => !style.mixBlendMode));
+    const images = moving.children.map(({ firstElementChild }) => firstElementChild);
+    const outlines = images.map((image) => outlineFor(view.mount, image));
+    let outlineWrites = 0;
+    for (const outline of outlines) {
+      const set = outline.setAttribute.bind(outline);
+      outline.setAttribute = (name, value) => {
+        if (name === "points") outlineWrites++;
+        return set(name, value);
+      };
+    }
+    const before = images.map((image) => image.getAttribute("transform"));
+    view.mount.children[0].isConnected = true;
+    view.time(500);
+    assert.equal(outlineWrites, 0);
+    assert.notDeepEqual(images.map((image) => image.getAttribute("transform")), before);
+    const [ending] = model.sample({ animationName: "fold", time: .5 });
+    const patches = [...skeletonPatches(ending)];
+    for (const [index, image] of images.entries()) {
+      const [a, b, c, d, e, f] = image.getAttribute("transform").slice(7, -1).split(" ").map(Number);
+      for (const [vertex, point] of outlines[index].getAttribute("points").split(" ").entries()) {
+        const [u, v] = point.split(",").map(Number);
+        const [x, y] = patches[index].points[vertex];
+        assert.ok(Math.abs(a * u + c * v + e - x) < 1e-8);
+        assert.ok(Math.abs(b * u + d * v + f - y) < 1e-8);
+      }
+    }
+    assert.equal(moving.style.isolation ?? "", "");
+    assert.ok(moving.children.every(({ style }) => !style.mixBlendMode));
+    assert.equal(moving.style.mixBlendMode, "plus-lighter");
+    await view.draw(rig.replace('animation="fold"', 'animation="settle"') + '/>');
+    const settling = [...descendants(view.mount)].find((node) => node.hasAttribute("data-fairy-skeleton")).firstElementChild.children[0];
+    assert.ok(settling.children.every(({ style }) => !style.mixBlendMode));
+    view.mount.children[0].isConnected = true;
+    view.time(1000);
+    assert.equal(settling.style.isolation ?? "", plusLighter ? "isolate" : "");
+
+    await view.draw(rig.replace('animation="fold"', 'animation="square"') + '/>');
+    const squaring = [...descendants(view.mount)].find((node) => node.hasAttribute("data-fairy-skeleton")).firstElementChild.children[0];
+    const first = squaring.firstElementChild;
+    const clip = first.firstElementChild.getAttribute("clip-path");
+    assert.ok(clip);
+    view.mount.children[0].isConnected = true;
+    view.time(1500);
+    assert.equal(first.firstElementChild.getAttribute("clip-path"), null);
+    assert.equal(first.getAttribute("clip-path"), clip);
+    assert.equal(squaring.children[1].getAttribute("display"), "none");
+  }
 });
 
 test("the Editor's missing-size fallback differs from Unity and Loader3D gears honor native tuple lengths", async () => {
@@ -1586,6 +2052,22 @@ test("Play discards a detached Loader's controller state when its component URL 
   assert.equal(interactions.has(key), false);
   assert.equal(await frame("hidden", "first"), undefined);
   assert.deepEqual(await frame("shown", "first"), [["mode", "home"]]);
+});
+
+test("owner Text and Icon transitions update Label roles and leave generic component children alone", async () => {
+  const children = `<text id="caption" name="title" size="150,25" autoSize="none" text="Original"/>
+    <loader id="art" name="icon" xy="0,30" size="20,20" url="ui://fixture1paint"/>`;
+  const transition = `<transition name="content" frameRate="24">
+    <item time="0" type="Text" value="Updated"/>
+    <item time="0" type="Icon" value=""/>
+  </transition>`;
+  for (const [extension, expectedText, iconCount] of [['extention="Label"', "Updated", 0], ["", "Original", 1]]) {
+    const { draw, mount } = skeletonPreview();
+    assert.equal((await draw(children, { transition: { name: "content", time: 0 } }, transition, extension)).committed, true);
+    const nodes = [...descendants(mount)];
+    assert.ok(nodes.some(({ tag, textContent }) => tag === "tspan" && textContent === expectedText));
+    assert.equal(nodes.filter(({ tag }) => tag === "image").length, iconCount);
+  }
 });
 
 test("instance and list Text and Icon properties keep the Gear page active when assigned", async () => {

@@ -146,6 +146,7 @@ select, .field-input, .code-input { min-width: 0; border: 1px solid var(--border
 .component-list, .object-tree, .inspector { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
 .component-list, .object-tree { padding: 3px 6px 8px; }
 .tree-row { display: flex; align-items: center; min-width: 0; min-height: 30px; padding-left: calc(4px + 13px * var(--depth, 0)); border-radius: 5px; }
+.component-list .tree-row { content-visibility: auto; contain-intrinsic-block-size: auto 32px; }
 .tree-row:hover { background: var(--raised); }
 .tree-row.selected { background: var(--selection); box-shadow: inset 2px 0 var(--accent); }
 .row-main { min-width: 0; flex: 1; display: flex; align-items: center; gap: 6px; min-height: 30px; padding: 2px 4px; border: 0; background: transparent; border-radius: 5px; text-align: left; }
@@ -399,8 +400,12 @@ button.active-person:hover { background: var(--selection); }
 .inspector-checks-row { display: grid; grid-template-columns: minmax(65px, 1fr) minmax(0, 1.2fr); gap: 5px; align-items: center; }
 .inspector-checks-row > span { color: var(--muted); font-size: .83rem; }
 .field { display: grid; grid-template-columns: minmax(65px, 1fr) minmax(0, 1.2fr) auto; gap: 5px; align-items: center; font-size: .83rem; }
+.field.field-transition-axes { grid-template-columns: minmax(0, 1fr) auto; }
+.field-transition-axes > :is(.property-stack, .tuple-fields, .pivot-control) { grid-area: 2 / 1 / auto / -1; }
+.field-transition-axes > .button { grid-area: 1 / 2; }
 .field > label { color: var(--muted); overflow-wrap: anywhere; }
 .field input, .field select, .field textarea { width: 100%; font-size: .85rem; }
+.field .inspector-checks input[type="checkbox"] { width: auto; }
 .field textarea { min-height: 54px; resize: vertical; }
 .field input[type="number"] { appearance: textfield; }
 .field input[type="number"]::-webkit-inner-spin-button,

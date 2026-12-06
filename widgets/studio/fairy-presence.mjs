@@ -5,6 +5,7 @@ import { diffLiveScene, patchLiveScene } from "./fairy-live-scene.mjs";
 const interval = 120;
 const liveInterval = 50;
 const outgoingLimit = 20;
+const interactionBatchBytes = 6 * 1024;
 const dragSampleLimit = 32;
 const interactionRetryLifetime = 4000;
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
@@ -57,7 +58,7 @@ function artFrame(svg) {
     width: matrix.a * box.width, height: matrix.d * box.height };
 }
 
-export function installCanvasPresence({ viewport, scene, context, request, followedCanvas, onRevision, onLive, onInteraction }) {
+export function installCanvasPresence({ viewport, scene, context, request, followedCanvas, onRevision, onLive, onInteraction, onNoteChanges }) {
   const session = crypto.randomUUID();
   const layer = document.createElement("div");
   layer.className = "canvas-presence";
@@ -90,16 +91,23 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const { left, top } = viewport.getBoundingClientRect();
     return { left: left + viewport.clientLeft, top: top + viewport.clientTop, width: viewport.clientWidth, height: viewport.clientHeight };
   };
-  let scope = null, workspace = null, url, pointer, timer, pending, pendingWait, away;
-  let sequence = 0, lastRequest = -Infinity, retryAt = 0;
-  let presenceVersion;
+  let scope = null, workspace = null, url, pointer, timer, pending, pendingKind, away;
+  let sequence = 0, lastRequest = -Infinity, lastUpdateRequest = -Infinity, retryAt = 0;
+  let lastRequestWasWait = false;
+  let presenceVersion, confirmedLocation;
   let presenceGzip = false, gzipUnavailable = false;
-  let liveVersion = 0, publication, watched;
+  let liveVersion = 0, publication, liveSample, watched;
   let publicationBlocked = false;
   let acknowledgedVersion = 0, acknowledgedSceneVersion = 0, acknowledgedScene;
   let sharesSceneDelta = false;
+  let sharesMoviePlayback = false;
+  let sharesSkeletonPlayback = false;
+  let serverClock;
   let livePeers = [], participants = [];
+  let noteVersions = new Map();
+  let batchesInteractions = false;
   let pendingInteraction, interactionAck = 0, reliableInteractions = false, scopedPlaySessions = false, sharesTooltips = false;
+  let presenceStream, presenceStreamRetryAt = 0;
   const outgoing = [];
 
   function position(animate = false) {
@@ -113,7 +121,9 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const clip = followed ? followed.viewport.getBoundingClientRect() : canvasFrame();
     const frames = new Map();
     const project = (point, frame) => [frame.left + frame.width * point[0], frame.top + frame.height * point[1]];
-    for (const { marker, label, area, point, screen, target, moved, liveId, followedOnly } of cursors.values()) {
+    const positions = [];
+    for (const cursor of cursors.values()) {
+      const { area, point, screen, target, liveId, followedOnly } = cursor;
       if (!frames.has(area)) frames.set(area, area === "canvas" && followed ? artFrame(followed.svg) : regionFrame(area));
       const matchesFollowed = liveId === followed?.id;
       const visibleHere = !followedOnly || matchesFollowed;
@@ -130,17 +140,28 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       if (visibleHere && area !== "canvas" && (!coordinate || !within(coordinate, view)) && screen) {
         coordinate = project(screen, view).map((axis, index) => Math.min(axis, (index === 0 ? view.width : view.height) - 1));
       }
-      marker.hidden = !coordinate || !within(coordinate, view) || (area === "canvas" && !within(coordinate, clip));
-      if (marker.hidden) continue;
+      const visible = coordinate && within(coordinate, view) && (area !== "canvas" || within(coordinate, clip));
+      positions.push({ cursor, coordinate: visible ? coordinate : null });
+    }
+    for (const { cursor: { marker }, coordinate } of positions) marker.hidden = !coordinate;
+    // Read all label metrics together before updating styles for any cursor.
+    for (const placement of positions) {
+      if (!placement.coordinate) continue;
+      const { label } = placement.cursor;
+      placement.width = Math.min(200, label.scrollWidth);
+      placement.height = label.offsetHeight;
+    }
+    for (const { cursor: { marker, label, moved }, coordinate, width, height } of positions) {
+      if (!coordinate) continue;
       const [x, y] = coordinate;
       marker.toggleAttribute("data-moving", animate && moved);
       marker.style.transform = `translate(${x}px, ${y}px)`;
       const leftRoom = x - 18;
       const rightRoom = view.width - x - 17;
-      const left = rightRoom < Math.min(200, label.scrollWidth) && leftRoom > rightRoom;
+      const left = rightRoom < width && leftRoom > rightRoom;
       marker.toggleAttribute("data-left", left);
       label.style.maxWidth = clamp(left ? leftRoom : rightRoom, 0, 200) + "px";
-      marker.toggleAttribute("data-up", y + label.offsetHeight + 16 > view.height);
+      marker.toggleAttribute("data-up", y + height + 16 > view.height);
     }
   }
 
@@ -165,7 +186,10 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         cursors.set(id, cursor);
       }
       if (cursor.label.textContent !== name) cursor.label.textContent = name;
-      cursor.marker.style.setProperty("--peer-color", color);
+      if (cursor.color !== color) {
+        cursor.marker.style.setProperty("--peer-color", color);
+        cursor.color = color;
+      }
       const fallback = unitPair(screen) ? screen : undefined;
       const known = toolbarCursorArea(target?.key) === area || mirroredAreas.has(area) && validPanelCursorKey(target?.key);
       const control = known && unitPair(target.point) ? target : undefined;
@@ -187,27 +211,50 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     position(true);
   }
 
-  async function send(target, location, { keepalive = false, signal, live, watch, command, ack, since, active } = {}) {
+  async function send(target, location, { keepalive = false, signal, live, watch, command, ack, since, active, onSend } = {}) {
     const body = JSON.stringify({ session, sequence: ++sequence, ...(location ?? { point: null }), active, live, watch,
-      interaction: command?.action, interactionSequence: command?.id, interactionAck: ack, since });
+      interaction: command?.action, interactionBatch: command?.actions, interactionSequence: command?.id, interactionAck: ack, since });
+    const post = (body, headers) => {
+      onSend?.(performance.now());
+      return request(target, { method: "POST", body, keepalive, signal, headers });
+    };
     if ((live?.scene || live?.delta) && presenceGzip && !gzipUnavailable && body.length >= 4096 && typeof CompressionStream === "function") {
       const compressed = await new Response(new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"))).blob().catch(() => null);
       if (compressed && compressed.size < body.length) {
         try {
-          return await request(target, { method: "POST", body: compressed, signal,
-            headers: { "Content-Type": "application/json", "Content-Encoding": "gzip" } });
+          return await post(compressed, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
         } catch (error) {
           if (error?.status !== 415) throw error;
           gzipUnavailable = true;
         }
       }
     }
-    return request(target, { method: "POST", body, keepalive, signal });
+    return post(body);
+  }
+
+  function calibrateClock(timestamps, sent) {
+    if (!Array.isArray(timestamps) || timestamps.length !== 3 || !timestamps.every(Number.isFinite) ||
+        !Number.isFinite(performance.timeOrigin) || !Number.isFinite(sent)) return;
+    const [origin, entered, leaving] = timestamps;
+    const received = performance.now();
+    // The server's processing time includes the long poll wait.
+    const roundTrip = received - sent - (leaving - entered);
+    if (entered < 0 || leaving < entered || roundTrip < -2) return;
+    if (serverClock?.origin === origin && serverClock.roundTrip < roundTrip && received - serverClock.received < 30_000) return;
+    const offset = entered - sent + (leaving - entered - (received - sent)) / 2 - performance.timeOrigin;
+    serverClock = { origin, offset, roundTrip: Math.max(0, roundTrip), received };
+  }
+
+  function movieAge(at, clock) {
+    if (!finitePair(clock)) return undefined;
+    if (clock[0] !== serverClock?.origin) return 0;
+    return performance.timeOrigin - at + performance.now() + (serverClock.offset - clock[1]);
   }
 
   function coordinates() {
+    if (!pointer) return null;
     const view = appFrame();
-    if (!pointer || !within(pointer.position, view)) return null;
+    if (!within(pointer.position, view)) return null;
     const [x, y] = pointer.position;
     // Pointer capture can retarget moves to the canvas while the pointer is over a panel.
     const target = document.elementFromPoint(x, y) ?? pointer.target;
@@ -235,18 +282,21 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         ? { key: anchor.key, point: normalize(bounds) } : undefined };
   }
 
-  function schedule(delay = 0, changed = false) {
+  function schedule(delay = 0, change) {
     if (!url) return;
     if (pending) {
-      // A held poll has no unconfirmed edits or Play commands. Send locally generated work without waiting for it.
-      if (!changed || !pendingWait) return;
+      // Cursor samples must leave each other time to complete. Scene updates and Play commands take priority.
+      if (!change || pendingKind === "update" || pendingKind === "cursor" && change === "pointer") return;
       pending.abort();
       pending = undefined;
-      pendingWait = false;
+      pendingKind = undefined;
     }
     clearTimeout(timer);
     const now = performance.now();
-    timer = setTimeout(sync, Math.max(delay, lastRequest + (presenceVersion === undefined ? interval : liveInterval) - now, retryAt - now));
+    // Replacing an idle poll should not spend the next scene or interaction's send interval.
+    const workQueued = liveSample || publication && publication.version !== acknowledgedVersion || outgoing.length || pendingInteraction?.expires > now;
+    const last = lastRequestWasWait && workQueued ? lastUpdateRequest : lastRequest;
+    timer = setTimeout(sync, Math.max(delay, last + (presenceVersion === undefined ? interval : liveInterval) - now, retryAt - now));
   }
 
   function resetAcknowledgment() {
@@ -262,13 +312,27 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   function publishLive(nextScene, dirty = false, tooltip = null) {
     if ((context() || null) !== scope) refresh();
     if (!scope || publicationBlocked) return;
+    liveSample = undefined;
+    if (updateLive(nextScene, dirty, tooltip)) schedule(0, "update");
+  }
+
+  function queueLiveSample(read) {
+    if (read === liveSample) return;
+    if ((context() || null) !== scope) refresh();
+    if (!scope || publicationBlocked) return;
+    liveSample = read;
+    schedule(0, "update");
+  }
+
+  function updateLive(nextScene, dirty = false, tooltip = null) {
     const next = nextScene ?? null;
     const previous = publication?.scene ?? null;
     const changedDirty = Boolean(next && dirty);
     if (next === previous && changedDirty === Boolean(publication?.dirty) && tooltip === (publication?.tooltip ?? null)) return;
+    if (!next && !watched) stopPresenceStream();
     publication = { version: ++liveVersion, dirty: changedDirty, scene: next,
       gesture: next === previous ? publication?.gesture ?? null : null, tooltip };
-    schedule(0, true);
+    return true;
   }
 
   function publishGesture(nextGesture) {
@@ -277,80 +341,213 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const gesture = nextGesture ?? null;
     if (gesture === publication.gesture || JSON.stringify(gesture) === JSON.stringify(publication.gesture)) return;
     publication = { ...publication, version: ++liveVersion, gesture };
-    schedule(0, true);
+    schedule(0, "update");
   }
 
   function watchLive(id) {
     if ((context() || null) !== scope) refresh();
     const next = scope && typeof id === "string" && id ? id : null;
     if ((watched?.id ?? null) === next) return;
+    stopPresenceStream();
     outgoing.length = 0;
     pendingInteraction = undefined;
     watched = next ? { id: next, version: 0 } : undefined;
     notifyLive(null);
-    schedule(0, true);
+    schedule(0, "update");
   }
 
   function interact(id, action) {
     if (!url || watched?.id !== id || !enqueueCanvasInteraction(outgoing, action)) return false;
-    schedule(0, true);
+    schedule(0, "update");
     return true;
   }
 
-  function receiveLive(descriptors, view, watch, roster) {
+  function watchSnapshot(watch) {
+    return watch?.needsScene ? { version: watch.version } : watch && { version: watch.version, sceneVersion: watch.sceneVersion, scene: watch.scene };
+  }
+
+  function expandWatchFrame(view, base) {
+    let scene = view.scene;
+    if (!scene && base?.scene && base.sceneVersion !== undefined) {
+      if (view.sceneVersion === base.sceneVersion) scene = base.scene;
+      else if (view.delta?.base === base.sceneVersion) scene = patchLiveScene(base.scene, view.delta.changes);
+    }
+    return scene && { ...view, scene };
+  }
+
+  function acceptWatchFrame(watch, frame) {
+    watch.version = frame?.version ?? 0;
+    watch.sceneVersion = frame?.sceneVersion;
+    watch.scene = frame?.scene;
+    watch.needsScene = false;
+    return frame;
+  }
+
+  function receiveLive(descriptors, view, watch, roster, base, version) {
+    const stale = watched && Number.isSafeInteger(version) && version < (watched.snapshotVersion ?? 0);
+    const keptPeer = stale && livePeers.find(peer => peer?.id === watched.id);
     livePeers = Array.isArray(descriptors) ? descriptors : [];
     participants = Array.isArray(roster) ? roster : [];
+    if (stale) {
+      livePeers = livePeers.filter(peer => peer?.id !== watched.id);
+      if (keptPeer) livePeers.push(keptPeer);
+    }
     let accepted;
-    if (watch && watched === watch) {
-      const available = livePeers.some((peer) => peer?.id === watch.id);
+    if (!stale && watch && watched === watch) {
+      if (Number.isSafeInteger(version)) watch.snapshotVersion = version;
+      const available = livePeers.some(peer => peer?.id === watch.id);
       if (available && view?.id === watch.id && Number.isSafeInteger(view.version) && view.version > watch.version) {
-        let scene = view.scene;
-        if (!scene && watch.scene && watch.sceneVersion !== undefined) {
-          if (view.sceneVersion === watch.sceneVersion) scene = watch.scene;
-          else if (view.delta?.base === watch.sceneVersion) scene = patchLiveScene(watch.scene, view.delta.changes);
-        }
-        if (scene) {
-          watch.version = view.version;
-          watch.sceneVersion = view.sceneVersion;
-          watch.scene = scene;
-          accepted = { ...view, scene };
-        } else {
-          watch.sceneVersion = undefined;
-          watch.scene = undefined;
+        const frame = expandWatchFrame(view, base);
+        if (frame) accepted = acceptWatchFrame(watch, frame);
+        else {
+          watch.needsScene = true;
           presenceVersion = undefined;
         }
       } else if (watch.version && (view === null || !available)) {
-        watch.version = 0;
-        watch.sceneVersion = undefined;
-        watch.scene = undefined;
-        accepted = null;
+        accepted = acceptWatchFrame(watch, null);
       }
     }
     notifyLive(accepted);
   }
 
+  function receiveStreamView(watch, base, view, version) {
+    if (watched !== watch || !Number.isSafeInteger(version)) return;
+    if (view !== null && (view?.id !== watch.id || !Number.isSafeInteger(view.version))) return;
+    const frame = view === null ? null : expandWatchFrame(view, base);
+    if (frame === undefined) throw new Error("Live scene stream lost its base");
+    // The stream chain must advance even when a newer POST snapshot is already visible.
+    base.scene = frame?.scene;
+    base.sceneVersion = frame?.sceneVersion;
+    if (version < (watch.snapshotVersion ?? 0) || frame && frame.version <= watch.version) return;
+    watch.snapshotVersion = version;
+    livePeers = livePeers.filter(peer => peer?.id !== watch.id);
+    if (frame) {
+      const { id, name, color, path, revision, version, dirty } = frame;
+      livePeers.push({ id, name, color, path, revision, version, dirty });
+    }
+    notifyLive(acceptWatchFrame(watch, frame));
+  }
+
+  function receiveNoteVersions(versions) {
+    if (!Array.isArray(versions)) return;
+    const next = new Map(versions.filter((entry) => Array.isArray(entry) && typeof entry[0] === "string" &&
+      Number.isSafeInteger(entry[1]) && entry[1] >= 0));
+    const changed = [...next].filter(([path, version]) => version !== (noteVersions.get(path) ?? 0)).map(([path]) => path);
+    noteVersions = next;
+    if (changed.length) onNoteChanges?.(changed);
+  }
+
+  function receiveInteractions(interactions, version) {
+    if (!Array.isArray(interactions) || version !== undefined && !(version > interactionAck)) return;
+    for (const action of interactions) onInteraction?.(action);
+    if (Number.isSafeInteger(version)) interactionAck = version;
+  }
+
+  function stopPresenceStream() {
+    presenceStream?.abort();
+    presenceStream = undefined;
+    presenceStreamRetryAt = 0;
+  }
+
+  async function openPresenceStream(target, watch) {
+    if (presenceStream || performance.now() < presenceStreamRetryAt || typeof TextDecoderStream !== "function") return;
+    const controller = new AbortController();
+    presenceStream = controller;
+    try {
+      const separator = target.includes("?") ? "&" : "?";
+      const params = new URLSearchParams({ session });
+      const base = watchSnapshot(watch);
+      if (watch) {
+        params.set("watch", watch.id);
+        params.set("version", base.version);
+        if (base.sceneVersion !== undefined) params.set("sceneVersion", base.sceneVersion);
+      }
+      const response = await request(target + separator + params, { signal: controller.signal });
+      if (!response.headers.get("Content-Type")?.startsWith("application/x-ndjson") || !response.body) return;
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffered = "";
+      while (presenceStream === controller) {
+        const { done, value } = await reader.read();
+        if (presenceStream !== controller || (context() || null) !== scope || done) break;
+        buffered += value;
+        let newline;
+        while ((newline = buffered.indexOf("\n")) !== -1 && presenceStream === controller) {
+          const line = buffered.slice(0, newline);
+          buffered = buffered.slice(newline + 1);
+          if (!line) continue;
+          const { interactions, interactionVersion, liveView, presenceVersion } = JSON.parse(line);
+          if (watch) receiveStreamView(watch, base, liveView, presenceVersion);
+          else if (Number.isSafeInteger(interactionVersion)) {
+            receiveInteractions(interactions, interactionVersion);
+            schedule();
+          }
+        }
+      }
+    } catch {
+      // POST continues to recover live state and unacknowledged commands after an interrupted stream.
+    } finally {
+      controller.abort();
+      if (presenceStream === controller) {
+        presenceStream = undefined;
+        presenceStreamRetryAt = performance.now() + 2000;
+      }
+    }
+  }
+
   async function sync() {
     if (!url || pending) return;
     if ((context() || null) !== scope) { refresh(); return; }
+    if (liveSample) {
+      const read = liveSample;
+      liveSample = undefined;
+      try {
+        const snapshot = read();
+        if (snapshot) updateLive(...snapshot);
+      } catch (error) {
+        globalThis.reportError?.(error);
+      }
+    }
     const target = url;
     const location = coordinates();
+    const locationKey = JSON.stringify(location);
     const update = publication?.version !== acknowledgedVersion ? publication : undefined;
     let scene = update?.scene !== acknowledgedScene ? update?.scene : undefined;
     if (scene?.options.playSession && !scopedPlaySessions) {
       scene = { ...scene, options: { ...scene.options, playSession: undefined } };
     }
+    const observed = update?.scene?.options.observation;
+    if (scene && (observed?.movies && !sharesMoviePlayback || observed?.skeletons && !sharesSkeletonPlayback)) {
+      const observation = { ...observed };
+      if (!sharesMoviePlayback) delete observation.movies;
+      if (!sharesSkeletonPlayback) delete observation.skeletons;
+      scene = { ...scene, options: { ...scene.options, observation } };
+    }
     const changes = scene && sharesSceneDelta && acknowledgedScene && diffLiveScene(acknowledgedScene, scene);
     const delta = changes && Object.keys(changes).length ? { base: acknowledgedSceneVersion, changes } : undefined;
     const live = update && (update.scene ? { version: update.version, dirty: update.dirty,
       ...(delta ? { delta } : { scene }), gesture: update.gesture,
+      ...(serverClock && (sharesMoviePlayback && observed?.movies?.length || sharesSkeletonPlayback && observed?.skeletons?.length) &&
+        { movieClock: [serverClock.origin, serverClock.offset] }),
       ...(sharesTooltips && { tooltip: update.tooltip }) } : null);
     const watch = watched;
-    const acceptsSceneDelta = sharesSceneDelta && watch?.sceneVersion !== undefined;
+    const watchBase = watchSnapshot(watch);
+    const acceptsSceneDelta = sharesSceneDelta && watchBase?.sceneVersion !== undefined;
     const now = performance.now();
     if (pendingInteraction?.expires <= now) pendingInteraction = undefined;
     if (watch && outgoing.length && !pendingInteraction) {
-      pendingInteraction = { action: outgoing.shift(), id: reliableInteractions ? ++sequence : undefined,
-        expires: now + interactionRetryLifetime };
+      const actions = [outgoing.shift()];
+      if (reliableInteractions && batchesInteractions) {
+        const encoder = new TextEncoder();
+        let bytes = encoder.encode(JSON.stringify(actions)).length;
+        while (outgoing.length && actions.length < outgoingLimit) {
+          const nextBytes = encoder.encode(JSON.stringify(outgoing[0])).length + 1;
+          if (bytes + nextBytes > interactionBatchBytes) break;
+          bytes += nextBytes;
+          actions.push(outgoing.shift());
+        }
+      }
+      pendingInteraction = { ...(actions.length > 1 ? { actions } : { action: actions[0] }),
+        id: reliableInteractions ? ++sequence : undefined, expires: now + interactionRetryLifetime };
     }
     const command = watch && pendingInteraction;
     let publicationDenied = false;
@@ -358,23 +555,34 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const timeout = command?.id === undefined ? 3000 : Math.min(3000, Math.ceil(command.expires - now));
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]);
     pending = controller;
-    const since = live === undefined && !command ? presenceVersion : undefined;
-    pendingWait = since !== undefined;
+    const cursorOnly = live === undefined && !command && presenceVersion !== undefined;
+    const since = cursorOnly && locationKey === confirmedLocation ? presenceVersion : undefined;
+    pendingKind = since !== undefined ? "wait" : cursorOnly ? "cursor" : "update";
     lastRequest = now;
+    lastRequestWasWait = since !== undefined;
+    if (live !== undefined || command) lastUpdateRequest = now;
     try {
-      const { peers, revision, livePeers: descriptors, participants: roster, liveView, publishedVersion, interactions,
-        interactionSequence, interactionVersion, interactionReliable, playSessionScoped, tooltipPresence,
-        presenceVersion: receivedPresenceVersion, presenceGzip: acceptsPublicationGzip, presenceSceneDelta } =
+      let sent;
+      const { peers, revision, livePeers: descriptors, participants: roster, liveView, publishedVersion, interactions, noteVersions: notes,
+        interactionSequence, interactionVersion, interactionReliable, interactionBatch, interactionStream: streamsInteractions, playSessionScoped, tooltipPresence,
+        presenceVersion: receivedPresenceVersion, presenceGzip: acceptsPublicationGzip, presenceSceneDelta, presenceSceneStream,
+        moviePlaybackPresence, skeletonPlaybackPresence, presenceClock } =
         await (await send(target, location, { signal, live,
-          watch: watch && { id: watch.id, version: watch.version, sceneVersion: watch.sceneVersion, delta: acceptsSceneDelta || undefined },
-          command, ack: interactionAck, since })).json();
+          watch: watch && { id: watch.id, version: watchBase.version, sceneVersion: watchBase.sceneVersion, delta: acceptsSceneDelta || undefined },
+          command, ack: interactionAck, since, onSend: (at) => { sent = at; } })).json();
       if (pending === controller) {
         if ((context() || null) !== scope) { refresh(); return; }
-        pendingWait = false;
+        pendingKind = "update";
+        confirmedLocation = locationKey;
+        if (watched && receivedPresenceVersion < presenceVersion) {
+          watched.snapshotVersion = undefined;
+          stopPresenceStream();
+        }
         presenceVersion = Number.isSafeInteger(receivedPresenceVersion) ? receivedPresenceVersion : undefined;
         presenceGzip = acceptsPublicationGzip === true;
         sharesSceneDelta = presenceSceneDelta === true;
         reliableInteractions = interactionReliable === true;
+        batchesInteractions = interactionBatch === true;
         if (command && pendingInteraction === command && (!reliableInteractions || interactionSequence === command.id)) pendingInteraction = undefined;
         if (update && (!sharesSceneDelta || !update.scene || publishedVersion === update.version)) {
           acknowledgedVersion = update.version;
@@ -385,21 +593,33 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         const scoped = playSessionScoped === true;
         const scopeChanged = scoped !== scopedPlaySessions;
         const tooltipSupportChanged = sharesTooltips !== (tooltipPresence === true);
+        const movieSupportChanged = sharesMoviePlayback !== (moviePlaybackPresence === true);
+        const skeletonSupportChanged = sharesSkeletonPlayback !== (skeletonPlaybackPresence === true);
+        const oldClock = serverClock?.origin;
+        calibrateClock(presenceClock, sent);
+        const movieClockChanged = oldClock !== serverClock?.origin;
         scopedPlaySessions = scoped;
         sharesTooltips = tooltipPresence === true;
+        sharesMoviePlayback = moviePlaybackPresence === true;
+        sharesSkeletonPlayback = skeletonPlaybackPresence === true;
+        const pendingObservation = publication?.scene?.options.observation;
         if (publication?.scene && (publishedVersion === 0 || sharesSceneDelta && update?.scene && publishedVersion !== update.version ||
             scopeChanged && publication.scene.options.playSession ||
-            tooltipSupportChanged && publication.tooltip)) {
+            tooltipSupportChanged && publication.tooltip ||
+            (movieSupportChanged || movieClockChanged && sharesMoviePlayback) && pendingObservation?.movies ||
+            (skeletonSupportChanged || movieClockChanged && sharesSkeletonPlayback) && pendingObservation?.skeletons)) {
           resetAcknowledgment();
           if (Number.isSafeInteger(publishedVersion)) liveVersion = Math.max(liveVersion, publishedVersion);
           publication = { ...publication, version: ++liveVersion };
         }
         retryAt = 0;
         paint(Array.isArray(peers) ? peers : []);
-        receiveLive(descriptors, liveView, watch, roster);
-        if (Array.isArray(interactions) && (interactionVersion === undefined || interactionVersion > interactionAck)) {
-          for (const action of interactions) onInteraction?.(action);
-          if (Number.isSafeInteger(interactionVersion)) interactionAck = interactionVersion;
+        receiveLive(descriptors, liveView, watch, roster, watchBase, presenceVersion);
+        receiveNoteVersions(notes);
+        receiveInteractions(interactions, interactionVersion);
+        if (pending === controller && watched === watch &&
+            (watch ? presenceSceneStream === true : publishedVersion && publication?.scene && streamsInteractions === true)) {
+          void openPresenceStream(target, watch);
         }
         if (pending === controller && Number.isSafeInteger(revision) && revision > 0) onRevision?.(revision);
       }
@@ -408,6 +628,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         publicationDenied = error?.status === 403 && Boolean(live);
         if (publicationDenied) {
           publicationBlocked = true;
+          liveSample = undefined;
           publication = acknowledgedScene ? { version: ++liveVersion, scene: null } : undefined;
         }
         resetAcknowledgment();
@@ -416,7 +637,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         if (rejectedDelta) {
           sharesSceneDelta = false;
           presenceVersion = undefined;
-          if (watch) watch.sceneVersion = undefined;
+          if (watch) watch.needsScene = true;
         }
         const retryable = !error?.status || error.status >= 500 || [408, 429].includes(error.status);
         if (command && pendingInteraction === command &&
@@ -430,8 +651,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     } finally {
       if (pending === controller) {
         pending = undefined;
-        pendingWait = false;
-        const livePending = publication && publication.version !== acknowledgedVersion;
+        pendingKind = undefined;
+        const livePending = liveSample || publication && publication.version !== acknowledgedVersion;
         const idle = !location && !pointer && !cursors.size && !watched && !outgoing.length && !livePending && !publicationDenied;
         schedule(idle && presenceVersion === undefined ? 600 : 0);
       }
@@ -445,12 +666,17 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const nextWorkspace = nextScope?.split("?", 1)[0] ?? workspace;
     const changedWorkspace = workspace !== nextWorkspace;
     if (url === next && !changedScope) { position(); return; }
+    stopPresenceStream();
     pending?.abort();
     pending = undefined;
-    pendingWait = false;
+    pendingKind = undefined;
     presenceVersion = undefined;
+    confirmedLocation = undefined;
     presenceGzip = false;
     sharesSceneDelta = false;
+    sharesMoviePlayback = false;
+    sharesSkeletonPlayback = false;
+    serverClock = undefined;
     outgoing.length = 0;
     pendingInteraction = undefined;
     if (url && (!next || changedWorkspace)) void send(url, null, { keepalive: true, live: null, active: false }).catch(() => {});
@@ -459,38 +685,42 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     workspace = nextWorkspace;
     if (changedScope) {
       publication = undefined;
+      liveSample = undefined;
       publicationBlocked = false;
     } else if (!url) {
       if (publication?.scene) publication = { ...publication, version: ++liveVersion, gesture: null, tooltip: null };
     }
     resetAcknowledgment();
     pointer = null;
-    lastRequest = -Infinity;
+    lastRequest = lastUpdateRequest = -Infinity;
+    lastRequestWasWait = false;
     retryAt = 0;
     clearTimeout(timer);
     paint([]);
     if (changedWorkspace || !nextScope) {
       reliableInteractions = false;
+      batchesInteractions = false;
       scopedPlaySessions = false;
       sharesTooltips = false;
       watched = undefined;
       livePeers = [];
       participants = [];
+      noteVersions.clear();
       notifyLive(null);
-    }
+    } else if (watched) watched.snapshotVersion = undefined;
     schedule();
   }
 
   function stopPointer() {
     if (!pointer) return;
     pointer = null;
-    schedule(0, true);
+    schedule(0, "pointer");
   }
 
   document.addEventListener("pointermove", (event) => {
     if (!url || event.pointerType === "touch" || event.isPrimary === false) return;
     pointer = { id: event.pointerId, position: [event.clientX, event.clientY], target: event.target };
-    schedule(0, true);
+    schedule(0, "pointer");
   }, { capture: true, passive: true });
   const leave = (event) => { if (pointer?.id === event.pointerId) stopPointer(); };
   app.addEventListener("pointerleave", leave);
@@ -505,5 +735,5 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   window.addEventListener("blur", stopPointer);
   window.addEventListener("pagehide", () => { away = true; refresh(); });
   window.addEventListener("pageshow", () => { away = false; refresh(); });
-  return { refresh, position, publishLive, publishGesture, watchLive, interact };
+  return { refresh, position, publishLive, queueLiveSample, publishGesture, watchLive, interact, movieAge };
 }

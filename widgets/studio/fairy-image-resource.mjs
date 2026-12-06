@@ -96,11 +96,13 @@ export function visibleAlphaBounds(pixels, width, height) {
 }
 
 function adjustedSlice(grid, [left, top, width, height]) {
+  if (!grid[2] && !grid[3]) return [0, 0, 0, 0];
   const x = Math.max(0, grid[0] - left);
   const y = Math.max(0, grid[1] - top);
   const right = Math.min(width, grid[0] + grid[2] - left);
   const bottom = Math.min(height, grid[1] + grid[3] - top);
-  return right > x && bottom > y ? [x, y, right - x, bottom - y] : null;
+  return (grid[2] ? right > x : right === x) && (grid[3] ? bottom > y : bottom === y)
+    ? [x, y, right - x, bottom - y] : null;
 }
 
 export async function openImageResource({ resource, assetUrl, workspaceId, revision, readOnly = false, request = fetchResource, onSaved }) {
@@ -183,7 +185,7 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     }
     update();
   });
-  const sliceFields = ["X", "Y", "W", "H"].map((label, index) => numericalInput(t("Dilim ", "Slice ") + label, index < 2 ? 0 : 1, 16384));
+  const sliceFields = ["X", "Y", "W", "H"].map((label) => numericalInput(t("Dilim ", "Slice ") + label, 0, 16384));
   const sliceValues = element("div", "fairy-image-slices");
   for (const [index, item] of sliceFields.entries()) {
     const field = element("label");
@@ -301,8 +303,8 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     if (!Number.isFinite(coordinate)) return;
     const limit = axis === 0 ? image.width : image.height;
     const next = bounds.slice();
-    next[edge] = edge < 2 ? Math.max(0, Math.min(bounds[edge + 2] - 1, coordinate))
-      : Math.max(bounds[edge - 2] + 1, Math.min(limit, coordinate));
+    next[edge] = edge < 2 ? Math.max(0, Math.min(bounds[edge + 2], coordinate))
+      : Math.max(bounds[edge - 2], Math.min(limit, coordinate));
     setSliceFields([next[0], next[1], next[2] - next[0], next[3] - next[1]]);
     update();
   });
@@ -343,7 +345,7 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
     image.node.style.imageRendering = smoothing.checked ? "auto" : "pixelated";
     const [x, y, w, h] = sliceGrid();
     const shown = scale() === "9grid" && [x, y, w, h].every(Number.isInteger) &&
-      x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= image.width && y + h <= image.height;
+      x >= 0 && y >= 0 && w >= 0 && h >= 0 && x + w <= image.width && y + h <= image.height;
     guides.hidden = !shown;
     if (shown) {
       guideLines[0].style.left = (x / image.width * 100) + "%";

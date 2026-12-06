@@ -345,7 +345,9 @@ export function fieldChoices(node, attribute, { controllers = [], parent, target
   }
   if (tag === "action" && attribute === "transition") return transitions;
   if (attribute === "objectId" && tag === "action") return [["", t("Sahip bileşen", "Owner component")], ...targets];
-  if (attribute === "target" && (tag === "relation" || transitionItem)) return [["", t("Sahip bileşen", "Owner component")], ...targets];
+  if (attribute === "target" && (tag === "relation" || transitionItem)) {
+    return transitionItem && attrs.type === "Animation" ? targets : [["", t("Sahip bileşen", "Owner component")], ...targets];
+  }
   if (attribute === "fillOrigin") {
     const method = fillMethodForFields(attrs.fillMethod);
     if (method === "hz") return [["0", t("Sol", "Left")], ["1", t("Sağ", "Right")]];

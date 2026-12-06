@@ -5,10 +5,11 @@ import { runInNewContext } from "node:vm";
 import { applyXmlOperations, parseXml } from "../lib/fairy-project.mjs";
 import { controllerPatch } from "../widgets/studio/fairy-controller-data.mjs";
 import { colorFields, fieldChoices, fieldLabels, geometrySourceValue, graphInspectorFields, imageBrightnessColor, imageBrightnessValue,
-  imageFillFieldEnabled, imageFillFields, imageFlipAxis, listLayoutFields, listPropertyFields, nativeExtensionDefault, nativeNumberLimits,
+  imageFillFieldEnabled, imageFillFields, imageFlipAxis, initialRangeValues, listLayoutFields, listPropertyFields, nativeExtensionDefault, nativeNumberLimits,
   numericField, numericLiteral, sourceChoices, textInputFields, textLayoutFields, textSourceFlags, textStyleFields,
   treeSettingsFields, tupleFields } from "../widgets/studio/fairy-fields.mjs";
 import { readListItems, showListItemDraft } from "../widgets/studio/fairy-list-items.mjs";
+import { arrangementEdits, resizeAnchorDelta } from "../widgets/studio/fairy-positions.mjs";
 import { controllerState, groupFlag, numericResizeEdits, roundToEven } from "../widgets/studio/fairy-preview.mjs";
 import { scrollMotionOptions } from "../widgets/studio/fairy-scroll.mjs";
 import { isSkeletonLoader, skeletonSourceDimensions, skeletonSourceFormat } from "../widgets/studio/fairy-skeleton.mjs";
@@ -22,6 +23,7 @@ const drawCode = [
   section("const child = (node, name)", "function prepareSet("),
   section("function selectControllerPage(", "function canvasLayoutOptions("),
   section("function liveXml(", "function hasLiveChanges("),
+  section("function updateSafeAreaMeasure(", "function refreshSafeAreaPreview("),
   section("async function drawPreview(", "function updateWarnings("),
 ].join("\n");
 
@@ -79,6 +81,26 @@ test("opening retries an unavailable preload without caching a failed request", 
   assert.equal(requests[0], requests[1] + "&dependencies=direct");
 });
 
+test("opening a saved tab reuses its revision metadata and retries failed reads", async () => {
+  const path = ".objs/metas/test/main.info";
+  const calls = [];
+  const editor = { editorMetadataCache: new Map(), apiPath: (_route, { rev }) => rev, json: async rev => {
+    calls.push(rev);
+    if (rev === 8 && calls.at(-2) !== 8) throw new Error("Temporarily unavailable");
+    return { objectStatus: { button: { hidden: rev === 7, locked: true } } };
+  } };
+  runInNewContext(section("function loadEditorMetadata(", "function fittedCanvasZoom("), editor);
+  assert.deepEqual(Object.keys(editor.loadEditorMetadata(null, 7)), []);
+  assert.equal((await editor.loadEditorMetadata(path, 7)).button.hidden, true);
+  assert.equal((await editor.loadEditorMetadata(path, 7)).button.locked, true);
+  assert.deepEqual(Object.keys(await editor.loadEditorMetadata(path, 8)), []);
+  assert.equal((await editor.loadEditorMetadata(path, 8)).button.hidden, false);
+  assert.deepEqual(calls, [7, 8, 8]);
+  editor.editorMetadataCache = new Map();
+  await editor.loadEditorMetadata(path, 7);
+  assert.deepEqual(calls, [7, 8, 8, 7]);
+});
+
 test("opening a Loader uses the resource painted for its current Controller page", async () => {
   const image = { path: "assets/Test/first.png", kind: "image" };
   const alternate = { path: "assets_Test/Test/second.xml", kind: "component" };
@@ -133,6 +155,82 @@ function propertyInspector() {
     section("function propertyInput(", "async function setDropdownTemplate("), inspector);
   return inspector;
 }
+
+test("the multi-selection Inspector stages mixed object edits in selection order with a single undo", () => {
+  const xml = `<component size="1200,800"><displayList>
+    <image id="divider" name="Divider" xy="622,120" size="1002,20"/>
+    <image id="overlay" name="overlayTitle" xy="621,119" size="771,19"/>
+    <graph id="shape" name="demoGraph" alpha=".6" xy="0,80" size="70,60">
+      <relation target="overlay" sidePair="left-left"/>
+    </graph>
+    <group id="group" name="groupOnly" xy="280,80" size="80,60" advanced="true"/>
+    </displayList></component>`;
+  const root = parseXml(xml);
+  const [divider, overlay, shape, group] = root.children[0].children;
+  const controls = new Map();
+  const state = {
+    current: { root }, selectedKeys: new Set([overlay.key, group.key, shape.key, divider.key]),
+    busy: false, opening: false, editable: () => true, isCanvasEdit: () => true,
+    draft: new Map(), inserts: new Map(), draftUndo: [], draftRedo: [], previewResult: undefined,
+    updateDraft() {}, renderTree() {}, renderInspector() {}, listItemDrafts: () => [],
+    t: (_tr, en) => en, titleOf: (node) => node.attrs.name, displayType: (type) => type, typeOf: (node) => node.tag,
+    section: (title, rows) => ({title, rows}), detailList: (details) => details,
+    showInspectorPanels(_target, panels) { state.panels = panels; },
+    propertyInput(_node, attribute, write, context) {
+      const row = { write: (value, baseline) => write(attribute, value, baseline), context, querySelector: () => ({}) };
+      controls.set(attribute, row);
+      return row;
+    },
+    geometrySourceValue, numericResizeEdits, groupFlag, objectLocked: () => false,
+  };
+  runInNewContext([
+    section("const child = (node, name)", "const controllerEdits"),
+    section("function prepareSet(", "let componentPropertySequence"),
+    section("function draftState(", "function clearDraft("),
+    section("function inspectorSizeEdits(", "function setInspectorSize("),
+    section("function renderMultiSelectionInspector(", "function renderInspector("),
+  ].join("\n"), state);
+  state.renderMultiSelectionInspector({}, root);
+  assert.equal(state.panels.length, 2);
+  assert.equal(controls.get("name").write("audit#"), true);
+  assert.equal(state.draftUndo.length, 1);
+  assert.equal(state.draftUndo[0].draft.size, 0);
+  const renamed = parseXml(applyXmlOperations(xml, [...state.draft.values()])).children[0].children;
+  assert.deepEqual(renamed.map(({ attrs }) => [attrs.id, attrs.name]),
+    [["divider", "audit3"], ["overlay", "audit0"], ["shape", "audit2"], ["group", "groupOnly"]]);
+  assert.equal(renamed[2].children[0].attrs.target, "overlay");
+
+  const alpha = controls.get("alpha");
+  assert.equal(alpha.context.numberPreview("alpha", ".35").length, 3);
+  assert.equal(state.draft.size, 3);
+  assert.equal(alpha.write(".35"), true);
+  assert.equal(state.draftUndo.length, 2);
+  ({ draft: state.draft, inserts: state.inserts } = state.draftUndo.pop());
+  assert.equal([...state.draft.values()].some(({attribute}) => attribute === "alpha"), false);
+
+  const saved = () => parseXml(applyXmlOperations(xml, [...state.draft.values()])).children[0].children.map(({ attrs }) => attrs);
+  const position = controls.get("xy");
+  assert.equal(position.write("100,119", "621,119"), true);
+  assert.deepEqual(saved().map(({ xy }) => xy), ["100,120", "100,119", "100,80", "280,80"]);
+  assert.equal(position.write("100,75", "100,119"), true);
+  assert.deepEqual(saved().map(({ xy }) => xy), ["100,75", "100,75", "100,75", "280,80"]);
+  assert.equal(controls.get("size").write("72,19", "771,19"), true);
+  assert.deepEqual(saved().map(({ size }) => size), ["72,20", "72,19", "72,60", "80,60"]);
+  assert.equal(controls.get("visible").write("false"), true);
+  assert.deepEqual(saved().map(({ visible }) => visible), ["false", "false", "false", "false"]);
+  assert.equal(controls.get("touchable").write("false"), true);
+  assert.deepEqual(saved().map(({ touchable }) => touchable), [undefined, undefined, "false", undefined]);
+  state.objectLocked = (id) => id === "shape";
+  assert.equal(position.write("200,75", "100,75"), false);
+  assert.deepEqual(saved().map(({ xy }) => xy), ["100,75", "100,75", "100,75", "280,80"]);
+
+  state.selectedKeys = new Set([divider.key, overlay.key]);
+  assert.equal(alpha.write(".5"), false);
+  state.editable = () => false;
+  state.renderMultiSelectionInspector({}, root);
+  assert.equal(controls.get("name").context.fieldEditable, false);
+  assert.equal(controls.get("name").write("new#"), false);
+});
 
 test("Skeleton Info resets only the draft geometry and saves validated settings to the registered package entry", async () => {
   const resource = { kind: "spine", id: "rig", path: "assets_mobile/Fairy/images/rig.json", name: "rig.json" };
@@ -440,6 +538,56 @@ test("Loader and component Inspector controls write the FairyGUI source names an
   assert.equal(changed.children[0].children[1].attrs.autoSize, "true");
 });
 
+test("range Inspector previews and writes Value within the native interval", () => {
+  for (const type of ["Slider", "ProgressBar"]) {
+    const editor = propertyInspector();
+    const source = `<component><displayList><component id="range">
+      <${type} value="50" min="20" max="80"/>
+    </component></displayList></component>`;
+    const root = parseXml(source);
+    const [instance] = root.children[0].children;
+    const [metadata] = instance.children;
+    const draft = new Map();
+    const history = [];
+    let numberEdit;
+    Object.assign(editor, {
+      initialRangeValues, invalidNumber: Symbol(), current: { root }, draft, inserts: new Map(), findNode: () => metadata,
+      draftState: () => new Map(draft), recordDraft: (before) => history.push(before),
+      prepareSet(key, attribute, value) {
+        draft.set(key + ":" + attribute, { type: "set", key, attribute, value });
+        return true;
+      },
+      bindNumberEdit(_inputs, edit) { numberEdit = edit; return { refresh() {} }; },
+    });
+    runInNewContext(section("function rangeInstanceFields(", "function openComboBoxItems("), editor);
+    const rangeEditor = editor.editRangeInstance(instance, metadata, type);
+    const field = editor.propertyInput(metadata, "value", rangeEditor.write, {
+      rangeEditor, extensionPart: "instance", numberPreview: rangeEditor.edits,
+    }).control;
+    assert.deepEqual([field.min, field.max, field.value], ["20", "80", "50"]);
+
+    field.value = "1";
+    field.validity = { rangeUnderflow: true };
+    const live = numberEdit.normalize(numberEdit.read());
+    assert.equal(live, "20");
+    assert.equal(field.value, "1", "the partial input stays editable");
+    assert.equal(numberEdit.preview(live)[0].value, "20");
+    assert.equal(draft.size, 0);
+    assert.equal(rangeEditor.write("value", "10"), true);
+    rangeEditor.sync();
+    assert.equal(field.value, "20");
+    assert.equal(history.length, 1);
+
+    assert.equal(rangeEditor.write("min", "30"), true);
+    rangeEditor.sync();
+    assert.deepEqual([field.min, field.value], ["30", "20"], "changing a bound preserves the existing value");
+    assert.equal(rangeEditor.write("value", "100"), true);
+    assert.equal(rangeEditor.write("max", "65"), true);
+    const saved = parseXml(applyXmlOperations(source, [...draft.values()]));
+    assert.deepEqual(saved.children[0].children[0].children[0].attrs, { value: "65", min: "30", max: "65" });
+  }
+});
+
 test("Loader fill inspector reads and clears native defaults while keeping existing scaling", () => {
   const inspector = propertyInspector();
   let numberEdit;
@@ -612,12 +760,14 @@ function editor(root, renderPreview) {
     drag: undefined, numberEdit: undefined, controllerPreviewOwner: undefined, controllerPreviewTimer: 0,
     numberFrame: 0, numberPreviewPending: false, playbackFrame: 0, renderId: 0,
     controllerChangeOwner: undefined, controllerChanges: [], pages: new Map(), stripMode: "", lastLivePaint: undefined,
-    previewRendering: false, previewResult: undefined, selectedKeys: new Set(), groupScope: undefined,
-    dimensions: [], editorOverflow: [], diagnostics: [], previewFit: false,
+    previewRendering: false, previewResult: undefined, selectedKeys: new Set(), groupScope: undefined, timeline: undefined,
+    dimensions: [], editorOverflow: [], diagnostics: [], previewFit: false, locale: "en", safeArea: {},
     showListItemDraft, controllerPatch, geometrySourceValue, structuredClone, renderPreview, isCanvasEdit: () => state.editing,
     canvasLayoutOptions: () => ({ pages: state.pages }), $: () => element,
-    assetUrl: noop, selectCanvasNode: noop, openCanvasReference: noop, queueLiveCanvas: noop,
+    assetUrl: noop, selectCanvasNode: noop, openCanvasReference: noop, queueLiveCanvas: noop, queueLiveMotion: noop,
     clearTimeout: noop, cancelAnimationFrame: noop, queuePlaybackFrame: noop,
+    advancePreviewPositions: noop, canvasNotes: { position: noop },
+    queueControllerPreview: noop,
     updateCanvasTools: noop, paintSelection: noop, paintObjectViews: noop, renderStates: noop,
     syncInstanceControllerFields: noop, shareGesture: noop, updateInspectorDetails: noop,
     applyZoom: noop, restoreCanvasOrigin: noop, updateWarnings: noop, t: (_tr, en) => en,
@@ -625,6 +775,80 @@ function editor(root, renderPreview) {
   runInNewContext(drawCode, state);
   return state;
 }
+
+test("published roots survive Play motion and are replaced only by a successful structural draw", async () => {
+  const root = parseXml('<component size="200,100"><displayList><graph id="shape" xy="10,20"/></displayList></component>');
+  const [shape] = root.children[0].children;
+  const attempts = [];
+  let committed = true;
+  const state = editor(root, async ({ component }) => {
+    attempts.push(component.root);
+    return { committed, size: [200, 100], elements: [] };
+  });
+  state.editing = false;
+  state.playSession = { token: Symbol(), events: [] };
+  state.draft.set("shape", { type: "set", key: shape.key, attribute: "xy", value: "25,35" });
+  assert.equal(await state.drawPreview(), true, state.$("canvas-message").textContent);
+  const first = state.lastLivePaint;
+  assert.notEqual(first.sourceRoot, root);
+  assert.equal(await state.drawPreview({ motionFrame: true }), true);
+  assert.equal(attempts.at(-1), first.sourceRoot);
+  assert.equal(state.lastLivePaint.root, first.root);
+
+  state.draft.set("shape", { type: "set", key: shape.key, attribute: "xy", value: "60,40" });
+  committed = false;
+  await state.drawPreview();
+  assert.equal(state.lastLivePaint.root, first.root);
+  committed = true;
+  assert.equal(await state.drawPreview(), true);
+  const next = state.lastLivePaint;
+  assert.equal(next.root.children[0].children[0].attrs.xy, "60,40");
+  assert.equal(first.root.children[0].children[0].attrs.xy, "25,35");
+  assert.equal(await state.drawPreview({ motionFrame: true }), true);
+  assert.equal(state.lastLivePaint.root, next.root);
+
+  state.playSession = { token: Symbol(), events: [] };
+  assert.equal(await state.drawPreview({ motionFrame: true }), true);
+  assert.notEqual(state.lastLivePaint.sourceRoot, next.sourceRoot);
+});
+
+test("editor preserves committed handlers during in-place motion and renders new runtime events normally", async () => {
+  const root = parseXml('<component size="200,100"><displayList><graph id="shape" xy="10,20"/></displayList></component>');
+  const attempts = [];
+  const state = editor(root, async ({ options }) => {
+    attempts.push([options.motionEvents.length, state.timeline?.time]);
+    return { committed: true, size: [200, 100], elements: [] };
+  });
+  const token = Symbol();
+  state.editing = false;
+  state.playSession = { token, events: [] };
+  assert.equal(await state.drawPreview(), true);
+  const { renderId, previewResult } = state;
+  let publishes = 0, samples = 0, notePositions = 0;
+  state.queueLiveCanvas = () => publishes++;
+  state.queueLiveMotion = () => samples++;
+  state.canvasNotes.position = () => notePositions++;
+  state.advancePreviewPositions = (mount, sourceRoot, session) => {
+    assert.equal(mount, state.$("scene"));
+    assert.equal(sourceRoot, root);
+    assert.equal(session, token);
+    return previewResult;
+  };
+  assert.equal(await state.drawPreview({ motionFrame: true }), true);
+  assert.equal(state.renderId, renderId);
+  assert.equal(state.previewResult, previewResult);
+  assert.deepEqual([publishes, samples, notePositions], [0, 1, 1]);
+  assert.deepEqual(attempts, [[0, undefined]]);
+  state.playSession.events.push({ actions: [] });
+  assert.equal(await state.drawPreview({ motionFrame: true }), true);
+  assert.deepEqual(attempts, [[0, undefined], [1, undefined]]);
+  assert.equal(state.playSession.events.length, 0);
+  assert.deepEqual([publishes, samples], [1, 1]);
+  state.timeline = { name: "move", time: 0.5 };
+  assert.equal(await state.drawPreview({ motionFrame: true }), true);
+  assert.deepEqual(attempts.at(-1), [0, 0.5]);
+  assert.deepEqual([publishes, samples], [2, 1]);
+});
 
 test("preview reuses the saved source for redraws and applies pending edits in order", async () => {
   const root = parseXml(`<component size="200,100"><displayList>
@@ -723,6 +947,123 @@ test("Inspector resizes aspect-locked Loaders and Graphs with valid FairyGUI pix
   assert.equal(changedGraph.attrs.restrictSize, "25,0,10,0");
   assert.equal(changedGraph.children[0].attrs.values, "-3,4,.015,.02|-12,8,-.046153846,.05");
   assert.equal(changedGraph.children[1].attrs.values, "80,50,1.25,1.275|90,51,0.5,1.28");
+});
+
+test("resize paints the approved layout once and never publishes the uncorrected or cancelled layout", async () => {
+  const root = parseXml('<component size="200,100"><displayList><graph id="shape" xy="40,20" size="20,10"/></displayList></component>');
+  const [shape] = root.children[0].children;
+  function preview(tree) {
+    const { attrs } = tree.children[0].children[0];
+    const [x, y] = attrs.xy.split(",").map(Number);
+    const [width, height] = attrs.size.split(",").map(Number);
+    return { sourceSize: [200, 100], controllers: [], elements: [{
+      key: shape.key, id: "shape", bounds: { x, y, width, height },
+      editTransform: { matrix: [1, 0, 0, 1, x, y], owner: [1, 0, 0, 1], placement: [1, 1] },
+    }] };
+  }
+  for (const [fixed, cancel, attempted, painted] of [
+    [[0, 0], false, ["40,20"], ["40,20"]],
+    [[1, 0], false, ["40,20", "30,20"], ["30,20"]],
+    [[0, 0], true, ["40,20"], []],
+  ]) {
+    const starting = preview(root);
+    const drag = { root, preview: starting, item: starting.elements[0] };
+    const calls = [], frames = [];
+    const state = editor(root, () => assert.fail("drag must use the visible renderer"));
+    Object.assign(state, { drag, arrangementEdits, resizeAnchorDelta, opening: false, editable: () => true, objectLocked: () => false,
+      async drawPreview({ resizing }) {
+        const { attrs } = resizing.root.children[0].children[0];
+        calls.push(attrs.xy);
+        if (cancel) state.drag = null;
+        if (resizing.approveLayout?.(preview(resizing.root)) !== false) frames.push(attrs.xy);
+      },
+    });
+    drag.owner = state.current;
+    runInNewContext(section("function resizeIsCurrent(", "function paintResizePreview("), state);
+    const geometry = { extent: [30, 10], fixed };
+    await state.projectResize(drag, geometry, true);
+    assert.deepEqual(calls, attempted);
+    assert.deepEqual(frames, painted);
+    assert.equal(drag.projection?.geometry, cancel ? undefined : geometry);
+  }
+});
+
+test("finishing a resize reuses painted artwork only for the same committed source", async () => {
+  const root = parseXml('<component size="200,100"><displayList><graph id="shape" size="20,10"/></displayList></component>');
+  const [shape] = root.children[0].children;
+  const result = { committed: true, size: [200, 100], elements: [] };
+  const rendered = [];
+  const state = editor(root, async ({ component }) => { rendered.push(component.root); return result; });
+  Object.assign(state, { locale: "en", safeArea: { mode: "device" }, paintGroupScope() {}, paintResizePreview() {} });
+  const painted = structuredClone(root);
+  painted.children[0].children[0].attrs.size = "30,10";
+  await state.drawPreview({ resizing: { root: painted } });
+  assert.equal(rendered.length, 1);
+
+  const edit = { type: "set", key: shape.key, attribute: "size" };
+  state.draft.set("shape", { ...edit, value: "30,10" });
+  assert.equal(await state.drawPreview({ paintedResize: result, viewOrigin: [15, 30] }), true);
+  assert.equal(rendered.length, 1);
+  assert.equal(state.previewResult, result);
+
+  state.draft.set("shape", { ...edit, value: "31,10" });
+  await state.drawPreview({ paintedResize: result, viewOrigin: [15, 30] });
+  assert.equal(rendered.length, 2);
+  assert.equal(rendered.at(-1).children[0].children[0].attrs.size, "31,10");
+});
+
+test("resize starts in the pointer frame and coalesces moves during an in-flight layout", async () => {
+  const first = { extent: [30, 10] }, middle = { extent: [40, 10] }, latest = { extent: [50, 10] };
+  const drag = { geometry: first };
+  const calls = [], frames = [];
+  let finish;
+  const state = {
+    drag, resizeIsCurrent: () => true,
+    requestAnimationFrame(callback) { return frames.push(callback); },
+    projectResize(_state, geometry) { calls.push(geometry); return new Promise((resolve) => { finish = resolve; }); },
+  };
+  runInNewContext(section("function paintResizeFrame(", "async function commitResize("), state);
+  state.paintResizeFrame(drag);
+  assert.deepEqual(calls, [first]);
+  assert.equal(frames.length, 0);
+  drag.geometry = middle;
+  state.paintResizeFrame(drag);
+  drag.geometry = latest;
+  state.paintResizeFrame(drag);
+  finish();
+  await drag.running;
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.deepEqual(calls, [first, latest]);
+  state.drag = null;
+  drag.geometry = middle;
+  finish();
+  await drag.running;
+  assert.equal(frames.length, 0);
+});
+
+test("live canvas publication coalesces updates through the paint and reads the latest state", () => {
+  const frames = [], tasks = [], published = [];
+  let selection = "first";
+  const editor = {
+    requestAnimationFrame: (callback) => frames.push(callback),
+    setTimeout: (callback) => tasks.push(callback),
+    publishLiveCanvas: () => published.push(selection),
+  };
+  runInNewContext("let pendingLiveFrame;\n" + section("function queueLiveCanvas(", "function shareGesture("), editor);
+  editor.queueLiveCanvas();
+  editor.queueLiveCanvas();
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.equal(tasks.length, 1);
+  assert.equal(published.length, 0);
+  selection = "latest";
+  editor.queueLiveCanvas();
+  assert.equal(frames.length, 0);
+  tasks.shift()();
+  assert.deepEqual(published, ["latest"]);
+  editor.queueLiveCanvas();
+  assert.equal(frames.length, 1);
 });
 
 test("controller preview starts on the next task and replays in-flight choices in one ordered render", async () => {

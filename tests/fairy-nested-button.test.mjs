@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { parseXml } from "../lib/fairy-project.mjs";
-import { controllerKey, dismissPreviewPopup, previewObservation, previewPopupDismissKey, previewSoundTarget, renderPreview, stopPreviewStageSounds } from "../widgets/studio/fairy-preview.mjs";
+import { controllerKey, dismissPreviewPopup, previewObservation, previewPopupDismissKey, previewSoundTarget, refreshPreviewSafeArea, renderPreview, stopPreviewStageSounds } from "../widgets/studio/fairy-preview.mjs";
 
 const playKey = "[data-fairy-play-key]";
 const dataName = (name) => name.slice(5).replace(/-([a-z])/g, (_, char) => char.toUpperCase());
@@ -40,6 +40,11 @@ function element(tag) {
     prepend(child) {
       this.append(child);
       this.children.unshift(this.children.pop());
+    },
+    insertBefore(child, reference) {
+      child.remove();
+      child.parentNode = this;
+      this.children.splice(this.children.indexOf(reference), 0, child);
     },
     remove() {
       if (!this.parentNode) return;
@@ -336,7 +341,7 @@ test("stage sounds follow attachment through controller changes, invisible paren
   assert.deepEqual(sounds, ["leafin", "leafout"]);
 });
 
-async function comboFixture() {
+async function comboFixture(options = {}) {
   const stage = fakeStage();
   const { mount } = stage;
   const interactions = new Map(), actions = [];
@@ -372,6 +377,7 @@ async function comboFixture() {
   const redraw = async () => {
     const result = await renderPreview({ mount, component, catalog: { resources }, loadComponent: (path) => contents.get(path), options: {
       playSession, interactions, onInteraction(action) { interactions.set(action.key, action.value); actions.push(action); },
+      ...options,
     } });
     assert.equal(result.committed, true);
     assert.deepEqual(result.diagnostics, []);
@@ -382,6 +388,40 @@ async function comboFixture() {
     popup: () => mount.querySelector("[data-fairy-combo-popup]"),
   };
 }
+
+test("empty GList titles and icons inherit the row template in Edit and Play", async () => {
+  const { mount } = fakeStage();
+  mount.ownerDocument.baseURI = "http://fixture.test/";
+  mount.ownerDocument.location = { origin: "http://fixture.test" };
+  const create = mount.ownerDocument.createElement;
+  mount.ownerDocument.createElement = (tag) => tag === "img" ? { naturalWidth: 12, naturalHeight: 12, decode: async () => {} } : create(tag);
+  const row = template("Row", `<component size="100,20" extention="Button">
+    <displayList>
+      <loader id="icon" name="icon" size="12,12" url="ui://listtestblue"/>
+      <text id="title" name="title" xy="16,0" size="84,20" fontSize="12" text="Base"/>
+    </displayList>
+    <Button mode="Check"/>
+  </component>`);
+  const resource = (id, kind, path) => ({ id, kind, path, name: path.split("/").at(-1), packageId: "listtest", packageName: "Test" });
+  const catalog = { engine: "Unity", resources: [resource("row", "component", row.path),
+    ...["blue", "red"].map((id) => resource(id, "image", `assets/Test/${id}.png`))] };
+  const component = template("Host", `<component size="100,80"><controller name="Choice" pages="none,None,blank,Blank,chosen,Chosen"/>
+    <displayList><list id="rows" defaultItem="ui://listtestrow" selectionController="Choice" size="100,80">
+      <item/><item title="" selectedTitle="" icon="" selectedIcon=""/>
+      <item selectedTitle="Chosen" selectedIcon="ui://listtestred"/>
+    </list></displayList></component>`);
+  for (const [play, page, active] of [[false, "none", false], [true, "blank", false], [true, "chosen", true]]) {
+    const result = await renderPreview({ mount, component, catalog, loadComponent: () => row, assetUrl: (path) => "/" + path,
+      options: { pages: new Map([["Choice", page]]), ...(play && { onInteraction() {} }) } });
+    assert.equal(result.committed, true);
+    assert.deepEqual(result.diagnostics, []);
+    const nodes = [...descendants(mount)];
+    assert.deepEqual(nodes.filter(({ tag }) => tag === "image").map((node) => node.getAttribute("href")?.split("/").at(-1)),
+      ["blue.png", "blue.png", active ? "red.png" : "blue.png"]);
+    assert.deepEqual(nodes.filter(({ tag, textContent }) => tag === "tspan" && textContent !== undefined).map(({ textContent }) => textContent),
+      ["Base", "Base", active ? "Chosen" : "Base"]);
+  }
+});
 
 test("ComboBox Play initializes the trigger icon from the Editor's first-item fallback", async () => {
   const { mount } = fakeStage();
@@ -457,6 +497,20 @@ test("Play opens ComboBox on press, fits it above, and clears popup row selectio
   await scene.redraw();
   assert.equal(scene.popup(), undefined);
   assert.equal(scene.trigger().getAttribute("aria-label"), "Beta");
+});
+
+test("revealing the Safe Area guide keeps an open ComboBox popup above it", async () => {
+  const scene = await comboFixture({ safeArea: [0, 0, 320, 240], showSafeArea: false });
+  scene.send(scene.trigger(), "pointerdown", { clientX: 50, clientY: 210, isTrusted: true });
+  await scene.redraw();
+  const art = scene.mount.firstElementChild;
+  const popup = scene.popup();
+  assert.ok(popup);
+  assert.equal(refreshPreviewSafeArea(scene.mount, true), true);
+  const guide = art.children.find(node => node.getAttribute("stroke") === "#ffd36c");
+  assert.ok(guide);
+  assert.equal(art.children.indexOf(guide) + 1, art.children.indexOf(popup));
+  assert.equal(scene.popup(), popup);
 });
 
 test("team ComboBox press survives a redraw and release without toggling twice", async () => {

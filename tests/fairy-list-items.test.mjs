@@ -157,6 +157,23 @@ test("Edit Items preserves NPC-style line breaks and accepts new lines when savi
     assert.equal(saved.attrs.title, original.attrs.title + "\nInline addition\nNext & last");
     assert.equal(saved.attrs.selectedTitle, "First\nSecond\nNext & last");
     assert.equal(saved.properties[0].attrs.value, "Third\nFourth\nNext & last");
+    const clear = openListItemsDialog({ list: parseXml(written), canEdit: true, element,
+      button: (text, click) => Object.assign(element("button", "", text), { click }),
+      resourceFor: () => undefined,
+      submit({ rows }) {
+        assert.equal(rows[0].attrs.title, undefined);
+        assert.equal(rows[0].attrs.selectedTitle, undefined);
+        assert.equal(rows[0].properties[0].attrs.value, "");
+      },
+    });
+    clear.close = () => { clear.open = false; };
+    const controls = [...descendants(clear)];
+    for (const input of controls.filter(({ tag }) => tag === "textarea")) {
+      input.value = "";
+      input.fire("input");
+    }
+    await controls.find((node) => ["Save", "Kaydet"].includes(node.textContent)).click();
+    assert.equal(clear.open, false);
   } finally {
     if (previousDocument === undefined) delete globalThis.document;
     else globalThis.document = previousDocument;

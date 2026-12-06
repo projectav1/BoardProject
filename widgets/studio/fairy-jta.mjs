@@ -167,28 +167,113 @@ export async function readJtaResponse(response) {
   return decodeJta(bytes);
 }
 
-export function createJtaPlayback(clip, startingFrame) {
-  let frame = startingFrame;
-  let elapsed = 0;
-  let reversed = false;
-  let repeated = false;
+function jtaClock(clip, frame, elapsed = 0, reversed = false, repeated = false) {
+  const duration = () => clip.interval + clip.frames[frame].addDelay + (frame === 0 && repeated ? clip.repeatDelay : 0);
 
-  function advance(milliseconds) {
-    if (clip.frames.length < 2 || !(milliseconds > 0)) return frame;
-    elapsed += milliseconds;
-    const duration = clip.interval + clip.frames[frame].addDelay + (frame === 0 && repeated ? clip.repeatDelay : 0);
-    if (elapsed < duration) return frame;
-
-    // FairyGUI advances one frame per timer callback and caps the time carried forward.
-    elapsed = Math.min(elapsed - duration, clip.interval);
+  function nextFrame() {
     frame += reversed ? -1 : 1;
-    if ((reversed && frame <= 0) || frame >= clip.frames.length) {
+    if (reversed && frame <= 0 || frame >= clip.frames.length) {
       frame = reversed || !clip.swing ? 0 : clip.frames.length - 2;
       reversed = clip.swing && !reversed;
       repeated = true;
     }
+  }
+
+  function seek(milliseconds) {
+    if (clip.frames.length < 2 || !(milliseconds > 0) || !Number.isFinite(milliseconds)) return;
+    elapsed = 0;
+    let cycleElapsed;
+    let folded = false;
+    while (true) {
+      if (frame === 0 && repeated && !reversed && !folded) {
+        // The cycle is stable once frame zero has the repeat delay and is moving forward.
+        if (cycleElapsed === undefined) cycleElapsed = 0;
+        else {
+          milliseconds %= cycleElapsed;
+          folded = true;
+        }
+      }
+      const step = duration();
+      if (milliseconds < step) break;
+      milliseconds -= step;
+      if (cycleElapsed !== undefined && !folded) cycleElapsed += step;
+      nextFrame();
+    }
+    elapsed = milliseconds;
+  }
+
+  function setFrame(next) {
+    if (next === frame) return;
+    frame = Math.min(clip.frames.length - 1, Math.max(0, next));
+    elapsed = 0;
+  }
+
+  function advance(milliseconds) {
+    if (clip.frames.length < 2 || !(milliseconds > 0)) return frame;
+    elapsed += milliseconds;
+    const step = duration();
+    if (elapsed < step) return frame;
+
+    // FairyGUI advances one frame per timer callback and caps the time carried forward.
+    elapsed = Math.min(elapsed - step, clip.interval);
+    nextFrame();
     return frame;
   }
 
-  return { get frame() { return frame; }, advance };
+  return { get frame() { return frame; }, advance, seek, setFrame,
+    snapshot: () => ({ frame, elapsed, reversed, repeated }),
+    copy: () => jtaClock(clip, frame, elapsed, reversed, repeated) };
+}
+
+export function createJtaPlayback(clip, startingFrame, seekMilliseconds = 0) {
+  const clock = jtaClock(clip, startingFrame);
+  clock.seek(seekMilliseconds);
+  return clock;
+}
+
+export function restoreJtaPlayback(clip, { frame, elapsed, reversed, repeated }, age) {
+  const clock = jtaClock(clip, frame, elapsed, reversed, repeated);
+  if (age > 0) clock.seek(elapsed + age);
+  return clock;
+}
+
+export function createJtaTimelinePlayback(clip, startingFrame, steps) {
+  const clock = createJtaPlayback(clip, Math.min(clip.frames.length - 1, Math.max(0, startingFrame)));
+  let authored = startingFrame;
+  for (const { frame, milliseconds, atStart } of steps) {
+    const requested = frame ?? (atStart ? undefined : authored);
+    // The authoring value is written only when the request differs from AniSprite's displayed frame.
+    if (requested !== undefined && requested !== clock.frame) {
+      authored = requested;
+      clock.setFrame(requested);
+    }
+    clock.seek(Math.fround(milliseconds));
+  }
+  return clock;
+}
+
+export function applyJtaPlayCommands(clip, previous, source, commands, loader) {
+  let clock = previous?.clock ?? createJtaPlayback(clip, Math.min(clip.frames.length - 1, Math.max(0, source.frame)));
+  let authoredFrame = previous?.authoredFrame ?? source.frame;
+  let playing = previous?.playing ?? source.playing;
+  function setVisual(frame) {
+    if (clock.frame === frame) return;
+    if (clock === previous?.clock) clock = clock.copy();
+    clock.setFrame(frame);
+  }
+  function apply(frame, nextPlaying) {
+    if (frame !== undefined && frame !== (loader ? authoredFrame : clock.frame)) {
+      authoredFrame = frame;
+      setVisual(frame);
+    }
+    if (nextPlaying !== undefined && nextPlaying !== playing) {
+      playing = nextPlaying;
+      // An editor MovieClip rewinds to its authored frame on a pause; a Loader pauses in place.
+      if (!playing && !loader) setVisual(authoredFrame);
+    }
+  }
+  if (previous) apply(previous.source.frame === source.frame ? undefined : source.frame,
+    previous.source.playing === source.playing ? undefined : source.playing);
+  for (const command of commands) apply(command.frame, command.playing);
+  return { clock, authoredFrame, playing, source };
 }

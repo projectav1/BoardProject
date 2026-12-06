@@ -99,7 +99,7 @@ function fairySession(ctx) {
       const data = result.json();
       if (data && typeof data.url === "string" && data.url.startsWith(origin) &&
           /^\/fairy\/connect#[A-Za-z0-9_-]{43}$/.test(data.url.slice(origin.length))) {
-        ctx.response.json({url:data.url});
+        ctx.response.json({url:data.url, expiresInMs:Number.isFinite(data.expiresInMs) && data.expiresInMs > 0 ? data.expiresInMs : 60000});
         return;
       }
     }

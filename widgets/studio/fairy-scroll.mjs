@@ -53,12 +53,11 @@ export function scrollMotionOptions(flags, settings = {}) {
   };
 }
 
-export function alignScrollPage(target, extent, limit, threshold, start, released) {
-  if (start === undefined) return clamp(Math.round(target / extent) * extent, 0, limit);
+export function alignScrollPage(target, extent, limit, contentLength, threshold, start, released) {
   let page = Math.floor(target / extent);
   const change = target - start;
   const fraction = Math.abs(change) > extent ? .5 : change > 0 ? threshold : 1 - threshold;
-  const available = Math.min(extent, limit - page * extent);
+  const available = Math.min(extent, contentLength - (page + 1) * extent);
   if (target > limit) page = Math.ceil(limit / extent);
   else if (target - page * extent > available * fraction) page++;
   const initialPage = Math.floor(start / extent);

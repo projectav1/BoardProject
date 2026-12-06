@@ -4,7 +4,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { parseXml } from "../lib/fairy-project.mjs";
 import { installFairyLiveView } from "../widgets/studio/fairy-live-view.mjs";
-import { previewViewport, renderPreview } from "../widgets/studio/fairy-preview.mjs";
+import { previewObservation, previewViewport, refreshPreviewSafeArea, renderPreview } from "../widgets/studio/fairy-preview.mjs";
 import { sizeCanvasArtwork } from "../widgets/studio/fairy-viewport.mjs";
 
 const source = [1920, 1080];
@@ -74,6 +74,42 @@ test("Full frame shows the oriented safe area outline without applying its trans
   assert.notDeepEqual(adapted.elements[0].visualBounds, plain.elements[0].visualBounds);
 });
 
+test("the Safe Area guide toggles in place from hidden Full frame without changing its scene or observation", async () => {
+  const doc = {
+    createElement: () => ({ getContext: () => null }),
+    createElementNS(_namespace, tag) {
+      const attrs = new Map();
+      return { tag, attrs, style: {}, children: [], querySelectorAll: () => [],
+        append(...nodes) { this.children.push(...nodes); },
+        setAttribute: (key, value) => attrs.set(key, value),
+      };
+    },
+  };
+  const mount = { ownerDocument: doc, querySelectorAll: () => [], replaceChildren(art) { this.firstElementChild = art; } };
+  assert.equal(refreshPreviewSafeArea(mount, true), false);
+  const component = { root: parseXml('<component size="1920,1080"><displayList><graph id="hud" size="110,30"/></displayList></component>') };
+  const result = await renderPreview({ mount, component, catalog: { settings: { Adaptation: settings }, deviceProfiles: [profile] },
+    options: { device: name, orientation: 3, safeArea: false, showSafeArea: false } });
+  const art = mount.firstElementChild;
+  const scene = art.children.slice();
+  const observed = previewObservation(mount);
+  assert.equal(refreshPreviewSafeArea(mount, true), true);
+  const guide = art.children.at(-1);
+  assert.equal(guide.attrs.get("stroke"), "#ffd36c");
+  const expected = [132 / 2436 * result.size[0], 0, 2172 / 2436 * result.size[0], 1062 / 1125 * result.size[1]];
+  for (const [index, key] of ["x", "y", "width", "height"].entries()) {
+    assert.ok(Math.abs(guide.attrs.get(key) - expected[index]) < 1e-9);
+  }
+  assert.equal(refreshPreviewSafeArea(mount, false), true);
+  assert.equal(guide.style.display, "none");
+  refreshPreviewSafeArea(mount, true);
+  assert.equal(guide.style.display, "");
+  assert.equal(mount.firstElementChild, art);
+  assert.deepEqual(art.children.slice(0, -1), scene);
+  assert.equal(art.children.at(-1), guide);
+  assert.deepEqual(previewObservation(mount), observed);
+});
+
 const editor = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8");
 const section = (start, end) => editor.slice(editor.indexOf(start), editor.indexOf(end, editor.indexOf(start)));
 
@@ -120,7 +156,7 @@ function canvasFixture({ orientation = "3", initialDevice = 0 } = {}) {
         top: Math.max(26, (viewport.clientHeight - height) / 2) - viewport.scrollTop, width, height };
     },
   };
-  const scene = { style: {}, querySelector: () => svg };
+  const scene = { style: {}, firstElementChild: svg, querySelector: () => svg };
   const strip = element();
   const controls = { scene, device, "device-prev": element(), "device-next": element(), "preview-strip": strip,
     "canvas-viewport": viewport, "zoom-level": { options: [{ value: "current" }] } };
@@ -129,13 +165,20 @@ function canvasFixture({ orientation = "3", initialDevice = 0 } = {}) {
   const state = {
     $: (id) => controls[id] ?? strip.children.find((child) => child.id === id),
     current: {}, canvasNudge: undefined, stripMode: "", safeArea, Event,
+    previewRendering: false, previewResult: undefined, lastLivePaint: undefined,
+    draws: 0, shares: 0, guideUpdates: 0,
+    queueLiveCanvas() { state.shares++; },
+    refreshPreviewSafeArea() { state.guideUpdates++; return true; },
     catalog: { deviceProfiles: [profile] }, element, options: select, t: (_tr, en) => en,
     isCanvasEdit: () => true, previewFit: true, zoom: 1, editorOverflow: [0, 0, 0, 0],
     canvasPan: { reset: noop, apply: noop }, canvasNotes: { insets: () => [], paint: noop },
     canvasPresence: { refresh: noop }, canvasLiveView: { refresh: noop }, paintResizeHandles: noop,
     zoomPercent: { format: String }, sizeCanvasArtwork,
     drawPreview(view) {
+      state.draws++;
       state.dimensions = previewViewport(source, adaptation, [profile], { device: device.value, orientation: safeArea.orientation }).size;
+      state.previewResult = { committed: true, safeAreaPixels: { width: 100, height: 80 } };
+      state.lastLivePaint = { owner: state.current, layout: { showSafeArea: state.safeArea.show } };
       state.commitFrame(view);
     },
   };
@@ -258,6 +301,26 @@ test("Safe Area controls keep the canvas scale when their toolbar uses more vert
   assert.equal(state.safeArea.mode, "manual");
   assert.equal(state.zoom, fitted);
   assert.equal(svg.style.height, "673px");
+});
+
+test("opening Safe Area and toggling its guide keep the scene and share the new guide option without a render", () => {
+  const { state, strip, svg } = canvasFixture();
+  const draws = state.draws;
+  const center = centerOf(svg);
+  state.showStrip("safe");
+  const checkbox = strip.children[2].children[0];
+  checkbox.checked = false;
+  checkbox.dispatchEvent(new Event("change"));
+  assert.equal(state.draws, draws);
+  assert.equal(state.safeArea.show, false);
+  assert.equal(state.lastLivePaint.layout.showSafeArea, false);
+  assert.equal(state.shares, 2);
+  assert.deepEqual(centerOf(svg), center);
+  state.previewRendering = true;
+  checkbox.checked = true;
+  checkbox.dispatchEvent(new Event("change"));
+  assert.equal(state.draws, draws + 1);
+  assert.equal(state.lastLivePaint.layout.showSafeArea, true);
 });
 
 test("a team follower keeps its canvas scale across device changes and fits a newly followed component", async () => {

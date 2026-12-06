@@ -87,4 +87,11 @@ test('the YouTrack widget uses the explicit language, account preference or host
   await setImmediate();
   assert.equal(nextUrl, studioUrl + '?lang=en');
   assert.equal(browserStorageAccesses, 0);
+
+  let completeRead;
+  host.storage.getItem = () => new Promise(resolve => { completeRead = resolve; });
+  assert.equal(await open(), 'tr', 'The launch UI must initialize when YouTrack storage stalls');
+  completeRead('en');
+  await setImmediate();
+  assert.equal(selection.value, 'tr', 'Late storage must not change the initialized UI');
 });

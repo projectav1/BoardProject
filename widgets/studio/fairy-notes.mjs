@@ -109,9 +109,10 @@ export function installCanvasNotes({ viewport, scene, stage = () => scene.queryS
   }
 
   function position() {
+    if (!layer.isConnected) return;
     const svg = stage();
     const transform = svg?.getScreenCTM();
-    if (!transform || !layer.isConnected) return;
+    if (!transform) return;
     const origin = layer.getBoundingClientRect();
     for (const { marker, note } of markers.values()) {
       const { x, y } = screenPoint(note, svg, transform);
@@ -226,7 +227,7 @@ export function installCanvasNotes({ viewport, scene, stage = () => scene.queryS
       const result = await (await request(active.url)).json();
       if (requestId === epoch && context()?.key === active.key && JSON.stringify(records) !== JSON.stringify(result.notes)) {
         records = result.notes;
-        onLayout();
+        if (context()?.visible) onLayout();
       }
     } catch {}
   }
@@ -265,16 +266,18 @@ export function installCanvasNotes({ viewport, scene, stage = () => scene.queryS
     async function persist(deleting = false) {
       submit.disabled = true;
       if (remove) remove.disabled = true;
-      epoch++;
+      const writeEpoch = ++epoch;
       try {
         const url = deleting ? active.url + "&" + new URLSearchParams({ note: id }) : active.url;
         const payload = deleting ? { method: "DELETE" } :
           { method: "POST", body: JSON.stringify({ id, x: note.x, y: note.y, text: input.value, anchor: note.anchor }) };
         const result = await (await request(url, payload)).json();
         if (context()?.key === active.key) {
-          contextKey = active.key;
-          records = result.notes;
-          onLayout();
+          if (writeEpoch === epoch) {
+            contextKey = active.key;
+            records = result.notes;
+            onLayout();
+          } else void refresh();
         }
         form.closest("dialog")?.close();
       } catch (cause) {

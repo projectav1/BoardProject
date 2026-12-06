@@ -130,6 +130,96 @@ function textureTransform([x, y, u, v], [x1, y1, u1, v1], [x2, y2, u2, v2]) {
   return matrix.every(Number.isFinite) ? matrix : null;
 }
 
+const patchTopologies = new WeakMap();
+
+function patchTopology(triangles, vertexCount) {
+  const count = triangles.length / 3;
+  const parents = Int32Array.from({ length: count }, (_, index) => index);
+  const edges = new Map(), used = new Set();
+  const find = index => {
+    while (parents[index] !== index) index = parents[index] = parents[parents[index]];
+    return index;
+  };
+  for (let offset = 0; offset < triangles.length; offset += 3) {
+    const a = triangles[offset], b = triangles[offset + 1], c = triangles[offset + 2];
+    if (![a, b, c].every(index => Number.isInteger(index) && index >= 0 && index < vertexCount) || a === b || b === c || c === a) return;
+    used.add(a); used.add(b); used.add(c);
+    for (const [from, to] of [[a, b], [b, c], [c, a]]) {
+      const key = Math.min(from, to) * vertexCount + Math.max(from, to);
+      const edge = edges.get(key);
+      if (!edge) edges.set(key, { from, to, triangle: offset / 3, paired: false });
+      else {
+        if (edge.paired || edge.from !== to || edge.to !== from) return;
+        edge.paired = true;
+        parents[find(offset / 3)] = find(edge.triangle);
+      }
+    }
+  }
+  if (used.size - edges.size + count !== 1) return;
+  for (let index = 1; index < count; index++) if (find(index) !== find(0)) return;
+  const outgoing = new Map(), incoming = new Set();
+  for (const { from, to, paired } of edges.values()) if (!paired) {
+    if (outgoing.has(from) || incoming.has(to)) return;
+    outgoing.set(from, to); incoming.add(to);
+  }
+  // shortcut: cap the quadratic boundary check; larger meshes keep their existing triangle rendering.
+  if (outgoing.size < 3 || outgoing.size > 128) return;
+  const boundary = new Int32Array(outgoing.size);
+  const first = outgoing.keys().next().value;
+  let next = first;
+  for (let index = 0; index < boundary.length; index++) {
+    if (next === undefined || index && next === first) return;
+    boundary[index] = next;
+    next = outgoing.get(next);
+  }
+  return next === first ? boundary : undefined;
+}
+
+function patchOrientation(a, b, c) {
+  const x = b[0] - a[0], y = b[1] - a[1], u = c[0] - a[0], v = c[1] - a[1];
+  const scale = Math.max(Math.abs(x), Math.abs(y), Math.abs(u), Math.abs(v));
+  const cross = x * v - y * u;
+  return Math.abs(cross) <= scale * scale * 1e-10 ? 0 : Math.sign(cross);
+}
+
+export function canCombineSkeletonPatches({ vertices, triangles }) {
+  // shortcut: bound topology and pose work; larger meshes keep their existing triangle rendering.
+  if (!vertices || !triangles || typeof triangles !== "object" || !Number.isInteger(vertices.length) || vertices.length < 3 ||
+      vertices.length > 3072 || !Number.isInteger(triangles.length) || !triangles.length || triangles.length % 3 || triangles.length > 3072) return false;
+  let saved = patchTopologies.get(triangles);
+  if (!saved || saved.vertexCount !== vertices.length || saved.indices.length !== triangles.length ||
+      saved.indices.some((index, offset) => index !== triangles[offset])) {
+    saved = { vertexCount: vertices.length, indices: Array.from(triangles), boundary: patchTopology(triangles, vertices.length) };
+    patchTopologies.set(triangles, saved);
+  }
+  const boundary = saved.boundary;
+  if (!boundary) return false;
+  // Interior edges cancel; a simple boundary and one winding exclude overlapping faces.
+  let winding;
+  for (let index = 0; index < triangles.length; index += 3) {
+    const a = vertices[triangles[index]], b = vertices[triangles[index + 1]], c = vertices[triangles[index + 2]];
+    if (!a || !b || !c || !Number.isFinite(a[0]) || !Number.isFinite(a[1]) || !Number.isFinite(b[0]) ||
+        !Number.isFinite(b[1]) || !Number.isFinite(c[0]) || !Number.isFinite(c[1])) return false;
+    const sign = patchOrientation(a, b, c);
+    if (!sign || winding !== undefined && sign !== winding) return false;
+    winding = sign;
+  }
+  for (let index = 0; index < boundary.length; index++) {
+    const a = vertices[boundary[index]], b = vertices[boundary[(index + 1) % boundary.length]];
+    const c = vertices[boundary[(index + 2) % boundary.length]];
+    if (!patchOrientation(a, b, c) && (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) <= 0) return false;
+    for (let other = index + 2; other < boundary.length; other++) {
+      if (!index && other === boundary.length - 1) continue;
+      const c = vertices[boundary[other]], d = vertices[boundary[(other + 1) % boundary.length]];
+      if (Math.max(a[0], b[0]) < Math.min(c[0], d[0]) || Math.max(c[0], d[0]) < Math.min(a[0], b[0]) ||
+          Math.max(a[1], b[1]) < Math.min(c[1], d[1]) || Math.max(c[1], d[1]) < Math.min(a[1], b[1])) continue;
+      if (patchOrientation(a, b, c) * patchOrientation(a, b, d) <= 0 &&
+          patchOrientation(c, d, a) * patchOrientation(c, d, b) <= 0) return false;
+    }
+  }
+  return true;
+}
+
 export function* skeletonPatches({ vertices, triangles }) {
   const order = vertices.length === 4 && triangles.length === 6 ? triangles.join(",") : "";
   if (order === "0,1,2,0,2,3" || order === "0,1,2,2,3,0") {
@@ -143,9 +233,9 @@ export function* skeletonPatches({ vertices, triangles }) {
   }
   // shortcut: SVG clips each non-affine mesh face, shared-edge rasterization needs a triangle renderer.
   for (let index = 0; index < triangles.length; index += 3) {
-    const points = triangles.slice(index, index + 3).map((vertex) => vertices[vertex]);
-    if (points.length !== 3 || points.some((point) => !point)) continue;
-    const matrix = textureTransform(...points);
-    if (matrix) yield { points, matrix };
+    const a = vertices[triangles[index]], b = vertices[triangles[index + 1]], c = vertices[triangles[index + 2]];
+    if (!a || !b || !c) continue;
+    const matrix = textureTransform(a, b, c);
+    if (matrix) yield { points: [a, b, c], matrix };
   }
 }

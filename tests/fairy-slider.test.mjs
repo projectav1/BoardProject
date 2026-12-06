@@ -7,7 +7,7 @@ function element(tag) {
   const attrs = new Map();
   const listeners = new Map();
   return {
-    tag, children: [], style: {},
+    tag, children: [], style: {}, dataset: {},
     get id() { return attrs.get("id"); },
     get childElementCount() { return this.children.length; },
     setAttribute(name, value) { attrs.set(name, String(value)); },
@@ -72,34 +72,42 @@ function sliderMount() {
   });
 }
 
-test("range caption updates only the direct title text field in Edit and Play", async () => {
+test("range captions use the Editor text field and the published Unity title property", async () => {
   const label = { path: "assets/Test/Label.xml", root: parseXml(`<component size="100,20" extention="Label">
     <displayList><text id="label-text" name="title" size="100,20" text="Template text"/></displayList>
     <Label/>
+  </component>`) };
+  const button = { path: "assets/Test/Button.xml", root: parseXml(`<component size="100,20" extention="Button">
+    <displayList><text id="button-text" name="title" size="100,20" text="Button text"/></displayList>
+    <Button mode="Common"/>
   </component>`) };
   for (const type of ["ProgressBar", "Slider"]) {
     const component = { path: "assets/Test/Owner.xml", root: parseXml(`<component size="200,120"><displayList>
       <component id="direct" src="direct"><${type} value="58" max="100"/></component>
       <component id="wrapped" src="wrapped" xy="0,60"><${type} value="58" max="100"/></component>
+      <component id="action-title" src="action" xy="100,0"><${type} value="58" max="100"/></component>
     </displayList></component>`) };
     const templates = [
       ["direct", '<text id="caption" name="title" size="100,20" text="Replace this"/>'],
       ["wrapped", '<component id="caption" name="title" src="label"><Label title="Loading (%58)"/></component>'],
+      ["action", '<component id="caption" name="title" src="button"><Button title="Action (%58)"/></component>'],
     ].map(([id, caption]) => ({
       id, path: `assets/Test/${id}.xml`, root: parseXml(`<component size="100,50" extention="${type}">
         <displayList>${caption}<text id="title" xy="0,22" size="100,20" text="Keep this"/></displayList><${type}/>
       </component>`),
     }));
-    const byPath = new Map([["label", label], ...templates.map((entry) => [entry.id, entry])]
+    const byPath = new Map([["label", label], ["button", button], ...templates.map((entry) => [entry.id, entry])]
       .map(([id, entry]) => [entry.path, { ...entry, id }]));
     const catalog = { resources: [...byPath.values()].map(({ id, path }) =>
       ({ id, path, kind: "component", name: path.split("/").at(-1), packageId: "fixture1", packageName: "Test" })) };
-    for (const onInteraction of [undefined, () => {}]) {
+    for (const [engine, onInteraction] of [[undefined, undefined], ["Unity", undefined], [undefined, () => {}], ["Unity", () => {}]]) {
       const mount = sliderMount();
-      await renderPreview({ mount, component, loadComponent: (path) => byPath.get(path), catalog, options: { onInteraction } });
+      await renderPreview({ mount, component, loadComponent: (path) => byPath.get(path), catalog: { ...catalog, engine }, options: { onInteraction } });
       const svg = [...descendants(mount)];
       const captions = svg.filter((node) => node.tag === "tspan" && node.textContent).map((node) => node.textContent);
-      assert.deepEqual(captions, ["58%", "Keep this", "Loading (%58)", "Keep this"]);
+      const unity = engine === "Unity" && onInteraction;
+      assert.deepEqual(captions, ["58%", "Keep this", unity ? "58%" : "Loading (%58)", "Keep this",
+        unity ? "58%" : "Action (%58)", "Keep this"]);
     }
   }
 });

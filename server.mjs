@@ -5,7 +5,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
-import { gzip, gunzip } from 'node:zlib';
+import { constants as zlibConstants, createGzip, gzip, gunzip } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { inspectProject, parseXml, applyXmlOperations, normalizeLegacyLoader3D } from './lib/fairy-project.mjs';
 import { openFairyStore, pathKey, RequestError, sha256 } from './lib/fairy-store.mjs';
@@ -40,6 +40,8 @@ const livePanelLength = 60000;
 const livePanelLimit = 512 * 1024;
 const liveInteractionLifetime = 3000;
 const liveInteractionLimit = 32;
+const liveInteractionBatchLimit = 20;
+const liveInteractionBatchBytes = 6 * 1024;
 const liveDragMoveLimit = 8;
 const liveDragSampleLimit = 32;
 const liveDragElapsedLimit = 86_400_000;
@@ -54,7 +56,7 @@ const liveScrollKeyPattern = /^root[:/][A-Za-z0-9_:-]+(?:\/[A-Za-z0-9_:-]+)*$/;
 const liveXmlName = /^[:_\p{L}][:_\p{L}\p{M}\p{N}.\-\u00b7\u200c\u200d\u203f\u2040]{0,127}$/u;
 const prototypeKeys = new Set(['__proto__', 'constructor', 'prototype']);
 const liveMapOptions = ['pages', 'objectVisibility', 'interactions'];
-const liveObservationFields = ['scroll', 'controllers', 'buttons', 'frames', 'gears', 'positions', 'layouts', 'safeLayouts', 'loaderSizes', 'textAlpha', 'orders', 'buttonProperties'];
+const liveObservationFields = ['scroll', 'controllers', 'buttons', 'frames', 'gears', 'positions', 'layouts', 'safeLayouts', 'loaderSizes', 'textAlpha', 'orders', 'buttonProperties', 'movies', 'skeletons'];
 const liveOptions = ['device', 'orientation', 'safeArea', 'showSafeArea', 'branch', 'transition', 'sampleValues', 'playing', 'playSession',
   'hiddenIds', 'observation', 'groupScope', 'colorSpace', ...liveMapOptions];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -330,6 +332,16 @@ function validLiveOptions(options) {
         !Array.isArray(button.pages) || button.pages.some(row => !Array.isArray(row) || row.length !== 3 ||
           !['text', 'icon'].includes(row[0]) || typeof row[1] !== 'string' || typeof row[2] !== 'boolean')) ||
       observation?.textAlpha?.some(([, fallback]) => fallback !== true) ||
+      observation?.movies?.some(([key, clip]) => key.length > 500 || !liveScrollKeyPattern.test(key) ||
+        !presenceShape(clip, ['path', 'frame', 'elapsed', 'reversed', 'repeated', 'at']) || !liveControlText(clip.path, 1) ||
+        !Number.isSafeInteger(clip.frame) || clip.frame < 0 || clip.frame >= 2048 ||
+        !Number.isFinite(clip.elapsed) || clip.elapsed < 0 || clip.elapsed > Number.MAX_SAFE_INTEGER ||
+        typeof clip.reversed !== 'boolean' || typeof clip.repeated !== 'boolean' ||
+        (clip.at !== undefined && (!Number.isSafeInteger(clip.at) || clip.at < 0))) ||
+      observation?.skeletons?.some(([key, clip]) => key.length > 500 || !liveScrollKeyPattern.test(key) ||
+        !presenceShape(clip, ['path', 'animation', 'time', 'at']) || !liveControlText(clip.path, 1) ||
+        !liveControlText(clip.animation, 0) || !Number.isFinite(clip.time) || clip.time < 0 || clip.time > Number.MAX_SAFE_INTEGER ||
+        (clip.at !== undefined && (!Number.isSafeInteger(clip.at) || clip.at < 0))) ||
       observation?.scroll?.some(([, point]) => !presencePoint(point, -Number.MAX_VALUE, Number.MAX_VALUE)) ||
       observation?.positions?.some(([, items]) => !liveMap(items) ||
         items.some(([, point]) => !presencePoint(point, -liveCoordinateLimit, liveCoordinateLimit))) ||
@@ -359,10 +371,12 @@ function validLiveOptions(options) {
   return inspect(options, 0);
 }
 
-function validLiveScene(scene) {
+function validLiveScene(scene, validated) {
   if (!presenceShape(scene, ['root', 'options', 'selection', 'editing', 'panels']) || scene.root?.tag !== 'component' ||
-      scene.root.key !== '0' || typeof scene.editing !== 'boolean' || !liveKeys(scene.selection) || !validLiveOptions(scene.options) ||
-      (scene.panels !== undefined && !validLivePanels(scene.panels))) return false;
+      scene.root.key !== '0' || typeof scene.editing !== 'boolean' || !liveKeys(scene.selection) ||
+      ((!validated || scene.options !== validated.options) && !validLiveOptions(scene.options)) ||
+      (scene.panels !== undefined && scene.panels !== validated?.panels && !validLivePanels(scene.panels))) return false;
+  if (scene.root === validated?.root) return true;
   const keys = new Set();
   function inspect(node, depth) {
     if (depth > 64 || keys.size >= liveNodeLimit || !presenceShape(node, ['tag', 'key', 'attrs', 'children']) ||
@@ -378,8 +392,21 @@ function validLiveScene(scene) {
   return inspect(scene.root, 0);
 }
 
+const liveRootLengths = new WeakMap();
+function liveSceneBytes(scene) {
+  const { root, ...fields } = scene;
+  let rootBytes = liveRootLengths.get(root);
+  if (rootBytes === undefined) {
+    rootBytes = Buffer.byteLength(JSON.stringify(root));
+    liveRootLengths.set(root, rootBytes);
+  }
+  // The other fields are required, so adding the root contributes its key, colon and comma.
+  return Buffer.byteLength(JSON.stringify(fields)) + Buffer.byteLength('"root":,') + rootBytes;
+}
+
 function validLiveDraft(live) {
-  if (!presenceShape(live, ['version', 'dirty', 'scene', 'delta', 'gesture', 'tooltip']) || !Number.isSafeInteger(live.version) ||
+  if (!presenceShape(live, ['version', 'dirty', 'scene', 'delta', 'gesture', 'tooltip', 'movieClock']) || !Number.isSafeInteger(live.version) ||
+      (live.movieClock !== undefined && !presencePoint(live.movieClock, -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER)) ||
       live.version < 1 || typeof live.dirty !== 'boolean' || (live.scene !== undefined && !validLiveScene(live.scene))) return false;
   const delta = live.delta;
   if (delta !== undefined && (live.scene !== undefined || !presenceShape(delta, ['base', 'changes']) ||
@@ -904,13 +931,22 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     for (const finish of state.waiting.values()) finish();
   }
   function expireCursors(state, now) {
-    let changed = false;
+    let expired;
     for (const [key, entry] of state.room) {
       if (now - entry.seen < cursorLifetime) continue;
       state.room.delete(key);
-      changed = true;
+      state.presenceReaders.get(key)?.close();
+      (expired ??= []).push(entry);
     }
-    if (changed) wakeCursors(state);
+    if (expired) {
+      wakeCursors(state);
+      for (const entry of expired) if (entry.live) wakeLiveView(state, entry.liveId);
+    }
+  }
+  function wakeLiveView(state, liveId) {
+    for (const reader of state.presenceReaders.values()) {
+      if (reader.followed === liveId) void reader.flush();
+    }
   }
   function waitForCursors(state, key, response) {
     return new Promise(resolve => {
@@ -1095,7 +1131,139 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     return { role: actor.role, name, avatarUrl, identity, subject: hosted ? actor.subject : undefined };
   }
 
-  async function cursorPresence(request, response, id, url, actor, language) {
+  function peerIdentity(request, id, session, actor) {
+    const local = authorizeRequest === localAuthorization && request.headers['x-atolye-user'] === undefined;
+    const peerId = sha256((local ? 'session:' + session : actor.identity) + '\n' + id).slice(0, 24);
+    return { local, peerId, key: peerId + ':' + session };
+  }
+
+  function stageInteractionDelivery(entry, now) {
+    if (!entry?.live || entry.interactionDelivery || !entry.interactions?.length) return;
+    const pending = entry.interactions.filter(({ action, expires }) => expires > now &&
+      interactionMatchesPlay(action, entry.live.scene.options));
+    // Each acknowledged batch advances with a POST sequence, shared by both delivery paths.
+    if (pending.length) entry.interactionDelivery = { version: entry.sequence, pending };
+    entry.interactions = undefined;
+  }
+
+  function livePeerDescriptor(entry, localLabel) {
+    return { id: entry.liveId, name: entry.local ? localLabel + entry.local : entry.name, color: entry.color,
+      path: entry.path, revision: entry.revision, version: entry.live.version, dirty: entry.live.dirty };
+  }
+
+  function liveWatchFrame(entry, watch, descriptor) {
+    const { version, scene, sceneVersion, sceneBase, fieldVersions, gesture, tooltip, movieClock } = entry.live;
+    if (version <= watch.version) return;
+    const frame = { ...descriptor, sceneVersion, gesture, tooltip, movieClock };
+    if (watch.delta && watch.sceneVersion >= sceneBase && watch.sceneVersion < sceneVersion) {
+      const changes = {};
+      for (const [field, changedAt] of Object.entries(fieldVersions)) {
+        if (changedAt > watch.sceneVersion) changes[field] = liveSceneField(scene, field);
+      }
+      frame.delta = { base: watch.sceneVersion, changes };
+    } else if (watch.sceneVersion !== sceneVersion) frame.scene = scene;
+    return frame;
+  }
+
+  function streamPresence(request, response, id, url, actor, language) {
+    const session = url.searchParams.get('session');
+    if (!uuidPattern.test(session ?? '')) throw invalid('İmleç oturumu geçersiz.');
+    const followed = url.searchParams.get('watch');
+    const sourceVersion = url.searchParams.get('sceneVersion');
+    const sentView = { version: Number(url.searchParams.get('version') ?? 0),
+      sceneVersion: sourceVersion === null ? undefined : Number(sourceVersion), delta: true };
+    if (followed !== null && (!livePeerPattern.test(followed) || !Number.isSafeInteger(sentView.version) || sentView.version < 0 ||
+        sentView.sceneVersion !== undefined && (!Number.isSafeInteger(sentView.sceneVersion) ||
+          sentView.sceneVersion < 1 || sentView.sceneVersion > sentView.version))) {
+      throw invalid('Canlı izleme isteği geçersiz.');
+    }
+    const { key } = peerIdentity(request, id, session, actor);
+    const state = cursors.get(id);
+    const path = url.searchParams.get('path');
+    const revision = fileRevision(url);
+    const matches = (entry) => entry?.active && (followed ? entry.watchId === followed : entry.live) && entry.path === path &&
+      entry.revision === revision && Date.now() - entry.seen < cursorLifetime;
+    if (!matches(state?.room.get(key))) return response.writeHead(204, { 'Cache-Control': 'no-store' }).end();
+    if (response.destroyed) return;
+    const readers = state.presenceReaders;
+    readers.get(key)?.close();
+    let sending = false, sent = 0, timer;
+    const localLabel = language === 'tr' ? 'Yerel oturum ' : 'Local session ';
+    const publisher = (own) => {
+      if (!followed) return;
+      for (const entry of state.room.values()) {
+        if (entry !== own && entry.liveId === followed && entry.active && entry.live &&
+            Date.now() - entry.seen < cursorLifetime) return entry;
+      }
+    };
+    const reader = { close, flush, followed };
+    readers.set(key, reader);
+    response.once('close', cleanup);
+    const compressed = Boolean(followed) && acceptsGzip(request.headers['accept-encoding']);
+    const output = compressed ? createGzip({ level: 1, flush: zlibConstants.Z_SYNC_FLUSH }) : response;
+    output.on('drain', () => void flush());
+    if (compressed) {
+      output.on('error', error => response.destroy(error));
+      response.on('drain', () => void flush());
+      output.pipe(response);
+    }
+    response.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no', Vary: 'Accept-Encoding',
+      ...(compressed && { 'Content-Encoding': 'gzip' }) });
+    output.write('\n');
+    timer = setInterval(() => void flush(true), cursorLifetime).unref();
+    void flush();
+
+    function cleanup() {
+      clearInterval(timer);
+      if (readers.get(key) === reader) readers.delete(key);
+      if (compressed) output.destroy();
+    }
+    function close() {
+      clearInterval(timer);
+      if (readers.get(key) === reader) readers.delete(key);
+      if (output.writableNeedDrain || response.writableNeedDrain) response.destroy();
+      else if (!response.destroyed) output.end();
+    }
+    async function flush(heartbeat = false) {
+      let entry = state.room.get(key);
+      if (!matches(entry)) return close();
+      if (sending || output.writableNeedDrain || response.writableNeedDrain) return;
+      const source = publisher(entry);
+      const viewPending = followed && (source ? source.live.version > sentView.version : sentView.version > 0);
+      if (!heartbeat && !viewPending && (followed || !entry.interactions?.length && !(entry.interactionDelivery?.version > sent))) return;
+      sending = true;
+      try {
+        const current = await auth(request, id, !followed);
+        if (response.destroyed || readers.get(key) !== reader) return;
+        entry = state.room.get(key);
+        if (!matches(entry) || current.identity !== actor.identity || current.subject !== actor.subject || current.role !== actor.role) return close();
+        if (followed) {
+          const latest = publisher(entry);
+          const liveView = latest ? liveWatchFrame(latest, sentView, livePeerDescriptor(latest, localLabel))
+            : sentView.version > 0 ? null : undefined;
+          if (liveView !== undefined) {
+            output.write(JSON.stringify({ liveView, presenceVersion: state.version }) + '\n');
+            // Written frames define the delta chain for this connection, independently of POST acknowledgements.
+            sentView.version = liveView?.version ?? 0;
+            sentView.sceneVersion = liveView?.sceneVersion;
+          } else if (heartbeat) output.write('\n');
+        } else {
+          const now = Date.now();
+          stageInteractionDelivery(entry, now);
+          const delivery = entry.interactionDelivery;
+          if (delivery?.version > sent) {
+            const interactions = delivery.pending.filter(({ expires }) => expires > now).map(({ action }) => action);
+            if (interactions.length) output.write(JSON.stringify({ interactions, interactionVersion: delivery.version }) + '\n');
+            sent = delivery.version;
+          } else if (heartbeat) output.write('\n');
+        }
+      } catch { close(); }
+      finally { sending = false; }
+    }
+  }
+
+  async function cursorPresence(request, response, id, url, actor, language, requestTime) {
     const suppliedPath = url.searchParams.get('path');
     const path = suppliedPath === null ? undefined : projectPath(suppliedPath);
     if (path && (!projectAssets.test(path) || extname(path).toLowerCase() !== '.xml' || /^package(?:_branch)?\.xml$/i.test(basename(path)))) {
@@ -1103,7 +1271,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     }
     const editor = actor.role === 'editor';
     const input = await jsonBody(request, false, editor ? liveBodyLimit : liveViewerBodyLimit, editor);
-    const { session, sequence, point, area = 'canvas', screen, target, live, watch, interaction, interactionAck,
+    const { session, sequence, point, area = 'canvas', screen, target, live, watch, interaction, interactionBatch, interactionAck,
       interactionSequence, since, active = true } = input;
     if (typeof session !== 'string' || !uuidPattern.test(session) || !Number.isSafeInteger(sequence) || sequence < 1 ||
         typeof active !== 'boolean' || since !== undefined && (!Number.isSafeInteger(since) || since < 0) ||
@@ -1127,9 +1295,13 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
           watch.sceneVersion < 1 || watch.sceneVersion > watch.version))) {
       throw invalid(language === 'tr' ? 'Canlı izleme isteği geçersiz.' : 'The live watch request is invalid.');
     }
-    if (interaction !== undefined && (!active || !watch || !validLiveInteraction(interaction)) ||
+    const commands = interactionBatch ?? (interaction === undefined ? [] : [interaction]);
+    if (interactionBatch !== undefined && (interaction !== undefined || !Array.isArray(interactionBatch) ||
+        !interactionBatch.length || interactionBatch.length > liveInteractionBatchLimit ||
+        Buffer.byteLength(JSON.stringify(interactionBatch)) > liveInteractionBatchBytes || interactionSequence === undefined) ||
+        !Array.isArray(commands) || commands.some(action => !active || !watch || !validLiveInteraction(action)) ||
         interactionAck !== undefined && (!Number.isSafeInteger(interactionAck) || interactionAck < 0 || interactionAck >= sequence) ||
-        interactionSequence !== undefined && (interaction === undefined || !Number.isSafeInteger(interactionSequence) ||
+        interactionSequence !== undefined && (!commands.length || !Number.isSafeInteger(interactionSequence) ||
           interactionSequence < 1 || interactionSequence > sequence)) {
       throw invalid(language === 'tr' ? 'Canlı etkileşim isteği geçersiz.' : 'The live interaction request is invalid.');
     }
@@ -1147,19 +1319,17 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     if (revision > head) throw new RequestError(404, 'revision_not_found', 'Bu revizyon bulunamadı.', { revision: head });
     const component = path ? store.file(id, path, revision).path : undefined;
     let state = cursors.get(id);
-    if (!state) cursors.set(id, state = { room: new Map(), waiting: new Map(), version: 0 });
+    if (!state) cursors.set(id, state = { room: new Map(), waiting: new Map(), presenceReaders: new Map(), noteVersions: new Map(), version: 0 });
     const { room } = state;
     let now = Date.now();
     expireCursors(state, now);
 
-    const localSession = authorizeRequest === localAuthorization && request.headers['x-atolye-user'] === undefined;
-    const peerId = sha256((localSession ? 'session:' + session : actor.identity) + '\n' + id).slice(0, 24);
-    const key = peerId + ':' + session;
+    const { local: localSession, peerId, key } = peerIdentity(request, id, session, actor);
     const previous = room.get(key);
     const liveId = previous?.liveId ?? (localSession ? peerId : sha256(key).slice(0, 24));
     const fresh = !previous || sequence > previous.sequence;
     const receivedInteraction = previous?.interactionSequence ?? 0;
-    const enqueueInteraction = fresh && interaction !== undefined &&
+    const enqueueInteraction = fresh && commands.length > 0 &&
       (interactionSequence === undefined || interactionSequence > receivedInteraction);
     let interactions;
     if (fresh) {
@@ -1197,10 +1367,11 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
               livePanelFields.some(field => changes[field] != null)) {
             throw invalid(language === 'tr' ? 'Canlı panel değişikliği geçersiz.' : 'The live panel update is invalid.');
           }
-          scene = patchLiveScene(scene, changes);
-          if (!validLiveScene(scene) || Buffer.byteLength(JSON.stringify(scene)) > liveBodyLimit) {
+          const patched = patchLiveScene(scene, changes);
+          if (!validLiveScene(patched, scene) || liveSceneBytes(patched) > liveBodyLimit) {
             throw invalid(language === 'tr' ? 'Canlı taslak veya sahne geçersiz.' : 'The live draft or scene is invalid.');
           }
+          scene = patched;
           fieldVersions = { ...fieldVersions };
           for (const field of Object.keys(changes)) fieldVersions[field] = live.version;
           if (changes.panels === false) {
@@ -1210,6 +1381,9 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
         liveVersion = live.version;
         publication = { version: live.version, dirty: live.dirty, scene, sceneBase, fieldVersions,
           sceneVersion: live.scene || live.delta ? live.version : publication.sceneVersion, gesture: live.gesture,
+          movieClock: live.movieClock?.[0] === performance.timeOrigin &&
+            (scene.options.observation?.movies?.length || scene.options.observation?.skeletons?.length)
+            ? live.movieClock : undefined,
           tooltip: scene.options.playing === true ? live.tooltip ?? undefined : undefined };
       }
       let queued, interactionDelivery;
@@ -1235,23 +1409,38 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       room.set(key, { peerId, name: actor.name, local: localSession ? session.slice(0, 4).toUpperCase() : null, color, path: component,
         revision, area, point, screen, target, sequence, active, watchId: watch?.id, seen: now, moved: moved ? now : previous.moved,
         liveId, liveVersion, live: publication, interactions: queued, interactionDelivery,
-        interactionSequence: enqueueInteraction && interactionSequence !== undefined ? interactionSequence : receivedInteraction });
+        interactionSequence: enqueueInteraction && interactionBatch === undefined && interactionSequence !== undefined ? interactionSequence : receivedInteraction });
+      void state.presenceReaders.get(key)?.flush();
       if (moved || active !== previous?.active || publication !== previous?.live || watch?.id !== previous?.watchId ||
           actor.name !== previous?.name || color !== previous?.color || Boolean(screen) !== Boolean(previous?.screen) ||
           screen?.some((axis, index) => axis !== previous?.screen?.[index])) wakeCursors(state);
+      if (publication !== previous?.live) wakeLiveView(state, liveId);
     }
     if (enqueueInteraction) {
       for (const [sessionKey, entry] of room) {
-        if (sessionKey === key || !entry.active || !entry.live || watch?.id !== entry.liveId ||
-            interaction.path !== entry.path || interaction.revision !== entry.revision ||
-            !interactionMatchesPlay(interaction, entry.live.scene.options)) continue;
-        const action = { ...interaction, role: actor.role };
-        if (livePlayKinds.has(action.kind) && action.kind !== 'play') action.origin = liveId;
-        if (queueLiveInteraction(entry, action, now)) wakeCursors(state);
+        if (sessionKey === key || !entry.active || !entry.live || watch?.id !== entry.liveId) continue;
+        const destination = interactionBatch === undefined ? entry : { ...entry, interactions: [...(entry.interactions ?? [])] };
+        for (const interaction of commands) {
+          if (interaction.path !== entry.path || interaction.revision !== entry.revision ||
+              !interactionMatchesPlay(interaction, entry.live.scene.options)) continue;
+          const action = { ...interaction, role: actor.role };
+          if (livePlayKinds.has(action.kind) && action.kind !== 'play') action.origin = liveId;
+          if (queueLiveInteraction(destination, action, now)) {
+            if (interactionBatch === undefined) wakeCursors(state);
+          } else if (interactionBatch !== undefined) {
+            throw new RequestError(429, 'presence_limit', 'Live interaction queue is full.');
+          }
+        }
+        if (interactionBatch !== undefined) {
+          entry.interactions = destination.interactions;
+          wakeCursors(state);
+        }
+        void state.presenceReaders.get(sessionKey)?.flush();
         break;
       }
+      if (interactionBatch !== undefined) room.get(key).interactionSequence = interactionSequence;
     }
-    if (active && fresh && since === state.version && live === undefined && interaction === undefined &&
+    if (active && fresh && since === state.version && live === undefined && !commands.length &&
         interactionAck !== undefined && !room.get(key)?.interactionDelivery) {
       await waitForCursors(state, key, response);
       if (response.destroyed) return;
@@ -1263,11 +1452,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       head = store.workspace(id).revision;
       now = Date.now();
       const entry = room.get(key);
-      if (entry?.sequence === sequence && entry.live && entry.interactions?.length) {
-        const pending = entry.interactions.filter(({ expires }) => expires > now);
-        if (pending.length) entry.interactionDelivery = { version: sequence, pending };
-        entry.interactions = undefined;
-      }
+      if (entry?.sequence === sequence) stageInteractionDelivery(entry, now);
     }
     const localLabel = language === 'tr' ? 'Yerel oturum ' : 'Local session ';
     const peers = new Map();
@@ -1283,22 +1468,11 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       if (viewing.path) participants.push({ id: entry.peerId, liveId: entry.liveId, name, color: entry.color,
         path: viewing.path, revision: viewing.revision, self: sessionKey === key });
       if (entry.live && sessionKey !== key) {
-        const { version, dirty, scene, sceneVersion, sceneBase, fieldVersions, gesture, tooltip } = entry.live;
-        const descriptor = { id: entry.liveId, name, color: entry.color,
-          path: entry.path, revision: entry.revision, version, dirty };
+        const descriptor = livePeerDescriptor(entry, localLabel);
         livePeers.push(descriptor);
         if (watch?.id === entry.liveId) {
           watchedCursor = entry;
-          if (version > watch.version) {
-            liveView = { ...descriptor, sceneVersion, gesture, tooltip };
-            if (watch.delta && watch.sceneVersion >= sceneBase && watch.sceneVersion < sceneVersion) {
-              const changes = {};
-              for (const [field, changedAt] of Object.entries(fieldVersions)) {
-                if (changedAt > watch.sceneVersion) changes[field] = liveSceneField(scene, field);
-              }
-              liveView.delta = { base: watch.sceneVersion, changes };
-            } else if (watch.sceneVersion !== sceneVersion) liveView.scene = scene;
-          }
+          liveView = liveWatchFrame(entry, watch, descriptor);
         }
       }
       if (!entry.point || entry.peerId === peerId || (entry.area === 'canvas' && (entry.path !== component || entry.revision !== revision)) ||
@@ -1323,11 +1497,18 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       followedOnly: entry === watchedCursor && (entry.peerId === peerId ||
         entry.area === 'canvas' && (entry.path !== component || entry.revision !== revision)),
     })), livePeers, participants, liveView, interactions, interactionVersion,
+      noteVersions: [...new Set([component, watchedCursor?.path].filter(Boolean))].map(path => [path, state.noteVersions.get(path) ?? 0]),
       interactionReliable: interactionAck !== undefined ? true : undefined,
+      interactionBatch: interactionAck !== undefined ? true : undefined,
+      interactionStream: editor && interactionAck !== undefined ? true : undefined,
+      presenceSceneStream: true,
       playSessionScoped: interactionAck !== undefined ? true : undefined,
       presenceGzip: editor || undefined,
       presenceSceneDelta: true,
       tooltipPresence: true,
+      moviePlaybackPresence: true,
+      skeletonPlaybackPresence: true,
+      presenceClock: [performance.timeOrigin, requestTime, performance.now()],
       interactionSequence: interactionSequence !== undefined && interactionSequence <= own?.interactionSequence ? interactionSequence : undefined,
       publishedVersion: own?.live?.version ?? 0 }, 200, undefined, liveView && request);
   }
@@ -1465,7 +1646,11 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
     const [, , id, action] = parts;
     if (parts.length !== 4 || !uuidPattern.test(id ?? '')) throw new RequestError(404, 'not_found', 'İşlem bulunamadı.');
     if (request.method === 'POST' && action === 'presence') {
-      return cursorPresence(request, response, id, url, await auth(request, id), language);
+      const requestTime = performance.now();
+      return cursorPresence(request, response, id, url, await auth(request, id), language, requestTime);
+    }
+    if (request.method === 'GET' && action === 'presence') {
+      return streamPresence(request, response, id, url, await auth(request, id, !url.searchParams.has('watch')), language);
     }
     const actor = await auth(request, id, request.method !== 'GET');
 
@@ -1497,6 +1682,7 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
         throw invalid('Notlar bir FairyGUI bileşenine bağlanır.');
       }
       store.file(id, path, fileRevision(url));
+      let changed = false;
       if (request.method === 'POST') {
         const input = await jsonBody(request);
         const message = typeof input?.text === 'string' ? input.text.trim() : '';
@@ -1511,11 +1697,17 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
         }
         const target = anchor && { id: anchor.id, x: anchor.x, y: anchor.y };
         store.saveNote(id, path, { id: input.id, x: input.x, y: input.y, text: message, avatarUrl: actor.avatarUrl, anchor: target }, actor.name);
+        changed = true;
       } else if (request.method === 'DELETE') {
         const noteId = url.searchParams.get('note');
         if (!uuidPattern.test(noteId ?? '')) throw invalid('Not kimliği geçersiz.');
-        store.deleteNote(id, path, noteId);
+        changed = store.deleteNote(id, path, noteId).changes > 0;
       } else if (request.method !== 'GET') throw new RequestError(405, 'method_not_allowed', 'İşlem desteklenmiyor.');
+      const state = cursors.get(id);
+      if (changed && state) {
+        wakeCursors(state);
+        state.noteVersions.set(path, state.version);
+      }
       return json(response, { notes: store.notes(id, path) });
     }
     if (action === 'image-resource') {

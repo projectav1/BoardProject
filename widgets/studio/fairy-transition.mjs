@@ -9,12 +9,98 @@ const enabled = (value) => value === true || value === "true" || value === "1" |
 const tuple = (value) => Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [value];
 const lerp = (from, to, progress) => from + (to - from) * progress;
 const unit = (value) => Math.min(1, Math.max(0, value));
+
+export function readTransitionAnimation(value) {
+  const [frame, playing, animationName, skinName] = tuple(value);
+  const number = finiteNumber(frame, NaN);
+  return {
+    frame: Number.isFinite(number) ? Math.trunc(number) : undefined,
+    playing: playing === "p",
+    animationName: animationName === "-" ? undefined : animationName,
+    skinName: skinName === "-" ? undefined : skinName,
+  };
+}
+
+export function writeTransitionAnimation({ frame, playing, animationName, skinName }) {
+  const parts = [frame ?? "-", playing ? "p" : "s"];
+  if (animationName != null || skinName != null) parts.push(animationName ?? "-", skinName ?? "-");
+  return parts.join(",");
+}
+
+export function seekTransitionAnimation(items, time, frame) {
+  // The editor starts counting clip time at the first Animation cue.
+  let playingSince;
+  let elapsed = 0;
+  let reached = false;
+  for (const item of items) {
+    if (item.start > time + 1e-9) break;
+    if (item.type !== "Animation") continue;
+    const value = item.value ?? item.endValue ?? item.startValue;
+    if (value === undefined) continue;
+    reached = true;
+    const next = readTransitionAnimation(value);
+    if (next.frame >= 0) {
+      frame = next.frame;
+      elapsed = 0;
+      playingSince = next.playing ? item.start : undefined;
+    } else if (next.playing) playingSince ??= item.start;
+    else if (playingSince !== undefined) {
+      elapsed += item.start - playingSince;
+      playingSince = undefined;
+    }
+  }
+  if (!reached) return;
+  if (playingSince !== undefined) elapsed += Math.max(0, time - playingSince);
+  return { frame, milliseconds: elapsed * 1000 };
+}
+
+export function movieTimelineSteps(tracks) {
+  const manual = (tracks ?? []).filter(({ manual }) => manual).sort((left, right) => left.movieOrder - right.movieOrder);
+  const steps = [];
+  for (const { items, time, movieTime = time } of manual) {
+    if (movieTime > 1e-9) {
+      const step = seekTransitionAnimation(items, movieTime);
+      if (step) steps.push(step);
+    } else {
+      // At a call's exact start the editor applies the keys directly, including unset frame slots.
+      for (const item of items) {
+        if (item.start > 1e-9) break;
+        if (item.type !== "Animation") continue;
+        const value = item.value ?? item.endValue ?? item.startValue;
+        if (value === undefined) continue;
+        const { frame } = readTransitionAnimation(value);
+        steps.push({ frame: frame >= 0 ? frame : undefined, milliseconds: 0, atStart: true });
+      }
+    }
+  }
+  return steps.length ? steps : undefined;
+}
+
+export function moviePlaybackCommands(tracks, after = -Infinity) {
+  const commands = [];
+  for (const { items, time, began, manual, stoppedAt } of tracks ?? []) {
+    if (manual || !Number.isFinite(began) || Math.min(began + time, stoppedAt ?? Infinity) <= after + 1e-9) continue;
+    for (const item of items) {
+      if (item.start > time + 1e-9) break;
+      const at = Math.min(began + item.start, stoppedAt ?? Infinity);
+      if (item.type !== "Animation" || at <= after + 1e-9) continue;
+      const value = item.value ?? item.endValue ?? item.startValue;
+      if (value === undefined) continue;
+      const { frame, playing } = readTransitionAnimation(value);
+      commands.push({ at, frame: frame >= 0 ? frame : undefined, playing });
+    }
+  }
+  return commands.sort((left, right) => left.at - right.at);
+}
+
 const vectorTypes = new Map([
   ["XY", ["xy", [0, 0]]], ["Size", ["size", [0, 0]]], ["Scale", ["scale", [1, 1]]],
   ["Pivot", ["pivot", [0, 0]]], ["Skew", ["skew", [0, 0]]],
   ["Alpha", ["alpha", [1]]], ["Rotation", ["rotation", [0]]],
   ["ColorFilter", ["colorFilter", [0, 0, 0, 0]]]
 ]);
+const tweenTypes = new Set(["XY", "Size", "Scale", "Skew", "Alpha", "Rotation", "Color", "ColorFilter"]);
+const plainFrameFields = new Set(["type", "target", "time", "value", "label", "tween"]);
 const easingFamilies = ["sine", "quad", "cubic", "quart", "quint", "expo", "circ", "elastic", "back", "bounce"];
 const parsedCurves = new WeakMap();
 
@@ -46,18 +132,97 @@ function transitionExtents(items) {
   return { authoredDuration, finiteDuration, duration: infinite ? Infinity : finiteDuration };
 }
 
+export function transitionSupportsTween(type) {
+  return tweenTypes.has(type);
+}
+
+export function durationlessTransition(attrs) {
+  return transitionSupportsTween(attrs.type) && enabled(attrs.tween) && finiteNumber(attrs.duration) <= 0;
+}
+
+export function singleTransitionFields(attrs) {
+  return { value: attrs.startValue ?? attrs.value ?? attrs.endValue ?? null, tween: null, duration: null, startValue: null, endValue: null,
+    ease: null, customEase: null, repeat: null, yoyo: null, label2: null, path: null };
+}
+
+const transitionFrameTime = (attrs) => Math.max(0, finiteNumber(attrs.time));
+const sameTransitionTrack = (left, right) => left.type === right.type && (left.target ?? "") === (right.target ?? "");
+const transitionFrameValue = (attrs) => enabled(attrs.tween) ? attrs.startValue ?? attrs.value : attrs.value ?? attrs.startValue;
+
+export function transitionTweenEdit(transition, item, active) {
+  const { attrs } = item;
+  if (!transitionSupportsTween(attrs.type) || active === enabled(attrs.tween)) return;
+  const peers = transition.children.filter((node) => node.tag === "item" && node !== item && sameTransitionTrack(node.attrs, attrs));
+  const time = transitionFrameTime(attrs);
+  if (active) {
+    let next, until = Infinity;
+    for (const peer of peers) {
+      const at = transitionFrameTime(peer.attrs);
+      if (at <= time || at > until) continue;
+      next = peer;
+      until = at;
+    }
+    const start = attrs.value ?? attrs.startValue ?? null;
+    const end = next && transitionFrameValue(next.attrs);
+    const consume = end != null && !enabled(next.attrs.tween) && !next.children?.length &&
+      Object.keys(next.attrs).every((attribute) => plainFrameFields.has(attribute));
+    return {
+      fields: { tween: "true", value: null, startValue: start, endValue: end ?? attrs.endValue ?? start,
+        duration: end != null ? String(until - time) : null, label2: end != null ? next.attrs.label ?? null : null },
+      ...(consume && { remove: next.key }),
+    };
+  }
+  const duration = finiteNumber(attrs.duration);
+  const endTime = time + duration;
+  const fields = singleTransitionFields(attrs);
+  if (duration <= 0 || attrs.endValue == null || peers.some((peer) => transitionFrameTime(peer.attrs) === endTime)) return { fields };
+  return { fields, insert: { time: String(endTime), type: attrs.type, ...(attrs.target && { target: attrs.target }),
+    value: attrs.endValue, ...(attrs.label2 != null && { label: attrs.label2 }) } };
+}
+
+export function transitionBoundaryEdits(transition, item, attribute) {
+  const { attrs } = item;
+  const active = enabled(attrs.tween);
+  const label = attribute === "label" || attribute === "label2";
+  const end = attribute === "endValue" || attribute === "label2";
+  const duration = finiteNumber(attrs.duration);
+  if (!transitionSupportsTween(attrs.type) || end && (!active || duration <= 0) ||
+      !label && !end && attribute !== (active ? "startValue" : "value")) return [];
+  const time = transitionFrameTime(attrs) + (end ? duration : 0);
+  const peers = [];
+  for (const peer of transition.children) {
+    if (peer.tag !== "item" || peer === item || !sameTransitionTrack(attrs, peer.attrs)) continue;
+    const frame = transitionFrameTime(peer.attrs);
+    const tween = enabled(peer.attrs.tween);
+    const length = finiteNumber(peer.attrs.duration);
+    if (end && frame === time) peers.push({ node: peer, attribute: label ? "label" : tween ? "startValue" : "value" });
+    else if (tween && length > 0 && frame + length === time) peers.push({ node: peer, attribute: label ? "label2" : "endValue" });
+  }
+  return peers;
+}
+
 export function readTransition(node) {
   const attrs = node?.attrs ?? {};
   const authoredRate = finiteNumber(attrs.frameRate, 24);
   const frameRate = authoredRate > 0 ? authoredRate : 24;
-  const items = (node?.children ?? []).filter((item) => item.tag === "item").map((item, index) => {
-    const value = item.attrs ?? {};
+  const rows = (node?.children ?? []).filter((item) => item.tag === "item");
+  const frameKey = (attrs, frame) => JSON.stringify([attrs.type, attrs.target ?? "", frame]);
+  const frames = rows.some(({ attrs }) => transitionSupportsTween(attrs?.type) && enabled(attrs.tween) && finiteNumber(attrs.duration) > 0)
+    ? new Map(rows.filter(({ attrs }) => attrs).map(({ attrs }) => [frameKey(attrs, transitionFrameTime(attrs)), attrs])) : null;
+  const items = rows.map((item, index) => {
+    const source = item.attrs ?? {};
+    const next = frames && transitionSupportsTween(source.type) && enabled(source.tween) && finiteNumber(source.duration) > 0
+      ? frames.get(frameKey(source, transitionFrameTime(source) + finiteNumber(source.duration))) : null;
+    const end = next && transitionFrameValue(next);
+    const value = end != null ? { ...source, endValue: end, label2: next.label } : source;
     const shake = value.type === "Shake" ? readShake(value) : undefined;
     const cue = readCue(value);
     const alpha = value.type === "Alpha";
-    const tween = !shake && !cue && enabled(value.tween) && (!alpha || value.endValue != null);
+    const instant = durationlessTransition(value);
+    const tween = !shake && !cue && !instant && enabled(value.tween) && (!alpha || value.endValue != null);
     return {
       ...value,
+      ...(instant && { tween: false, value: value.startValue ?? value.value ?? value.endValue }),
       ...(alpha && (tween ? { tween, startValue: finiteNumber(value.startValue, 1), endValue: finiteNumber(value.endValue, 1) }
         : { tween, value: finiteNumber(value.value ?? value.startValue, 1) })),
       sourceOrder: index,
@@ -256,11 +421,11 @@ export function sampleTransition(attrs, items, time, onUnsupported = () => {}, c
     if (["Visible", "Text", "Icon", "Animation"].includes(item.type)) {
       if (value === undefined) continue;
       if (item.type === "Animation") {
-        const [frame, playing, animationName, skinName] = tuple(value);
-        if (finiteNumber(frame, -1) >= 0) tracks.set("frame", () => frame);
-        if (playing != null && playing !== "") tracks.set("playing", () => playing === "p" || enabled(playing));
-        if (animationName) tracks.set("animationName", () => animationName);
-        if (skinName) tracks.set("skinName", () => skinName);
+        const { frame, playing, animationName, skinName } = readTransitionAnimation(value);
+        if (frame >= 0) tracks.set("frame", () => frame);
+        tracks.set("playing", () => playing);
+        if (animationName !== undefined) tracks.set("animationName", () => animationName);
+        if (skinName !== undefined) tracks.set("skinName", () => skinName);
       } else {
         const key = { Visible: "visible", Text: "text", Icon: "url" }[item.type];
         tracks.set(key, () => item.type === "Visible" ? enabled(value) : value);

@@ -21,7 +21,7 @@ function sample(track, now) {
   const { transition, start, count, end } = track;
   if (now < start) return { transition, time: 0, cycle: 0, active: true, waiting: true };
   const head = playhead(transition, end ?? now - start, count, end);
-  return { transition, ...head, began: start + head.shift, active: end === undefined && head.active, waiting: false };
+  return { transition, ...head, began: start + head.shift, active: end === undefined && head.active, waiting: false, stoppedAt: track.stoppedAt };
 }
 
 function begin(transition, now, times, delay) {
@@ -34,7 +34,7 @@ function finish(track, at, complete) {
   if (result.waiting) return null;
   const { duration, finiteDuration } = track.transition;
   const end = complete ? result.shift + (Number.isFinite(duration) ? duration : finiteDuration ?? result.time) : result.elapsed;
-  return { ...track, end, quiet: true };
+  return { ...track, end, quiet: true, stoppedAt: complete ? at : undefined };
 }
 
 export function attachTransitionCues(transition, invocations) {
@@ -69,8 +69,11 @@ export function nestedFrames(frame) {
   for (const { model, start, stopAfter, targetKey, playTimes } of frame.transition.invocations ?? []) {
     if (frame.time + 1e-9 < start) continue;
     const progress = playhead(model, frame.time - start, cycles(playTimes), stopAfter);
+    // A manual movie seek uses the caller's frame offset even past the child transition's duration.
+    const offset = Math.max(0, Math.min((frame.movieTime ?? frame.time) - start, stopAfter ?? Infinity));
+    const movieTime = frame.manual ? Math.max(0, offset * frame.transition.frameRate / model.frameRate - progress.shift) : undefined;
     result.push({ transition: model, ...progress, targetKey, active: frame.active && progress.active,
-      began: (frame.began ?? 0) + start + progress.shift, manual: frame.manual });
+      began: (frame.began ?? 0) + start + progress.shift, manual: frame.manual, movieTime, stoppedAt: frame.stoppedAt });
   }
   return result;
 }

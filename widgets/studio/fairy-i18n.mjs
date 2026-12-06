@@ -14,8 +14,17 @@ export async function initYouTrackLanguage(host, app) {
   const key = typeof accountId === "string" && accountId ? "atolye-v1:language:" + accountId : null;
   if (!supported(explicit)) {
     let stored;
-    if (key) {
-      try { stored = await host?.storage?.getItem(key); } catch {}
+    if (key && host?.storage) {
+      let timer;
+      try {
+        stored = await Promise.race([
+          host.storage.getItem(key),
+          new Promise(resolve => { timer = setTimeout(resolve, 500); }),
+        ]);
+      } catch {
+      } finally {
+        clearTimeout(timer);
+      }
     }
     const hostLocale = app?.locale?.toLowerCase().split(/[-_]/)[0];
     locale = supported(stored) ? stored : supported(hostLocale) ? hostLocale : "en";

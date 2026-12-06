@@ -11,6 +11,33 @@ import { prepareResourcePackage, readResourcePackage } from '../lib/fairy-transf
 import { sourceZip } from '../lib/fairy-zip.mjs';
 import { createServer } from '../server.mjs';
 
+test('resource package import accepts the empty native publish name alongside atlas settings', async () => {
+  async function archive(publish) {
+    const contents = {
+      'package.xml': '<packageDescription id="native01"><resources><component id="view" name="View.xml"/></resources>' +
+        publish + '</packageDescription>',
+      'View.xml': '<component size="80,60"/>',
+    };
+    const entries = Object.entries(contents).map(([path, text]) => {
+      const data = Buffer.from(text);
+      return { path, data, size: data.length, crc: crc32(data) };
+    });
+    const chunks = [];
+    for await (const chunk of sourceZip(entries, () => '').stream) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  }
+  const valid = await archive('<publish name="" maxAtlasSize="1024"/>');
+  const imported = readResourcePackage(valid, 'Native.fairypackage');
+  const registry = imported.files.find(({ path }) => path.endsWith('/package.xml'));
+  const publish = parseXml(registry.bytes.toString('utf8')).children.find(({ tag }) => tag === 'publish');
+  assert.deepEqual(publish.attrs, { name: '', maxAtlasSize: '1024' });
+
+  for (const invalidOption of ['name="../Outside"', 'name="" path="../Outside"']) {
+    const invalid = await archive('<publish ' + invalidOption + '/>');
+    assert.throws(() => readResourcePackage(invalid, 'Native.fairypackage'), { status: 422 });
+  }
+});
+
 test('component transfer keeps only used image density families across mixed extensions and missing optional variants', async () => {
   const registryPath = 'assets/Density/package.xml';
   const componentPath = 'assets/Density/View.xml';
@@ -69,6 +96,101 @@ test('component transfer keeps only used image density families across mixed ext
     const fullPath = 'assets/Density/' + path;
     assert.deepEqual(imported.files.find(file => file.path === fullPath).bytes, Buffer.from(source[fullPath]));
   }
+});
+
+test('component transfer closes cross-package references without colliding ids or filenames', async () => {
+  const componentPath = 'assets/Main/View.xml';
+  const source = {
+    'Main.fairy': '<projectDescription id="fixture" type="Unity"/>',
+    'assets/Main/package.xml': '<packageDescription id="main0001"><resources>' +
+      '<component id="view" name="View.xml"/>' +
+      '<image id="icon" name="Icon.png" path="/Art/"/>' +
+      '<image id="unused" name="Unused.png"/></resources></packageDescription>',
+    [componentPath]: '<component size="80,60"><displayList>' +
+      '<image id="own" src="icon" fileName="Art/Icon.png"/>' +
+      '<image id="shared" src="icon" pkg="shared01" fileName="Art/Icon.png"/>' +
+      '<image id="vector" src="vector" pkg="shared01" fileName="Art/Vector.svg"/>' +
+      '<component id="nested" src="nested" pkg="shared01" fileName="Nested.xml"/>' +
+      '<loader id="named" url="ui://Shared/Icon"/>' +
+      '<text id="text" text="A" font="ui://shared01font"/>' +
+      '</displayList></component>',
+    'assets/Main/Art/Icon.png': Buffer.from([1, 0, 255]),
+    'assets/Main/Unused.png': 'unused main',
+    'assets/Shared/package.xml': '<packageDescription id="shared01"><resources>' +
+      '<image id="icon" name="Icon.png" path="/Art/"/>' +
+      '<image id="icon2" name="Icon@2x.png" path="/Art/"/>' +
+      '<image id="vector" name="Vector.svg" path="/Art/"/>' +
+      '<component id="nested" name="Nested.xml"/>' +
+      '<font id="font" name="Glyphs.fnt" path="/Fonts/"/>' +
+      '<image id="unused" name="Unused.png"/></resources></packageDescription>',
+    'assets/Shared/Art/Icon.png': Buffer.from([2, 0, 254]),
+    'assets/Shared/Art/Icon@2x.png': Buffer.from([2, 2, 0, 254]),
+    'assets/Shared/Art/Vector.svg': '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0L8 8"/></svg>',
+    'assets/Shared/Fonts/Glyphs.fnt': 'info size=8\r\nchar id=65 img="icon" xadvance=8\r\n',
+    'assets/Shared/Nested.xml': '<component><displayList>' +
+      '<image id="local" src="icon" fileName="Art/Icon.png"/>' +
+      '<image id="third" src="icon" pkg="third001" fileName="Art/Icon.png"/>' +
+      '</displayList></component>',
+    'assets/Shared/Unused.png': 'unused shared',
+    'assets/Third/package.xml': '<packageDescription id="third001"><resources>' +
+      '<image id="icon" name="Icon.png" path="/Art/"/>' +
+      '<image id="unused" name="Unused.png"/></resources></packageDescription>',
+    'assets/Third/Art/Icon.png': Buffer.from([3, 0, 253]),
+    'assets/Third/Unused.png': 'unused third',
+  };
+  const readText = path => Buffer.from(source[path]).toString('utf8');
+  const catalog = await inspectProject(Object.keys(source), readText);
+  const put = value => {
+    const data = Buffer.from(value);
+    return { data, size: data.length, crc: crc32(data) };
+  };
+  const transfer = await prepareResourcePackage({ path: componentPath, catalog, readText, put,
+    files: Object.entries(source).map(([path, value]) => ({ path, ...put(value) })),
+  });
+  const chunks = [];
+  for await (const chunk of sourceZip(transfer.entries, () => '').stream) chunks.push(chunk);
+  const imported = readResourcePackage(Buffer.concat(chunks), 'Main.fairypackage');
+  const files = new Map(imported.files.map(({ path, bytes }) => [path, bytes]));
+  const expectedAssets = new Map([
+    ['Art/Icon.png', 'assets/Main/Art/Icon.png'],
+    ['Dependencies/Shared/Art/Icon.png', 'assets/Shared/Art/Icon.png'],
+    ['Dependencies/Shared/Art/Icon@2x.png', 'assets/Shared/Art/Icon@2x.png'],
+    ['Dependencies/Shared/Art/Vector.svg', 'assets/Shared/Art/Vector.svg'],
+    ['Dependencies/Third/Art/Icon.png', 'assets/Third/Art/Icon.png'],
+  ]);
+  assert.deepEqual([...files.keys()].sort(), ['Main.fairy', 'assets/Main/package.xml', componentPath,
+    'assets/Main/Dependencies/Shared/Nested.xml', 'assets/Main/Dependencies/Shared/Fonts/Glyphs.fnt',
+    ...[...expectedAssets.keys()].map(path => 'assets/Main/' + path)].sort());
+  for (const [target, original] of expectedAssets) {
+    assert.deepEqual(files.get('assets/Main/' + target), Buffer.from(source[original]), target);
+  }
+  const reopened = await inspectProject([...files.keys()], path => files.get(path).toString('utf8'));
+  assert.equal(reopened.packages.length, 1);
+  assert.deepEqual(reopened.warnings, []);
+  assert.equal(reopened.resources.length, 8);
+  assert.equal(new Set(reopened.resources.map(({ id }) => id)).size, 8);
+  const byPath = new Map(reopened.resources.map(resource => [resource.path, resource]));
+  const pack = reopened.packages[0];
+  function assertReference(node, relative) {
+    const resource = byPath.get('assets/Main/' + relative);
+    assert.ok(resource, relative);
+    assert.equal(node.attrs.src, resource.id);
+    assert.equal(node.attrs.pkg || pack.id, pack.id);
+    assert.equal(node.attrs.fileName, relative);
+  }
+  const view = parseXml(files.get(componentPath).toString('utf8')).children[0].children;
+  assertReference(view[0], 'Art/Icon.png');
+  assertReference(view[1], 'Dependencies/Shared/Art/Icon.png');
+  assertReference(view[2], 'Dependencies/Shared/Art/Vector.svg');
+  assertReference(view[3], 'Dependencies/Shared/Nested.xml');
+  const sharedIcon = byPath.get('assets/Main/Dependencies/Shared/Art/Icon.png');
+  const font = byPath.get('assets/Main/Dependencies/Shared/Fonts/Glyphs.fnt');
+  assert.equal(view[4].attrs.url, 'ui://' + pack.id + sharedIcon.id);
+  assert.equal(view[5].attrs.font, 'ui://' + pack.id + font.id);
+  assert.equal(files.get(font.path).toString('utf8'), 'info size=8\r\nchar id=65 img="' + sharedIcon.id + '" xadvance=8\r\n');
+  const nested = parseXml(files.get('assets/Main/Dependencies/Shared/Nested.xml').toString('utf8')).children[0].children;
+  assertReference(nested[0], 'Dependencies/Shared/Art/Icon.png');
+  assertReference(nested[1], 'Dependencies/Third/Art/Icon.png');
 });
 
 test('component transfer preserves SVG, stage sounds and atlas options', async (t) => {

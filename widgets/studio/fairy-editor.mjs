@@ -1,6 +1,6 @@
 import {
-  applyPreviewScrollGesture, cancelPreviewScrollGesture, controllerKey, dismissPreviewPopup, graphCornerRadii, groupFlag, numericResizeEdits, previewControllerPage, previewObservation, previewViewport,
-  previewSliderControl, previewSoundTarget, readEditorControllerView, refreshPreviewClips, renderPreview, roundToEven, setPreviewInputValue, stopPreviewStageSounds, storeEditorControllerView,
+  advancePreviewPositions, applyPreviewScrollGesture, cancelPreviewScrollGesture, controllerKey, dismissPreviewPopup, graphCornerRadii, groupFlag, numericResizeEdits, previewControllerPage, previewObservation, previewViewport,
+  previewSliderControl, previewSoundTarget, readEditorControllerView, refreshPreviewClips, refreshPreviewSafeArea, renderPreview, roundToEven, setPreviewInputValue, stopPreviewStageSounds, storeEditorControllerView,
 } from "./fairy-preview.mjs";
 import { previewColorSpaceKey, readPreviewColorSpace } from "./fairy-blend.mjs";
 import { createControlPanel, isControlGear } from "./fairy-control.mjs";
@@ -25,7 +25,9 @@ import { installCanvasNotes } from "./fairy-notes.mjs";
 import { installCanvasPresence, isLatestPlaySample } from "./fairy-presence.mjs";
 import { installFairyLivePanels } from "./fairy-live-panels.mjs";
 import { installFairyLiveView } from "./fairy-live-view.mjs";
-import { readTransition } from "./fairy-transition.mjs";
+import { createLiveSceneSnapshot } from "./fairy-live-scene.mjs";
+import { durationlessTransition, readTransition, readTransitionAnimation, singleTransitionFields, transitionBoundaryEdits,
+  transitionSupportsTween, transitionTweenEdit, writeTransitionAnimation } from "./fairy-transition.mjs";
 import { defaultEaseCurve, readCurveKnots, seedMotionPath, writeCurveKnots } from "./fairy-curve.mjs";
 import { createTransitionStrip } from "./fairy-transition-strip.mjs";
 import { initLanguage, locale, reloadLanguage, t } from "./fairy-i18n.mjs";
@@ -98,11 +100,16 @@ function element(tag, className, label) {
   return node;
 }
 
+const iconTemplates = new Map();
 function icon(name) {
-  const node = element("span");
-  node.setAttribute("aria-hidden", "true");
-  node.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' + (icons[name] || icons.file) + "</svg>";
-  return node;
+  const key = Object.hasOwn(icons, name) ? name : "file";
+  if (!iconTemplates.has(key)) {
+    const node = element("span");
+    node.setAttribute("aria-hidden", "true");
+    node.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' + icons[key] + "</svg>";
+    iconTemplates.set(key, node);
+  }
+  return iconTemplates.get(key).cloneNode(true);
 }
 
 function button(label, action, iconName, kind = "secondary") {
@@ -153,6 +160,7 @@ let nativePublish = false;
 let nativeLua = false;
 let nativeColorSpace, previewColorSpace = readPreviewColorSpace();
 let componentCache = new Map();
+let editorMetadataCache = new Map();
 let inspectedSkeleton;
 let draft = new Map();
 let inserts = new Map();
@@ -224,6 +232,11 @@ const canvasPresence = installCanvasPresence({
   onRevision: (revision) => void refreshTeamRevision(revision),
   onLive: (activity) => canvasLiveView.update(activity),
   onInteraction: queueLiveInteraction,
+  onNoteChanges: (paths) => {
+    if (!canRefreshTeam() || document.querySelector("dialog[open]")) return;
+    if (paths.includes(current?.path)) void canvasNotes.refresh();
+    if (canvasLiveView.followedCanvas()) void canvasLiveView.refreshNotes(paths);
+  },
 });
 const livePanels = installFairyLivePanels({
   document, canEdit: () => editable(),
@@ -590,6 +603,16 @@ function effectiveRoot(withNumbers = false, transient = []) {
 function prepareSet(key, attribute, value, adapter, update = true) {
   if (!current || busy || opening || !editable() || !isCanvasEdit()) return false;
   const source = findNode(current.root, key);
+  const inserted = !source && !adapter && inserts.get(key);
+  if (inserted?.tag === "item" && inserted.childKey === key) {
+    if ((inserted.attrs[attribute] ?? null) === value) return false;
+    const before = update ? draftState() : null;
+    const attrs = { ...inserted.attrs };
+    if (value === null) delete attrs[attribute]; else attrs[attribute] = value;
+    inserts.set(key, { ...inserted, attrs });
+    if (before) recordDraft(before);
+    return true;
+  }
   if (!adapter && ["xy", "size", "restrictSize", "default", "values"].includes(attribute)) {
     const pending = draft.get(key + ":" + attribute);
     value = geometrySourceValue(source?.tag, attribute, value, pending ? pending.value : source?.attrs[attribute]);
@@ -710,6 +733,28 @@ function pendingControllerPlan() {
   return edits.length ? controllerPatch(rootWithFields(false), edits) : { operations: [], issues: [], referenceChanges: [] };
 }
 
+function finalizeTransitionTweens(root, fields) {
+  const edited = new Map();
+  for (const patch of fields) {
+    if (patch.type !== "set" || !["type", "tween", "duration", "startValue", "endValue"].includes(patch.attribute)) continue;
+    const parent = findNode(root, patch.key.slice(0, patch.key.lastIndexOf(":")));
+    if (parent?.tag === "transition") edited.set(patch.key, { ...findNode(parent, patch.key)?.attrs });
+  }
+  if (!edited.size) return fields;
+  for (const { type, key, attribute, value } of fields) if (type === "set" && edited.has(key)) edited.get(key)[attribute] = value;
+  const result = [...fields];
+  for (const [key, attrs] of edited) {
+    if (!durationlessTransition(attrs)) continue;
+    // Without an end frame the native editor saves the starting value as a single keyframe.
+    for (const [attribute, value] of Object.entries(singleTransitionFields(attrs))) {
+      const index = result.findIndex((operation) => operation.type === "set" && operation.key === key && operation.attribute === attribute);
+      const patch = { type: "set", key, attribute, value };
+      if (index < 0) result.push(patch); else result[index] = patch;
+    }
+  }
+  return result;
+}
+
 function pendingOperations(plan = pendingControllerPlan()) {
   const fields = [...draft.values()].filter(({ type }) => type === "set");
   const error = plan.issues.find(({ severity }) => severity === "error");
@@ -746,10 +791,15 @@ function pendingOperations(plan = pendingControllerPlan()) {
   const rendered = operations.length && inserts.size ? effectiveRoot() : null;
   const additions = [...inserts.values()].filter(({ key }) => retained(key)).map(({ key, tag, attrs, childKey = key + ":draft" }) => {
     const adapter = rendered && findNode(rendered, key)?.children.find((node) => node.key === childKey && node.tag === tag);
-    return { type: "insert", key, xml: xmlTag(tag, adapter?.attrs ?? attrs) };
+    let source = adapter?.attrs ?? attrs;
+    if (tag === "item" && findNode(current.root, key)?.tag === "transition" && durationlessTransition(source)) {
+      source = Object.fromEntries(Object.entries({ ...source, ...singleTransitionFields(source) }).filter(([, value]) => value != null));
+    }
+    return { type: "insert", key, xml: xmlTag(tag, source) };
   });
-  return [...fields.filter(({ key, attribute }) => retained(key) && !covered.has(key) && !replaced.has(key + "|" + attribute)),
-    ...operations, ...additions];
+  return finalizeTransitionTweens(current.root, [
+    ...fields.filter(({ key, attribute }) => retained(key) && !covered.has(key) && !replaced.has(key + "|" + attribute)),
+    ...operations, ...additions]);
 }
 
 function assetUrl(path, revision = current?.revision ?? workspace.revision) {
@@ -779,6 +829,20 @@ async function loadComponent(path, rev = workspace.revision, { direct = false } 
     cache.set(cacheKey, reading);
   }
   return cache.get(cacheKey);
+}
+
+function loadEditorMetadata(path, rev) {
+  if (!path) return {};
+  const cache = editorMetadataCache;
+  const key = rev + ":" + path;
+  if (!cache.has(key)) {
+    const reading = json(apiPath("/file", { path, rev })).then((meta) => meta.objectStatus || {}).catch(() => {
+      cache.delete(key);
+      return {};
+    });
+    cache.set(key, reading);
+  }
+  return cache.get(key);
 }
 
 function fittedCanvasZoom([width, height], [viewportWidth, viewportHeight], editing) {
@@ -933,10 +997,11 @@ function canvasLayoutOptions(component, editing) {
 
 const liveCatalogs = new Map();
 const liveLayerMoves = new WeakMap();
-let lastLivePaint, liveScene, liveSceneJSON, liveGesture, pendingLiveFrame;
+let lastLivePaint, liveGesture, pendingLiveFrame;
+const snapshotLiveScene = createLiveSceneSnapshot();
 
 function liveXml({ tag, key, attrs, children }) {
-  return { tag, key, attrs, children: children.map(liveXml) };
+  return { tag, key, attrs: { ...attrs }, children: children.map(liveXml) };
 }
 
 function hasLiveChanges() {
@@ -951,8 +1016,7 @@ function shareCanvas() {
   if (youTrackProblem || !lastLivePaint || lastLivePaint.owner !== current || !workspace || !editable() || $("workspace").hidden) return;
   if (canvasLiveView.followedCanvas()) {
     cancelPreviewScrollGesture($("scene"));
-    canvasPresence.publishLive(null);
-    return;
+    return [null];
   }
   const { root, layout, editing, playing, playToken } = lastLivePaint;
   const { device, orientation, safeArea, showSafeArea, branch, transition, sampleValues, hiddenIds, objectVisibility, colorSpace } = layout;
@@ -971,16 +1035,32 @@ function shareCanvas() {
       interactions: playing ? [...previewInteractions].filter(([key]) => !privatePlayFields.has(key)) : [],
     },
   };
-  const serialized = JSON.stringify(scene);
-  if (serialized !== liveSceneJSON) { liveScene = JSON.parse(serialized); liveSceneJSON = serialized; }
-  canvasPresence.publishLive(liveScene, hasLiveChanges(), playing ? previewTooltipSnapshot($("scene")) : null);
-  if (liveGesture) canvasPresence.publishGesture(liveGesture);
+  const liveScene = snapshotLiveScene(scene);
+  return [liveScene, hasLiveChanges(), playing ? previewTooltipSnapshot($("scene")) : null];
+}
+
+function publishLiveCanvas() {
+  const snapshot = shareCanvas();
+  if (!snapshot) return;
+  canvasPresence.publishLive(...snapshot);
+  if (snapshot[0] && liveGesture) canvasPresence.publishGesture(liveGesture);
+}
+
+function readLiveMotion() {
+  if (playSession && lastLivePaint?.playToken === playSession.token) return shareCanvas();
+}
+
+function queueLiveMotion() {
+  if (!pendingLiveFrame) canvasPresence.queueLiveSample(readLiveMotion);
 }
 
 function queueLiveCanvas() {
   if (!pendingLiveFrame) pendingLiveFrame = requestAnimationFrame(() => {
-    pendingLiveFrame = 0;
-    shareCanvas();
+    // Panel snapshots read layout. Let the canvas paint before reading it.
+    setTimeout(() => {
+      pendingLiveFrame = 0;
+      publishLiveCanvas();
+    }, 0);
   });
 }
 
@@ -988,7 +1068,7 @@ function shareGesture(gesture) {
   const wasMoving = Boolean(liveGesture);
   liveGesture = gesture;
   if (!lastLivePaint || lastLivePaint.owner !== current || !editable()) return;
-  if (wasMoving !== Boolean(gesture)) shareCanvas();
+  if (wasMoving !== Boolean(gesture)) publishLiveCanvas();
   canvasPresence.publishGesture(gesture);
 }
 
@@ -1167,6 +1247,7 @@ async function renderLiveCanvas(mount, view, onSharedInput) {
     options: {
       ...options, pages: new Map(pages), hiddenIds: new Set(hiddenIds), objectVisibility: new Map(objectVisibility),
       interactions: new Map(interactions), onInteraction: playing ? () => {} : undefined, onSharedInput,
+      movieAge: (at) => canvasPresence.movieAge(at, view.movieClock),
     },
   });
   if (result.committed) {
@@ -1234,7 +1315,29 @@ function preserveCanvasZoom() {
   return [frame.left + frame.width / 2, frame.top + frame.height / 2];
 }
 
-async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = false, resizing, viewOrigin, viewCenter } = {}) {
+function updateSafeAreaMeasure(result) {
+  const measure = $("safe-area-measure");
+  if (!measure) return;
+  const safe = result.safeAreaPixels;
+  const label = safeArea.mode === "off" ? t(" px güvenli alan kılavuzu", " px safe area guide") : t(" px güvenli alan", " px safe area");
+  measure.textContent = safe ? [safe.width, safe.height].map(Math.round).join(" × ") + label : t("Tam çerçeve", "Full frame");
+}
+
+function refreshSafeAreaPreview(viewCenter) {
+  if (previewRendering || !previewResult?.committed || lastLivePaint?.owner !== current ||
+      !refreshPreviewSafeArea($("scene"), safeArea.show)) return false;
+  lastLivePaint.layout.showSafeArea = safeArea.show;
+  updateSafeAreaMeasure(previewResult);
+  applyZoom();
+  if (viewCenter) {
+    const { width, height } = $("scene").firstElementChild.getBoundingClientRect();
+    restoreCanvasOrigin([viewCenter[0] - width / 2, viewCenter[1] - height / 2]);
+  }
+  queueLiveCanvas();
+  return true;
+}
+
+async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = false, resizing, paintedResize, viewOrigin, viewCenter } = {}) {
   if (!current || !catalog) return;
   if (!resizing && drag?.resize) finishDrag(null, true, false);
   if (controllerPreviewOwner === current) motionFrame = numbersOnly = false;
@@ -1246,14 +1349,28 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
   numberPreviewPending = false;
   cancelAnimationFrame(playbackFrame);
   playbackFrame = 0;
-  const iteration = ++renderId;
   const owner = current;
   const editing = isCanvasEdit();
   const playing = playSession;
+  const lastPaint = lastLivePaint?.owner === owner ? lastLivePaint : undefined;
   const numberPreview = editing && !playing && numberEdit?.owner === owner && numberEdit.operations.length;
-  const root = resizing?.root ?? (hasDraft() || numberPreview ? effectiveRoot(editing) : owner.root);
-  const component = { ...owner, root };
+  // Motion frames change runtime state. Structural edits request a normal draw.
+  const motionRoot = motionFrame && playing && lastPaint?.playToken === playing.token ? lastPaint?.sourceRoot : undefined;
+  const root = resizing?.root ?? motionRoot ?? (hasDraft() || numberPreview ? effectiveRoot(editing) : owner.root);
   const steps = controllerChangeOwner === current ? controllerChanges.slice() : [];
+  if (motionRoot && !timeline && !steps.length && !playing.events.length && !previewRendering &&
+      advancePreviewPositions($("scene"), motionRoot, playing.token)) {
+    canvasNotes.position();
+    queueLiveMotion();
+    queuePlaybackFrame();
+    return true;
+  }
+  const iteration = ++renderId;
+  const component = { ...owner, root };
+  let publishedRoot = lastPaint?.sourceRoot === root ? lastPaint.root : undefined;
+  const reuseResize = paintedResize && paintedResize === previewResult && !playing && !steps.length &&
+    lastPaint && (publishedRoot === lastPaint.root ||
+      JSON.stringify(lastPaint.root) === JSON.stringify(publishedRoot ??= liveXml(root)));
   const batch = playing?.events.slice();
   if (!motionFrame && stripMode === "transition") refreshTimeline(component.root);
   const layout = canvasLayoutOptions(component, editing);
@@ -1266,13 +1383,14 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
   let committed = false;
   let reuseFit;
   try {
-    const result = await renderPreview({
+    const result = reuseResize ? paintedResize : await renderPreview({
       mount: $("scene"), component, catalog, selection: selectedKeys, assetUrl,
       loadComponent: (path) => loadComponent(path, component.revision),
       onSelect: editing ? selectCanvasNode : undefined,
       onOpen: editing ? openCanvasReference : undefined,
       options: {
         ...layout,
+        approveLayout: resizing?.approveLayout,
         prepareArtwork(art, { size, editorOverflow = [0, 0, 0, 0] }) {
           const scale = (viewportSize && previewFit ? fittedCanvasZoom(size, viewportSize, editing) : undefined) ?? zoom;
           scaleArtwork(art, size[0] * scale, size[1] * scale, scale);
@@ -1311,20 +1429,23 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
     committed = true;
     const loaderResources = new Map(result.elements?.filter(({ tag }) => tag === "loader")
       .map(({ key, id, resourcePath }) => [key, { id, path: resourcePath }]));
-    lastLivePaint = { owner, layout, root: liveXml(component.root), editing, playing: Boolean(playing),
+    lastLivePaint = { owner, layout, sourceRoot: root, root: publishedRoot ?? liveXml(root), editing, playing: Boolean(playing),
       playToken: playing?.token, loaderResources };
     if (steps.length) controllerChanges.splice(0, steps.length);
     if (playing === playSession && batch?.length) playing.events.splice(0, batch.length);
     previewResult = result;
     dimensions = result.size || result.sourceSize || [0, 0];
     editorOverflow = result.editorOverflow ?? [0, 0, 0, 0];
-    $("canvas-size").textContent = dimensions.every(Boolean) ? dimensions.map((value) => value.toLocaleString(locale, { maximumFractionDigits: 1, useGrouping: false })).join(" × ") : "";
+    const sizeText = dimensions.every(Boolean) ? dimensions.map((value) => value.toLocaleString(locale, { maximumFractionDigits: 1, useGrouping: false })).join(" × ") : "";
+    if ($("canvas-size").textContent !== sizeText) $("canvas-size").textContent = sizeText;
     const art = $("scene").querySelector(":scope > svg");
     if (art) {
       art.id = "atolye-active-canvas";
-      $("hierarchy-preview-art").setAttribute("viewBox", art.getAttribute("viewBox"));
-      $("hierarchy-preview-size").textContent = $("canvas-size").textContent;
-      $("hierarchy-preview").hidden = false;
+      const minimap = $("hierarchy-preview-art");
+      const viewBox = art.getAttribute("viewBox");
+      if (minimap.getAttribute("viewBox") !== viewBox) minimap.setAttribute("viewBox", viewBox);
+      if ($("hierarchy-preview-size").textContent !== sizeText) $("hierarchy-preview-size").textContent = sizeText;
+      if ($("hierarchy-preview").hidden) $("hierarchy-preview").hidden = false;
     }
     if (resizing) {
       paintGroupScope();
@@ -1349,7 +1470,8 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
     diagnostics = result.diagnostics || [];
     $("canvas-message").hidden = true;
     if (!drag?.moved) shareGesture(null);
-    queueLiveCanvas();
+    if (motionRoot && !timeline && !steps.length && !batch?.length) queueLiveMotion();
+    else queueLiveCanvas();
     if (motionFrame) {
       applyZoom();
       return true;
@@ -1359,12 +1481,7 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
       applyZoom();
       return true;
     }
-    const measure = $("safe-area-measure");
-    if (measure) {
-      const safe = result.safeAreaPixels;
-      const label = safeArea.mode === "off" ? t(" px güvenli alan kılavuzu", " px safe area guide") : t(" px güvenli alan", " px safe area");
-      measure.textContent = safe ? [safe.width, safe.height].map(Math.round).join(" × ") + label : t("Tam çerçeve", "Full frame");
-    }
+    updateSafeAreaMeasure(result);
     if (stripMode === "transition") refreshTimeline(component.root);
     updateInspectorDetails();
     if (previewFit && !viewOrigin) fitCanvas(reuseFit); else applyZoom();
@@ -1391,8 +1508,9 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
 
 function updateWarnings() {
   const total = diagnostics.length + (catalog?.warnings?.length || 0);
-  $("warning-count").hidden = !total;
-  $("warning-count").textContent = total;
+  const count = $("warning-count");
+  if (count.hidden !== !total) count.hidden = !total;
+  if (count.textContent !== String(total)) count.textContent = total;
   if (validation) renderInspector();
 }
 
@@ -1430,7 +1548,21 @@ function renderCatalogFilters() {
   renderLibrary();
 }
 
-function renderLibrary() {
+const libraryOrder = new Intl.Collator("tr").compare;
+const libraryResourceInfo = new WeakMap();
+let libraryRendering;
+
+function libraryInfo(resource) {
+  let info = libraryResourceInfo.get(resource);
+  if (!info) {
+    info = { search: (resource.name + " " + resource.path + " " + (resource.extension || "")).toLocaleLowerCase("tr"),
+      path: resource.path.split("/") };
+    libraryResourceInfo.set(resource, info);
+  }
+  return info;
+}
+
+function renderLibrary(selectionOnly) {
   if (!catalog) return;
   const storageKey = "atolye.favorites." + workspace.id;
   if (favoritesKey !== storageKey) {
@@ -1448,31 +1580,60 @@ function renderLibrary() {
   const branch = $("branch").value;
   const kind = $("resource-kind").value;
   const tree = libraryPane === "library" && $("library-view").value === "tree";
-  const rows = catalog.resources.filter((item) => (libraryPane !== "favorites" || favorites.has(item.path)) &&
-    (kind === "all" || item.kind === kind) && (!item.branch || item.branch === branch) && (!pkg || item.packageName === pkg));
-  const matching = rows.filter((item) => (item.name + " " + item.path + " " + (item.extension || "")).toLocaleLowerCase("tr").includes(query));
-  const fragment = document.createDocumentFragment();
-  const grouped = Map.groupBy(matching, (item) => item.packageName);
+  const docked = Boolean($("packages-panel").closest(".list-items-library"));
+  const revision = catalog.revision ?? historicalRevision ?? workspace.revision;
+  const filters = JSON.stringify([libraryPane, query, pkg, branch, kind, tree]);
+  const previous = libraryRendering?.catalog === catalog && libraryRendering.storageKey === storageKey &&
+    libraryRendering.revision === revision && libraryRendering.docked === docked ? libraryRendering : undefined;
+  const selectedPath = current?.path;
+  let reveal = false;
   if (tree && current?.path && revealedLibraryPath !== current.path) {
     revealedLibraryPath = current.path;
     const folders = current.path.split("/").slice(1, -1);
-    for (let i = 1; i <= folders.length; i++) expandedLibrary.add(folders.slice(0, i).join("/"));
+    for (let i = 1; i <= folders.length; i++) {
+      const key = folders.slice(0, i).join("/");
+      reveal ||= !expandedLibrary.has(key);
+      expandedLibrary.add(key);
+    }
+    if (!reveal && selectionOnly === true && previous?.filters === filters) {
+      for (const [resource, record] of previous.rows) {
+        if (resource.path === selectedPath && record.row.closest("details:not([open])")) { reveal = true; break; }
+      }
+    }
   }
+  if (selectionOnly === true && previous?.filters === filters && (!tree || !query && !pkg && !reveal)) {
+    if (previous.selectedPath !== selectedPath) {
+      const oldPath = previous.selectedPath;
+      previous.selectedPath = selectedPath;
+      for (const [resource, record] of previous.rows) {
+        if (resource.path === oldPath || resource.path === selectedPath) paintLibraryRow(resource, record, previous);
+      }
+    }
+    return;
+  }
+  const matching = catalog.resources.filter((item) => (libraryPane !== "favorites" || favorites.has(item.path)) &&
+    (kind === "all" || item.kind === kind) && (!item.branch || item.branch === branch) && (!pkg || item.packageName === pkg) &&
+    (!query || libraryInfo(item).search.includes(query)));
+  const view = { catalog, storageKey, revision, filters, docked, selectedPath, rows: new Map(), previous: previous?.rows };
+  const fragment = document.createDocumentFragment();
+  const grouped = Map.groupBy(matching, (item) => item.packageName);
   for (const [packageName, resources] of grouped) {
-    if (tree) fragment.append(libraryFolder(packageName, packageName, resources, 2, query, true, pkg === packageName));
+    if (tree) fragment.append(libraryFolder(view, packageName, packageName, resources, 2, query, true, pkg === packageName));
     else {
       fragment.append(element("div", "package-group", packageName));
-      fragment.append(...resources.map(libraryRow));
+      for (const resource of resources) fragment.append(libraryRow(resource, view));
     }
   }
   if (!matching.length) fragment.append(element("p", "empty-note", libraryPane === "favorites" && !favorites.size
     ? t("Yıldızladığın kaynaklar burada görünür.", "Starred resources appear here.")
     : t("Aramaya uyan kaynak bulunamadı.", "No resources match your search.")));
   $("component-list").replaceChildren(fragment);
+  view.previous = undefined;
+  libraryRendering = view;
   $("library-count").textContent = String(matching.length);
 }
 
-function libraryFolder(name, key, resources, depth, search, isPackage = false, filtered = false) {
+function libraryFolder(view, name, key, resources, depth, search, isPackage = false, filtered = false) {
   const details = element("details", "library-folder" + (isPackage ? " library-package" : ""));
   details.open = Boolean(search || filtered || expandedLibrary.has(key));
   const summary = element("summary");
@@ -1483,7 +1644,7 @@ function libraryFolder(name, key, resources, depth, search, isPackage = false, f
     if (items.childElementCount) return;
     const folders = new Map(), entries = [];
     for (const resource of resources) {
-      const parts = resource.path.split("/");
+      const parts = libraryInfo(resource).path;
       if (parts.length <= depth + 1) entries.push(resource);
       else {
         const folder = parts[depth];
@@ -1491,11 +1652,10 @@ function libraryFolder(name, key, resources, depth, search, isPackage = false, f
         folders.get(folder).push(resource);
       }
     }
-    const order = (a, b) => a.localeCompare(b, "tr");
-    for (const folder of [...folders.keys()].sort(order)) {
-      items.append(libraryFolder(folder, key + "/" + folder, folders.get(folder), depth + 1, search));
+    for (const folder of [...folders.keys()].sort(libraryOrder)) {
+      items.append(libraryFolder(view, folder, key + "/" + folder, folders.get(folder), depth + 1, search));
     }
-    items.append(...entries.sort((a, b) => order(a.name, b.name)).map(libraryRow));
+    for (const resource of entries.sort((a, b) => libraryOrder(a.name, b.name))) items.append(libraryRow(resource, view));
   }
   if (details.open) populate();
   details.addEventListener("toggle", () => {
@@ -1529,24 +1689,40 @@ function imageThumbnail(resource, revision) {
   return thumb;
 }
 
-function libraryRow(resource) {
-  const row = element("div", "tree-row" + (current?.path === resource.path ? " selected" : ""));
+function paintLibraryRow(resource, { row, item, paintStar }, view) {
+  row.classList.toggle("selected", view.selectedPath === resource.path);
+  if (view.docked) {
+    const enabled = resource.kind === "component" && resource.path !== view.selectedPath;
+    item.disabled = !enabled;
+    if (enabled) {
+      item.draggable = true;
+      item.dataset.listItemResourceSource = resource.path;
+    } else {
+      item.removeAttribute("draggable");
+      delete item.dataset.listItemResourceSource;
+    }
+  }
+  paintStar();
+}
+
+function libraryRow(resource, view) {
+  const reused = view.previous?.get(resource);
+  if (reused) {
+    view.rows.set(resource, reused);
+    paintLibraryRow(resource, reused, view);
+    return reused.row;
+  }
+  const row = element("div", "tree-row");
   const item = element("button", "row-main");
   const type = resource.extension || types[resource.kind] || ({ font: "Font", sound: "Sound" })[resource.kind] || resource.kind;
-  const revision = catalog?.revision ?? historicalRevision ?? workspace?.revision;
+  const { revision } = view;
   item.type = "button";
   const name = resource.kind === "component" ? resource.name.replace(/\.xml$/i, "") : resource.name;
   const mark = resource.kind === "image" ? imageThumbnail(resource, revision) : icon(typeIcons[type] || "file");
   item.append(mark, element("span", "row-name", name), element("span", "row-detail", resource.branch || displayType(type)));
   item.title = resource.path;
   item.dataset.fairyType = type;
-  if ($("packages-panel").closest(".list-items-library")) {
-    item.disabled = resource.kind !== "component" || resource.path === current?.path;
-    if (!item.disabled) {
-      item.draggable = true;
-      item.dataset.listItemResourceSource = resource.path;
-    }
-  } else item.addEventListener("click", async () => {
+  if (!view.docked) item.addEventListener("click", async () => {
     if (resource.kind === "image") return openImageSource(resource, revision);
     if (resource.kind === "spine" || resource.kind === "dragonbones") return openSkeletonSource(resource, revision);
     if (resource.kind !== "component") {
@@ -1566,13 +1742,16 @@ function libraryRow(resource) {
   star.classList.add("library-favorite");
   function paintStar() {
     const marked = favorites.has(resource.path);
+    if (star.getAttribute("aria-pressed") === String(marked)) return;
     const label = marked ? t("Favorilerden çıkar", "Remove from favorites") : t("Favorilere ekle", "Add to favorites");
     star.setAttribute("aria-pressed", marked);
     star.setAttribute("aria-label", label + " · " + name);
     star.title = label;
   }
-  paintStar();
   row.append(item, star);
+  const record = { row, item, paintStar };
+  paintLibraryRow(resource, record, view);
+  view.rows.set(resource, record);
   return row;
 }
 
@@ -1911,13 +2090,12 @@ function renderTree() {
     }
     findMatches(root);
   }
-  function visit(node, depth, groupDepth = 0) {
-    if (node.tag === "controller") return;
+  function treeRow(node, children, depth) {
     const type = typeOf(node);
     const typeName = displayType(type);
-    const children = hierarchy.childrenOf(node);
+    const title = titleOf(node);
     const row = element("div", "tree-row" + (selectedKeys.has(node.key) ? " selected" : ""));
-    row.style.setProperty("--depth", Math.min(query ? groupDepth : depth, 6));
+    row.style.setProperty("--depth", Math.min(depth, 6));
     if (children.length && !query) {
       const control = button(t("Alt öğeleri aç veya kapat", "Expand or collapse children"), () => {
         if (collapsed.has(node.key)) collapsed.delete(node.key); else collapsed.add(node.key);
@@ -1932,8 +2110,8 @@ function renderTree() {
     main.dataset.key = node.key;
     main.dataset.fairyType = type;
     main.setAttribute("aria-pressed", selectedKeys.has(node.key));
-    main.append(icon(typeIcons[type] || "file"), element("span", "row-name", titleOf(node)), element("span", "row-detail", typeName));
-    main.title = titleOf(node) + " · " + typeName;
+    main.append(icon(typeIcons[type] || "file"), element("span", "row-name", title), element("span", "row-detail", typeName));
+    main.title = title + " · " + typeName;
     main.addEventListener("click", (event) => {
       selectHierarchyNode(node.key, event.shiftKey);
       if (transitionsOnly && node.tag === "transition" && node.attrs.name) showStrip("transition", { refresh: true, transitionName: node.attrs.name });
@@ -1948,7 +2126,7 @@ function renderTree() {
         ["visible", t("Tuval görünümü", "Canvas visibility")],
         ["locked", t("Hareket kilidi", "Movement lock")],
       ]) {
-        const toggle = button(label + " · " + titleOf(node), (event) => {
+        const toggle = button(label + " · " + title, (event) => {
           if (opening || !current) return;
           const next = event.currentTarget.getAttribute("aria-pressed") !== "true";
           objectViews.set(id, { ...objectViews.get(id), [field]: next });
@@ -1965,7 +2143,12 @@ function renderTree() {
         row.append(toggle);
       }
     }
-    if (!query || matches.has(node)) fragment.append(row);
+    return row;
+  }
+  function visit(node, depth, groupDepth = 0) {
+    if (node.tag === "controller") return;
+    const children = hierarchy.childrenOf(node);
+    if (!query || matches.has(node)) fragment.append(treeRow(node, children, query ? groupDepth : depth));
     if (query || !collapsed.has(node.key)) for (const entry of children) visit(entry, depth + 1, groupDepth + Number(node.tag === "group"));
   }
   if (transitionsOnly) {
@@ -2062,7 +2245,7 @@ function paintGroupScope() {
 }
 
 function selectNode(key, extend = false) {
-  const root = current && (controllerEdits().length || removalEdits().length || listItemDrafts().length ? effectiveRoot() : current.root);
+  const root = current && (inserts.has(key) || controllerEdits().length || removalEdits().length || listItemDrafts().length ? effectiveRoot() : current.root);
   if (!root || !findNode(root, key)) return;
   const display = (item) => /^0:\d+:\d+$/.test(item) && child(current.root, "displayList")?.children.some((node) => node.key === item);
   if (extend && display(key)) {
@@ -2384,7 +2567,7 @@ function pivotControl(label, body, inputs, commit, canEdit) {
 }
 
 function tupleInput(label, tuple, value, set, reset, canEdit, {
-  attribute, preview, inheritedKey, increment, pivot = false, pivotTemplate, aspectRatio,
+  attribute, preview, inheritedKey, increment, pivot = false, pivotTemplate, aspectRatio, formatNumber,
 } = {}) {
   let values = value === undefined ? [] : value.split(",");
   if (value !== undefined && (values.length !== tuple.labels.length || values.some(part => !numericLiteral(part.trim())))) return null;
@@ -2414,13 +2597,15 @@ function tupleInput(label, tuple, value, set, reset, canEdit, {
       return item.value || item.dataset.inheritedValue || tuple.defaults?.[index];
     });
     if (!parts.every((part) => part !== undefined && numericLiteral(part.trim()))) return invalidNumber;
-    if (pivot && values.length && parts.every((part, index) => Number(part) === Number(values[index]))) return values.join(",");
-    return parts.join(",");
+    if ((pivot || formatNumber) && values.length && parts.every((part, index) => Number(part) === Number(values[index]))) return values.join(",");
+    const encoded = formatNumber ? parts.map(formatNumber) : parts;
+    return encoded.includes(undefined) ? invalidNumber : encoded.join(",");
   };
   const write = (next, baseline, basePreview) => {
     const settled = (result) => {
       if (result === false) return false;
       values = next.split(",");
+      if (formatNumber) inputs.forEach((input, index) => { input.value = values[index]; });
       delete body.dataset.inheritedSize;
       return result;
     };
@@ -2613,6 +2798,36 @@ function scrollMotionFields(node, updateNode, canEdit) {
     const value = inherited && !(flags & mask) ? "" : String(values[name]);
     return choiceInput(label, available, value, (next) => write(mask, next ? (next === "true" ? on : off) : 0), null, canEdit);
   });
+}
+
+function transitionOptionFields(node, canEdit) {
+  const settings = readTransition(node);
+  const write = (attribute, mask, enabled) => {
+    if (!canEdit) return;
+    const attrs = findNode(effectiveRoot(), node.key)?.attrs ?? node.attrs;
+    const flags = Number(attrs.options) | 0;
+    const next = (flags & ~mask) | (enabled ? mask : 0);
+    const before = draftState();
+    const changed = prepareSet(node.key, "options", next ? String(next) : null, undefined, false);
+    const cleared = prepareSet(node.key, attribute, null, undefined, false);
+    if (changed || cleared) {
+      recordDraft(before);
+      renderInspector();
+    }
+  };
+  const ignore = inspectorCheckbox(t("Görünürlük controller’larını yok say", "Ignore display controllers"),
+    settings.ignoreDisplayController, canEdit, (enabled) => write("ignoreDisplayController", 1, enabled));
+  const stop = inspectorCheckbox(t("Gizlendiğinde durdur", "Stop when invisible at"),
+    !settings.autoStopDisabled, canEdit, (enabled) => write("autoStopDisabled", 2, !enabled));
+  const frame = options([["current", t("Mevcut kare", "Current frame")], ["end", t("Son kare", "End frame")]],
+    settings.autoStopAtEnd ? "end" : "current", t("Gizlendiğinde durdurma karesi", "Frame at which to stop when invisible"));
+  frame.disabled = !canEdit;
+  frame.addEventListener("change", () => {
+    if (!frame.disabled) write("autoStopAtEnd", 4, frame.value === "end");
+  });
+  const stopRow = element("div", "inspector-checks-row");
+  stopRow.append(stop, frame);
+  return [ignore, stopRow];
 }
 
 const openInspectorOptions = new Set();
@@ -2870,7 +3085,7 @@ function propertyInput(node, attribute, change, context) {
   const limits = isGroupField && ["lineGap", "colGap", "columnGap", "mainGridIndex"].includes(attribute)
     ? attribute === "mainGridIndex" ? { min: -1, max: 32767 } : { min: -2147483648, max: 2147483647 }
     : nativeNumberLimits(node, attribute);
-  const rangeField = ["value", "max"].includes(attribute) ? context.rangeEditor : undefined;
+  const rangeField = context.rangeEditor && Object.hasOwn(initialRangeValues, attribute) ? context.rangeEditor : undefined;
   const boundedValue = rangeField && attribute === "value";
   if (numeric) {
     control.type = "number";
@@ -2911,15 +3126,12 @@ function propertyInput(node, attribute, change, context) {
       attribute, preview, write: set,
       read: () => {
         const raw = control.value;
-        const value = boundedValue && control.validity.rangeOverflow && numericLiteral(raw) && Number.isInteger(Number(raw))
+        const outside = boundedValue && (control.validity.rangeOverflow || control.validity.rangeUnderflow);
+        const value = outside && numericLiteral(raw) && Number.isInteger(Number(raw))
           ? raw : readNumber(control);
         return limits && value !== invalidNumber ? String(Number(value)) : value;
       },
-      normalize: boundedValue ? (value) => {
-        const bounded = rangeField.normalize(value);
-        if (value !== bounded) control.value = bounded;
-        return bounded;
-      } : undefined,
+      normalize: boundedValue ? rangeField.normalize : undefined,
       sync: rangeField ? () => rangeField.sync(attribute, numberEdit === edit ? edit.operations : null) : undefined,
     });
     rangeField?.register(attribute, control, edit.refresh);
@@ -2975,23 +3187,25 @@ function editRangeInstance(node, metadata, type) {
   const fields = new Map();
   const read = () => {
     if (!declared) return inserts.get(target.key + ":" + type)?.attrs ?? {};
-    return Object.fromEntries(["value", "max"].map((attribute) => {
+    return Object.fromEntries(Object.keys(initialRangeValues).map((attribute) => {
       const pending = draft.get(target.key + ":" + attribute);
       return [attribute, pending ? pending.value : source[attribute]];
     }));
   };
   const fieldValue = (attrs, attribute) => attrs[attribute] ?? (declared ? "0" : initialRangeValues[attribute]);
-  const maximum = (attrs) => {
-    const value = Number(fieldValue(attrs, "max"));
+  const bound = (attrs, attribute) => {
+    const value = Number(fieldValue(attrs, attribute));
     return Number.isFinite(value) ? Math.floor(value) : 0;
   };
+  const limitValue = (attrs, value) => Math.min(bound(attrs, "max"), Math.max(bound(attrs, "min"), value));
   function edits(attribute, value) {
     const existing = read();
     const patch = { [attribute]: value };
     if (["value", "max"].includes(attribute)) {
       const next = { ...existing, ...patch };
-      const cap = maximum(next);
-      if (Number(fieldValue(next, "value")) > cap) patch.value = String(cap);
+      const input = Number(fieldValue(next, "value"));
+      const bounded = attribute === "value" ? limitValue(next, input) : Math.min(input, bound(next, "max"));
+      if (Number.isFinite(input) && input !== bounded) patch.value = String(bounded);
     }
     if (declared) return Object.entries(patch).map(([attribute, value]) => ({ ...target, attribute, value }));
     const next = rangeInstanceFields(existing, patch);
@@ -3003,14 +3217,18 @@ function editRangeInstance(node, metadata, type) {
     const attrs = { ...read() };
     for (const { attribute, value } of temporary ?? []) attrs[attribute] = value;
     for (const [attribute, { input, refresh }] of fields) {
-      if (attribute === "value") input.max = String(maximum(attrs));
+      if (attribute === "value") {
+        const maximum = bound(attrs, "max");
+        input.min = String(Math.min(bound(attrs, "min"), maximum));
+        input.max = String(maximum);
+      }
       if (temporary && attribute === edited) continue;
       input.value = fieldValue(attrs, attribute);
       refresh();
     }
   }
   return {
-    normalize: (value) => String(Math.min(Number(value), maximum(read()))),
+    normalize: (value) => String(limitValue(read(), Number(value))),
     edits, sync,
     register(attribute, input, refresh) {
       fields.set(attribute, { input, refresh });
@@ -3108,7 +3326,63 @@ function openComboBoxItems(key) {
 }
 
 const typedTransitionValues = new Set(["Shake", "Sound", "Transition"]);
+const transitionContentTypes = new Set(["Animation", "Visible", "Text", "Icon"]);
+const disabledTransitionAnimation = new WeakMap();
 const disabledTransitionPaths = new WeakMap();
+const transitionFrameTuples = new Map([
+  ["Scale", tupleFields.scale], ["Pivot", tupleFields.pivot], ["Skew", tupleFields.skew],
+  ["ColorFilter", {
+    labels: [t("Parlaklık", "Brightness"), t("Kontrast", "Contrast"), t("Doygunluk", "Saturation"), t("Renk tonu", "Hue")],
+    defaults: ["0", "0", "0", "0"],
+  }],
+]);
+let transitionFrameSequence = 0;
+
+function stageTransitionTween(parent, node, active) {
+  if (!current || busy || opening || !editable() || !isCanvasEdit()) return false;
+  const edit = transitionTweenEdit(parent, node, active);
+  if (!edit) return false;
+  const before = draftState();
+  for (const [attribute, value] of Object.entries(edit.fields)) prepareSet(node.key, attribute, value, undefined, false);
+  if (edit.remove && !inserts.delete(edit.remove)) draft.set("remove:" + edit.remove, { type: "remove", key: edit.remove });
+  if (edit.insert) {
+    const childKey = parent.key + ":transition-frame-" + ++transitionFrameSequence;
+    inserts.set(childKey, { key: parent.key, childKey, tag: "item", attrs: edit.insert });
+  }
+  recordDraft(before);
+  renderTree();
+  return true;
+}
+
+function transitionTupleModeEdits(attrs, attribute, value) {
+  if (attribute !== "type" && attribute !== "tween") return;
+  const type = attribute === "type" ? value : attrs.type;
+  const tuple = transitionFrameTuples.get(type);
+  if (!tuple || (attrs[attribute] ?? null) === value) return;
+  const animated = type !== "Pivot" && groupFlag(attribute === "tween" ? value : attrs.tween);
+  const checked = (value) => {
+    const parts = value?.split(",");
+    return parts?.length === tuple.labels.length && parts.every((part) => numericLiteral(part.trim())) ? value : undefined;
+  };
+  const fallback = tuple.defaults.join(",");
+  const changes = { [attribute]: value };
+  if (attribute === "type") {
+    // Only XY keyframes use the authored motion path in this Inspector.
+    if (attrs.path !== undefined) changes.path = null;
+    if (animated) changes.value = null;
+    else Object.assign(changes, { startValue: null, endValue: null });
+  }
+  if (type === "Pivot") {
+    // The Unity runtime applies Pivot instantaneously and has no Pivot tweener.
+    Object.assign(changes, { tween: null, startValue: null, endValue: null, duration: null, ease: null, customEase: null, repeat: null, yoyo: null });
+  }
+  if (animated) {
+    const start = attribute === "type" ? fallback : checked(attrs.startValue) ?? checked(attrs.value) ?? fallback;
+    changes.startValue = start;
+    changes.endValue = attribute === "type" ? fallback : checked(attrs.endValue) ?? start;
+  } else changes.value = attribute === "type" ? fallback : checked(attrs.startValue) ?? checked(attrs.value) ?? fallback;
+  return changes;
+}
 
 function motionFramePair(value) {
   const parts = value?.split(",");
@@ -3147,6 +3421,132 @@ function motionEndValue(source, start, previous, next, ownerSize) {
     }
   }
   return values.join(",");
+}
+
+const transitionDecimal = new Intl.NumberFormat("en-US", { useGrouping: false, maximumFractionDigits: 3 });
+
+function transitionAxisDecimal(value) {
+  const number = Math.fround(Number(value));
+  // FairyGUI formats the single-precision value to three decimal places, rounding halfway values away from zero.
+  return Number.isFinite(number) ? String(Number(transitionDecimal.format(Number(number.toPrecision(7))))) : undefined;
+}
+
+const disabledTransitionAxes = new WeakMap();
+
+function transitionAxisFields(node, attribute, root, context, canEdit, write) {
+  const { attrs, key } = node;
+  const owner = current;
+  const xy = attrs.type === "XY";
+  let parts = (attrs[attribute] ?? "-,-").split(",");
+  const percent = xy && parts.length === 4;
+  if ((parts.length !== 2 && !percent) || !parts.slice(0, 2).every((part) => part === "-" || numericLiteral(part)) ||
+      percent && !parts.slice(2).every(numericLiteral)) return propertyInput(node, attribute, write, context);
+  const extents = motionFramePair(root.attrs.size);
+  const canPercent = extents?.every((size) => size > 0);
+  const label = fieldLabels[attribute];
+  const axes = xy ? ["X", "Y"] : [t("Genişlik", "Width"), t("Yükseklik", "Height")];
+  const body = element("div", "property-stack");
+  body.dataset.transitionAxisValue = attribute;
+  const values = element("div", "tuple-fields");
+  body.append(values);
+  const ratios = [];
+  const axisMemory = (index) => key + ":" + attribute + ":" + index;
+  const lastValue = (index) => disabledTransitionAxes.get(owner)?.get(axisMemory(index)) ?? "0";
+  const axisValues = () => parts.slice(0, 2).map((value, index) => value === "-" ? lastValue(index) : value);
+  const enabledAxes = () => parts.slice(0, 2).map((value) => value !== "-");
+  const encode = (values, enabled, usePercent = percent) => {
+    const next = values.map((value, index) => enabled[index] ? transitionAxisDecimal(value) : "-");
+    if (usePercent) next.push(...(canPercent ? values.map((value, index) =>
+      transitionAxisDecimal(Math.fround(Number(value)) / Math.fround(extents[index]))) : parts.slice(2)));
+    return next.includes(undefined) ? invalidNumber : next.join(",");
+  };
+  const set = (next, refresh = false) => {
+    const active = document.activeElement;
+    const focus = active && body.contains(active) ? active.getAttribute("aria-label") : null;
+    if (next === invalidNumber || !canEdit || current !== owner || !write(attribute, next)) return false;
+    parts = next.split(",");
+    inputs.forEach((input, index) => { input.value = parts[index] === "-" ? lastValue(index) : parts[index]; });
+    if (refresh && body.isConnected) renderInspector();
+    if (focus && !body.isConnected) $("inspector").querySelector(`[aria-label="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
+    return true;
+  };
+  const inputs = axes.map((axis, index) => {
+    const enabled = parts[index] !== "-";
+    const slot = element("div", "tuple-input");
+    const checks = element("div", "inspector-checks");
+    const toggle = inspectorCheckbox(axis, enabled, canEdit, (checked) => {
+      const enabled = enabledAxes();
+      enabled[index] = checked;
+      const next = encode(axisValues(), enabled);
+      const memory = disabledTransitionAxes.get(owner) ?? new Map();
+      const previous = memory.get(axisMemory(index));
+      if (!checked) memory.set(axisMemory(index), parts[index]);
+      disabledTransitionAxes.set(owner, memory);
+      if (!set(next, true)) {
+        toggle.firstElementChild.checked = parts[index] !== "-";
+        if (previous === undefined) memory.delete(axisMemory(index));
+        else memory.set(axisMemory(index), previous);
+      }
+    });
+    toggle.firstElementChild.setAttribute("aria-label", label + " · " + t("Etkinleştir", "Enable") + " " + axis);
+    checks.append(toggle);
+    const input = element("input", "field-input");
+    input.type = "number";
+    input.step = "any";
+    input.disabled = !canEdit || !enabled;
+    input.value = enabled ? parts[index] : lastValue(index);
+    input.setAttribute("aria-label", label + " · " + axis);
+    const caption = element("span", "tuple-caption");
+    ratios.push(caption);
+    slot.append(checks, input);
+    if (percent) slot.append(caption);
+    values.append(slot);
+    return input;
+  });
+  const read = () => {
+    const values = inputs.map((input, index) => parts[index] === "-" ? lastValue(index) : readNumber(input));
+    if (values.includes(invalidNumber)) return invalidNumber;
+    if (values.every((value, index) => parts[index] === "-" || Number(value) === Number(parts[index]))) return parts.join(",");
+    return encode(values, enabledAxes());
+  };
+  const sync = () => {
+    if (!percent) return;
+    const next = read();
+    const values = next === invalidNumber ? parts : next.split(",");
+    ratios.forEach((caption, index) => { caption.textContent = "(" + Number((Number(values[index + 2]) * 100).toFixed(3)) + "%)"; });
+  };
+  bindNumberEdit(inputs, { attribute, read, write: (value) => set(value),
+    preview: (value) => context.numberPreview(attribute, value), sync });
+  if (xy) {
+    const checks = element("div", "inspector-checks");
+    const caption = t("Yüzdelik değer kullan", "Use percent value");
+    const toggle = inspectorCheckbox(caption, percent, canEdit && (percent || canPercent), (checked) => {
+      if (!set(encode(axisValues(), enabledAxes(), checked), true)) toggle.firstElementChild.checked = percent;
+    });
+    toggle.firstElementChild.setAttribute("aria-label", label + " · " + caption);
+    checks.append(toggle);
+    body.append(checks);
+  }
+  sync();
+  const reset = attrs[attribute] !== undefined && canEdit ? () => { if (write(attribute, null) && body.isConnected) renderInspector(); } : null;
+  const row = field(label, body, reset, inputs[0]);
+  row.classList.add("field-transition-axes");
+  return row;
+}
+
+function transitionTupleField(node, attribute, context, canEdit, write) {
+  const type = node.attrs.type;
+  const value = node.attrs[attribute];
+  const reset = value !== undefined && canEdit ? () => { if (write(attribute, null)) renderInspector(); } : null;
+  const row = tupleInput(fieldLabels[attribute], transitionFrameTuples.get(type), value,
+    (next) => write(attribute, next), reset, canEdit, {
+      attribute, preview: (next) => context.numberPreview(attribute, next),
+      increment: type === "Skew" ? 1 : .01, pivot: type === "Pivot", formatNumber: transitionAxisDecimal,
+    });
+  if (!row) return propertyInput(node, attribute, write, context);
+  row.classList.add("field-transition-axes");
+  row.dataset.transitionAxisValue = attribute;
+  return row;
 }
 
 function transitionCurveField(node, attribute, canEdit) {
@@ -3216,6 +3616,74 @@ function transitionCurveField(node, attribute, canEdit) {
   edit.disabled = !value;
   if (!seed && !value && !remembered) controls.title = t("Yol için başlangıç ve bitiş koordinatlarını girin.", "Set the start and end coordinates to create a path.");
   return field(label, controls);
+}
+
+function transitionContentFields(node, root, context, canEdit) {
+  const { key, attrs } = node;
+  const owner = current;
+  const controls = element("div", "property-stack");
+  controls.dataset.transitionContentValue = attrs.type;
+  const write = (value) => current === owner && canEdit && prepareSet(key, "value", value);
+  if (attrs.type === "Visible") {
+    const checks = element("div", "inspector-checks");
+    checks.append(inspectorCheckbox(t("Görünür", "Visible"), groupFlag(attrs.value ?? "true"), canEdit,
+      (checked) => write(String(checked))));
+    controls.append(checks);
+  } else if (attrs.type === "Text" || attrs.type === "Icon") {
+    const attribute = attrs.type === "Text" ? "text" : "icon";
+    controls.append(propertyInput({ tag: "item", attrs: { [attribute]: attrs.value } }, attribute,
+      (_, value) => write(value ?? ""), context));
+  } else {
+    const target = child(root, "displayList")?.children.find((entry) => entry.attrs.id === attrs.target);
+    const skeleton = target && isSkeletonLoader(target.tag);
+    const animation = () => readTransitionAnimation(draft.has(key + ":value") ? draft.get(key + ":value").value : attrs.value);
+    const nextValue = (patch) => writeTransitionAnimation({ ...animation(), ...patch });
+    const value = animation();
+    const remembered = disabledTransitionAnimation.get(owner) ?? new Map();
+    const memory = (field) => key + ":" + field;
+    function toggle(field, checked, fallback) {
+      if (!canEdit || current !== owner) return;
+      if (!checked) {
+        remembered.set(memory(field), animation()[field]);
+        disabledTransitionAnimation.set(owner, remembered);
+      }
+      if (write(nextValue({ [field]: checked ? remembered.get(memory(field)) ?? fallback : undefined }))) renderInspector();
+    }
+    const frameLabel = t("Kare", "Frame");
+    const frame = element("input", "field-input");
+    frame.type = "number";
+    frame.min = "-2147483648";
+    frame.max = "2147483647";
+    frame.step = "1";
+    frame.value = String(value.frame ?? remembered.get(memory("frame")) ?? 0);
+    frame.disabled = !canEdit || value.frame === undefined;
+    frame.setAttribute("aria-label", frameLabel);
+    const frameRow = element("div", "inspector-checks-row");
+    frameRow.append(inspectorCheckbox(t("Kareyi ayarla", "Set frame"), value.frame !== undefined, canEdit,
+      (checked) => toggle("frame", checked, 0)), frame);
+    bindNumberEdit([frame], { attribute: "value", read: () => readNumber(frame),
+      write: (next) => write(nextValue({ frame: Number(next) })),
+      preview: (next) => [{ key, attribute: "value", value: nextValue({ frame: Number(next) }) }],
+    });
+    controls.append(frameRow);
+    const checks = element("div", "inspector-checks");
+    checks.append(inspectorCheckbox(t("Oynat", "Play"), value.playing ?? false, canEdit,
+      (checked) => write(nextValue({ playing: checked }))));
+    controls.append(checks);
+    if (skeleton) {
+      const choices = skeletonInspectorChoices(target);
+      for (const [slot, field, label] of [["animationName", "animation", t("Animasyon adını ayarla", "Set animation name")],
+        ["skinName", "skin", t("Skin adını ayarla", "Set skin name")]]) {
+        const check = element("div", "inspector-checks");
+        check.append(inspectorCheckbox(label, value[slot] !== undefined, canEdit,
+          (checked) => toggle(slot, checked, "")));
+        controls.append(check, propertyInput({ tag: target.tag, attrs: { [field]: value[slot] ?? remembered.get(memory(slot)) } }, field,
+          (_, next) => { if (!next?.includes(",") && next !== "-") write(nextValue({ [slot]: next ?? "" })); },
+          { ...context, fieldEditable: canEdit && value[slot] !== undefined, skeletonChoices: choices }));
+      }
+    }
+  }
+  return controls;
 }
 
 function transitionValueFields(node, root, parent, context) {
@@ -4309,6 +4777,88 @@ function labelInputSettings(owner, key, change, context, canEdit) {
   dialog(t("Giriş ayarları", "Input settings"), fields);
 }
 
+function renderMultiSelectionInspector(target, root) {
+  const owner = current;
+  const selection = selectedKeys;
+  const display = new Map((child(root, "displayList")?.children ?? []).map((node) => [node.key, node]));
+  const nodes = [...selection].map((key) => display.get(key)).filter(Boolean);
+  const drawables = nodes.filter(({ tag }) => tag !== "group");
+  const touchable = drawables.filter(({ tag }) => tag !== "image");
+  const details = nodes.map((node) => [displayType(typeOf(node)), titleOf(node)]);
+  const panels = [section(t(`${nodes.length} öğe seçili`, `${nodes.length} items selected`), [detailList(details)])];
+  if (nodes.length !== selection.size || !drawables.length) return showInspectorPanels(target, panels);
+
+  const geometryField = (attribute) => attribute === "xy" || attribute === "size";
+  const unlocked = () => !drawables.some(({ attrs }) => objectLocked(attrs.id));
+  function geometryValue(node, attribute, item) {
+    const pending = draft.get(node.key + ":" + attribute);
+    const raw = pending ? pending.value : node.attrs[attribute];
+    const bounds = node.tag === "group" ? item?.layoutBounds : item?.sourceBounds;
+    if (node.tag !== "group" && raw != null) return raw;
+    if (attribute === "xy") return bounds ? [bounds.x, bounds.y].join(",") : raw ?? "0,0";
+    return item?.intrinsicSize?.join(",") ?? (bounds ? [bounds.width, bounds.height].join(",") : raw);
+  }
+  function edits(attribute, value, baseline, basePreview = previewResult) {
+    if (!geometryField(attribute)) {
+      return nodes.flatMap(({ key, tag }, index) => {
+        if (attribute !== "visible" && (tag === "group" || attribute === "touchable" && tag === "image")) return [];
+        return [{ key, attribute, value: attribute === "name" && value !== null ? value.replaceAll("#", String(index)) : value }];
+      });
+    }
+    if (!unlocked() || typeof value !== "string" || typeof baseline !== "string") return [];
+    const before = baseline.split(",").map(Number);
+    const requested = value.split(",").map(Number);
+    const changed = requested.map((next, axis) => next !== before[axis]);
+    const items = new Map((basePreview?.elements ?? []).map((item) => [item.key, item]));
+    const sources = drawables.map((node) => geometryValue(node, attribute, items.get(node.key)));
+    if (sources.some((source) => source == null)) return [];
+    return drawables.flatMap((node, index) => {
+      const source = sources[index].split(",").map(Number);
+      const next = source.map((value, axis) => changed[axis] ? requested[axis] : value);
+      if (next.every((value, axis) => value === source[axis])) return [];
+      if (attribute === "xy") return [{ key: node.key, attribute, value: next.join(",") }];
+      if (groupFlag(node.attrs.aspect) && changed[0] !== changed[1]) {
+        const ratio = lockedInspectorAspect(owner, node.key, source);
+        if (ratio) {
+          const axis = changed[0] ? 0 : 1;
+          const extent = Math.trunc(next[axis]);
+          next[1 - axis] = roundToEven(Math.fround(axis === 0 ? extent / ratio : extent * ratio));
+        }
+      }
+      return inspectorSizeEdits(node, next.join(","), sources[index], basePreview);
+    });
+  }
+  const canEdit = () => current === owner && selectedKeys === selection && editable() && isCanvasEdit() && !busy && !opening;
+  const write = (attribute, value, baseline, basePreview) => {
+    if (!canEdit() || nodes.some(({ key }) => !findNode(current.root, key))) return false;
+    const before = draftState();
+    let changed = false;
+    for (const edit of edits(attribute, value, baseline, basePreview)) {
+      changed = prepareSet(edit.key, edit.attribute, edit.value, undefined, false) || changed;
+    }
+    if (!changed) return false;
+    recordDraft(before);
+    if (attribute === "name") renderTree();
+    if (attribute === "name" || attribute === "size") renderInspector();
+    return true;
+  };
+  const context = { fieldEditable: canEdit(), extensionOverride: true, numberPreview: edits };
+  const [first] = nodes;
+  const items = new Map((previewResult?.elements ?? []).map((item) => [item.key, item]));
+  const item = items.get(first.key);
+  const firstValues = { ...first, attrs: { ...first.attrs, xy: geometryValue(first, "xy", item), size: geometryValue(first, "size", item) } };
+  const hasSizes = firstValues.attrs.size !== undefined && drawables.every((node) => geometryValue(node, "size", items.get(node.key)) != null);
+  const fields = ["name", "xy", "size", "alpha", "visible", "touchable", "grayed"].map((attribute) => {
+    const available = geometryField(attribute) ? unlocked() && (attribute !== "size" || hasSizes)
+      : attribute !== "touchable" || touchable.length > 0;
+    return propertyInput(firstValues, attribute, write, { ...context, fieldEditable: context.fieldEditable && available });
+  });
+  fields[0].querySelector("input").title = t("Seçim sırasına göre numaralandırmak için öğe# gibi bir ad gir.",
+    "Use # to number names in selection order, for example item#.");
+  panels.push(section(t("Temel", "Basic"), fields));
+  showInspectorPanels(target, panels);
+}
+
 function renderInspector() {
   const target = $("inspector");
   finishNumberEdit(true);
@@ -4330,13 +4880,8 @@ function renderInspector() {
     target.replaceChildren(element("p", "empty-note", t("Özelliklerini görmek için bir bileşen seç.", "Select a component to see its properties.")));
     return;
   }
-  if (selectedKeys.size > 1) {
-    const details = [...selectedKeys].map((key) => findNode(current.root, key)).filter(Boolean)
-      .map((node) => [displayType(typeOf(node)), titleOf(node)]);
-    target.replaceChildren(section(t(`${details.length} öğe seçili`, `${details.length} items selected`), [detailList(details)]));
-    return;
-  }
   const root = effectiveRoot();
+  if (selectedKeys.size > 1) return renderMultiSelectionInspector(target, root);
   const node = findNode(root, activeKey) ?? root;
   const source = findNode(current.root, node.key) ?? node;
   const parent = findNode(root, node.key.slice(0, node.key.lastIndexOf(":")));
@@ -4345,6 +4890,8 @@ function renderInspector() {
   const type = node.tag === "item" && parent?.tag === "transition" ? "TransitionItem" :
     node.tag === "item" && parent?.tag === "ComboBox" ? "ComboBoxItem" : treeItem ? "GTreeItem" : typeOf(node);
   const curveTween = type === "TransitionItem" && groupFlag(node.attrs.tween);
+  const axisFrame = type === "TransitionItem" && ["XY", "Size"].includes(node.attrs.type);
+  const tupleFrame = type === "TransitionItem" && transitionFrameTuples.has(node.attrs.type);
   const motionFrame = curveTween && node.attrs.type === "XY";
   const followsPath = motionFrame && Boolean(node.attrs.path);
   const nativeFields = Object.hasOwn(nativeExtensionFields, type) ? nativeExtensionFields[type] : null;
@@ -4355,7 +4902,9 @@ function renderInspector() {
     controllers: root.children.filter(entry => entry.tag === "controller"),
     transitions: root.children.filter(entry => entry.tag === "transition" && entry.attrs.name).map(entry => [entry.attrs.name, entry.attrs.name]),
     targets: (child(root, "displayList")?.children || []).filter(entry => entry.attrs.id && entry !== node &&
-      (type !== "TransitionItem" || node.attrs.type !== "Transition" || entry.tag === "component"))
+      (type !== "TransitionItem" || node.attrs.type !== "Transition" || entry.tag === "component") &&
+      (type !== "TransitionItem" || node.attrs.type !== "Animation" ||
+        ["loader", "movieclip", "jta"].includes(entry.tag) || isSkeletonLoader(entry.tag)))
       .map(entry => [entry.attrs.id, (entry.attrs.name || entry.tag) + " · " + entry.attrs.id]),
   };
   const caption = type === "TransitionItem" ? t("Geçiş öğesi", "Transition item") :
@@ -4443,7 +4992,41 @@ function renderInspector() {
   const valueNode = ownMeta || { tag: type, attrs: {} };
   const rangeEditor = extensionPart === "instance" && ["Slider", "ProgressBar"].includes(type)
     ? editRangeInstance(node, ownMeta, type) : undefined;
+  const transitionValueEdits = (attribute, value) => {
+    if (type !== "TransitionItem") return;
+    const peers = transitionBoundaryEdits(parent, node, attribute);
+    if (!peers.length && !(followsPath && ["startValue", "endValue"].includes(attribute))) return;
+    return [{ node, attribute }, ...peers].flatMap(({ node, attribute }) => {
+      const operations = [{ key: node.key, attribute, value }];
+      const { type, path, startValue, endValue } = node.attrs;
+      if (type === "XY" && path && ["startValue", "endValue"].includes(attribute)) {
+        const start = motionFramePair(startValue), end = motionFramePair(endValue);
+        const changed = motionFramePair(value);
+        const offset = attribute === "startValue" ? motionFrameOffset(changed, end) : motionFrameOffset(start, changed);
+        const nextPath = syncMotionEnd(path, offset, motionFrameOffset(start, end));
+        if (nextPath !== path) operations.push({ key: node.key, attribute: "path", value: nextPath });
+      }
+      return operations;
+    });
+  };
   const updateNode = (attribute, value, baseline, basePreview) => {
+    if (type === "TransitionItem" && attribute === "tween" && transitionSupportsTween(node.attrs.type)) {
+      return stageTransitionTween(parent, node, groupFlag(value));
+    }
+    const contentTypeChanged = attribute === "type" && value !== node.attrs.type && transitionContentTypes.has(value);
+    const tupleEdits = type === "TransitionItem" && (contentTypeChanged
+      ? { type: value, ...singleTransitionFields({ value: { Animation: "-,s", Visible: "true", Text: "", Icon: "" }[value] }) }
+      : transitionTupleModeEdits(node.attrs, attribute, value));
+    if (tupleEdits) {
+      const before = draftState();
+      let changed = false;
+      for (const [name, next] of Object.entries(tupleEdits)) changed = prepareSet(node.key, name, next, undefined, false) || changed;
+      if (changed) {
+        recordDraft(before);
+        if (attribute === "type") renderTree();
+      }
+      return changed;
+    }
     if (attribute === "pivot") return setInspectorPivot(node, context.pivotTemplate, value);
     if (attribute === "size") return setInspectorSize(node, value, baseline, basePreview);
     if (node.tag === "group" && attribute === "colGap" && node.attrs.columnGap !== undefined) {
@@ -4453,14 +5036,12 @@ function renderInspector() {
       if (gapChanged || aliasCleared) recordDraft(before);
       return gapChanged || aliasCleared;
     }
-    if (followsPath && ["startValue", "endValue"].includes(attribute)) {
+    const transitionEdits = transitionValueEdits(attribute, value);
+    if (transitionEdits) {
       const before = draftState();
-      if (!prepareSet(node.key, attribute, value, undefined, false)) return false;
-      const frame = { ...node.attrs, [attribute]: value };
-      const previous = motionFrameOffset(motionFramePair(node.attrs.startValue), motionFramePair(node.attrs.endValue));
-      const offset = motionFrameOffset(motionFramePair(frame.startValue), motionFramePair(frame.endValue));
-      const path = syncMotionEnd(frame.path, offset, previous);
-      prepareSet(node.key, "path", path, undefined, false);
+      let changed = false;
+      for (const { key, attribute, value } of transitionEdits) changed = prepareSet(key, attribute, value, undefined, false) || changed;
+      if (!changed) return false;
       recordDraft(before);
       renderInspector();
       return true;
@@ -4483,6 +5064,8 @@ function renderInspector() {
   };
   context.numberPreview = (attribute, value, baseline, basePreview) => {
     if (attribute === "size") return inspectorSizeEdits(node, value, baseline, basePreview);
+    const transitionEdits = transitionValueEdits(attribute, value);
+    if (transitionEdits) return transitionEdits;
     const operations = [{ key: node.key, attribute, value }];
     if (attribute === "pivot" && node.attrs.anchor === undefined && ["true", "1"].includes(context.pivotAnchor)) {
       operations.push({ key: node.key, attribute: "anchor", value: context.pivotAnchor });
@@ -4491,8 +5074,7 @@ function renderInspector() {
   };
   const writeMeta = (attribute, value, update = true) => {
     if (rangeEditor) return rangeEditor.write(attribute, value);
-    if (valueNode === node && (treeItem || node.tag === "group" || attribute === "treeView" ||
-      followsPath && ["startValue", "endValue"].includes(attribute))) return updateNode(attribute, value);
+    if (valueNode === node && (treeItem || node.tag === "group" || attribute === "treeView" || type === "TransitionItem")) return updateNode(attribute, value);
     if (apiMetadata && (!ownMeta || ownMeta.key.endsWith(":draft"))) {
       return prepareSet(node.key, attribute, value, type, update);
     }
@@ -4558,9 +5140,10 @@ function renderInspector() {
   const designFields = componentDefinition ? ["designImage", "designImageOffsetX", "designImageOffsetY", "designImageAlpha", "designImageLayer", "designImageForTest"] : [];
   const repeats = Object.hasOwn(node.attrs, "playTimes") && !Object.hasOwn(node.attrs, "repeat") ? "playTimes" : "repeat";
   const typedCue = type === "TransitionItem" && typedTransitionValues.has(node.attrs.type);
+  const contentFrame = type === "TransitionItem" && transitionContentTypes.has(node.attrs.type);
   const defined = ownsItems ? listPropertyFields(node.attrs) : node.tag === "group" ? groupPropertyFields(node.attrs) : type === "Action" && node.attrs.type === "play_transition"
     ? ["type", "fromPage", "toPage", "transition", repeats, "delay", "stopOnExit"]
-    : typedCue ? ["type", "target", "time", "value", "label"]
+    : typedCue || contentFrame ? ["type", "target", "time", "value", "label"]
       : type === "Graph" ? graphInspectorFields(node.attrs.type) : nativeFields?.[extensionPart] ?? propertyFields[type] ?? [];
   const fieldsToRead = type === "Transition" && Object.hasOwn(node.attrs, "autoPlayRepeat") ?
     defined.map((field) => field === "autoPlayTimes" ? "autoPlayRepeat" : field) : defined;
@@ -4574,6 +5157,9 @@ function renderInspector() {
   }
   const extraFields = isDrawing ? ["tooltips", "customData", ...(componentDefinition ? ["showSound", "hideSound"] : [])] : [];
   const known = fieldsToRead.filter((attribute) => !effectFields.includes(attribute) &&
+    (!(axisFrame || tupleFrame) || (curveTween ? attribute !== "value" : !["startValue", "endValue"].includes(attribute))) &&
+    (type !== "TransitionItem" || attribute !== "tween" || transitionSupportsTween(node.attrs.type)) &&
+    (!(tupleFrame && node.attrs.type === "Pivot") || (attribute !== "tween" && (curveTween || !["duration", "ease", "repeat", "yoyo"].includes(attribute)))) &&
     (attribute !== "path" || motionFrame) &&
     (attribute !== "customEase" || curveTween && node.attrs.ease === "Custom") &&
     (attribute !== "downEffectValue" || ["dark", "scale", "1", "2"].includes(valueNode.attrs.downEffect)));
@@ -4625,6 +5211,9 @@ function renderInspector() {
     const fields = known.flatMap((attribute) => {
       if (node.tag === "group" && attribute === "mainGridIndex") return groupMainChildField(node, updateNode, context, canEdit);
       if (typedCue && attribute === "value") return transitionValueFields(node, root, parent, context);
+      if (contentFrame && attribute === "value") return transitionContentFields(node, root, context, canEdit);
+      if (axisFrame && ["value", "startValue", "endValue"].includes(attribute)) return transitionAxisFields(node, attribute, root, context, canEdit, updateNode);
+      if (tupleFrame && ["value", "startValue", "endValue"].includes(attribute)) return transitionTupleField(node, attribute, context, canEdit, updateNode);
       if (type === "TransitionItem" && ["path", "customEase"].includes(attribute)) return transitionCurveField(node, attribute, canEdit);
       if (attribute === "color" && ["Loader", "MovieClip"].includes(type)) return imageTintFields(valueNode, updateMeta, metadataContext, canEdit);
       if (type === "Loader" && imageFillFields.includes(attribute)) {
@@ -4633,6 +5222,7 @@ function renderInspector() {
       return propertyInput(valueNode, attribute, updateMeta, metadataContext);
     });
     if (type === "Graph" && isEditablePolygon(valueNode.attrs.type)) fields.push(...polygonInspector(valueNode, canEdit));
+    if (type === "Transition") fields.push(...transitionOptionFields(valueNode, canEdit));
     const properties = section(caption + t(" özellikleri", " properties"), fields);
     if (owned && owned.kind === "component") {
       const actions = element("div", "property-actions");
@@ -5000,7 +5590,7 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
   updateActions();
   try {
     const metadataPath = catalog.resources.find((resource) => resource.path === path)?.editorMetaPath;
-    const metadata = metadataPath ? json(apiPath("/file", { path: metadataPath, rev: revision })).then((meta) => meta.objectStatus || {}).catch(() => ({})) : {};
+    const metadata = loadEditorMetadata(metadataPath, revision);
     const [snapshot, objects] = await Promise.all([loadComponent(path, revision, { direct: true }), metadata]);
     if (request !== openId) return false;
     if (oldPath !== path && current && openComponents.has(oldPath)) openComponents.set(oldPath, captureComponentView());
@@ -5060,7 +5650,7 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
     updateBackLink();
     updateDeviceArrows();
     updateWorkspaceLinks();
-    renderLibrary();
+    renderLibrary(true);
     renderTree();
     renderInspector();
     renderComponentTabs();
@@ -5241,6 +5831,7 @@ async function openWorkspace(project, requestedPath, requestedRevision, pendingC
     $("canvas-mode").value = role === "viewer" || historicalRevision !== null ? "preview" : "edit";
     retrySave = null;
     componentCache = new Map();
+    editorMetadataCache = new Map();
     clearDraft(); undo = []; redo = [];
     $("scene").replaceChildren();
     canvasPresence.refresh();
@@ -5641,8 +6232,9 @@ async function replay(redoing) {
     localTo.push(before);
     ({ draft, inserts } = localFrom.pop());
     const structural = (state) => controllerEdits(state).length || removalEdits(state).length || listItemDrafts(state).length;
-    if (structural(before.draft) || structural(draft)) refreshControllerTree();
-    else if ([...before.draft.values(), ...draft.values()].some(({ attribute }) => ["treeView", "level", "isFolder"].includes(attribute))) renderTree();
+    if (structural(before.draft) || structural(draft) || [...before.inserts.values(), ...inserts.values()].some(({ tag }) => tag === "item")) refreshControllerTree();
+    else if ([...before.draft.values(), ...draft.values()].some(({ attribute }) =>
+      ["name", "treeView", "level", "isFolder", "type", "tween"].includes(attribute))) renderTree();
     renderInspector();
     updateDraft({ viewOrigin: origin ? [origin.left, origin.top] : undefined });
     status(redoing ? t("Taslak değişikliği yinelendi.", "Draft change redone.") : t("Taslak değişikliği geri alındı.", "Draft change undone."));
@@ -6070,12 +6662,9 @@ function resizeIsCurrent({ owner, item }) {
   return current === owner && !opening && editable() && isCanvasEdit() && !objectLocked(item.id);
 }
 
-async function projectResize(state, geometry) {
-  if (!resizeIsCurrent(state)) return null;
-  const { owner, item, root, preview } = state;
+function resizeEdits({ item, root, preview }, geometry, locked) {
   const targets = geometry.extent.map((size, axis) => ({ key: item.key, axis, size }))
     .filter(({ axis, size }) => Math.abs(size - (axis === 0 ? item.bounds.width : item.bounds.height)) >= .005);
-  const locked = (node) => objectLocked(node.attrs.id);
   const changes = arrangementEdits(root, targets, preview.elements, preview.controllers, preview.sourceSize,
     preview.containerSize ?? preview.sourceSize, locked);
   if (!changes.length) return { geometry, root, changes };
@@ -6085,24 +6674,54 @@ async function projectResize(state, geometry) {
     const size = geometrySourceValue(node.tag, "size", changes[baseSize].value);
     changes.splice(baseSize, 1, ...numericResizeEdits(node, size, undefined, { item, sourceSize: preview.sourceSize }));
   }
-  const component = { ...owner, root: effectiveRoot(false, changes) };
+  return { geometry, root: effectiveRoot(false, changes), changes };
+}
+
+function alignResize(state, draft, projected, locked) {
+  const { item } = state;
+  const after = projected.elements.find(({ key }) => key === item.key);
+  if (!resizeIsCurrent(state) || !after?.editTransform) return null;
+  const offset = resizeAnchorDelta(item, after, draft.geometry.fixed);
+  const anchor = offset.map((delta, axis) => ({ key: item.key, axis, delta }));
+  const edits = arrangementEdits(draft.root, anchor, projected.elements, projected.controllers, projected.sourceSize,
+    projected.containerSize ?? projected.sourceSize, locked);
+  if (!edits.length) return draft;
+  const changes = [...draft.changes, ...edits];
+  return { ...draft, root: effectiveRoot(false, changes), changes };
+}
+
+async function projectResize(state, geometry, paint = false) {
+  if (!resizeIsCurrent(state)) return null;
+  const locked = (node) => objectLocked(node.attrs.id);
+  const draft = resizeEdits(state, geometry, locked);
+  if (paint) {
+    let projection;
+    await drawPreview({ resizing: { state, root: draft.root, approveLayout(projected) {
+      if (drag !== state) return false;
+      projection = draft.changes.length ? alignResize(state, draft, projected, locked) : draft;
+      if (projection) state.projection = projection;
+      // The same layout can paint directly when the stationary anchor needs no further edits.
+      return projection === draft;
+    } } });
+    if (projection && projection !== draft && drag === state) {
+      await drawPreview({ resizing: { state, root: projection.root } });
+    }
+    return projection;
+  }
+  if (!draft.changes.length) return draft;
+  const { owner } = state;
+  const component = { ...owner, root: draft.root };
   // Measure the resized pivot and relations before aligning the stationary handle.
   const projected = await renderPreview({
     mount: state.measure, measureFrom: $("scene"), component, catalog, assetUrl,
     loadComponent: (path) => loadComponent(path, owner.revision), onSelect: () => {}, options: state.layout,
   });
-  const after = projected.elements.find(({ key }) => key === item.key);
-  if (!resizeIsCurrent(state) || !after?.editTransform) return null;
-  const offset = resizeAnchorDelta(item, after, geometry.fixed);
-  const anchor = offset.map((delta, axis) => ({ key: item.key, axis, delta }));
-  const anchorEdits = arrangementEdits(component.root, anchor, projected.elements, projected.controllers, projected.sourceSize,
-    projected.containerSize ?? projected.sourceSize, locked);
-  changes.push(...anchorEdits);
-  return { geometry, root: anchorEdits.length ? effectiveRoot(false, changes) : component.root, changes };
+  return alignResize(state, draft, projected, locked);
 }
 
 function paintResizePreview(state, preview) {
-  state.painted = true;
+  state.painted = preview;
+  state.paintedProjection = state.projection;
   const art = $("scene").querySelector(":scope > svg");
   const resized = preview.elements.find(({ key }) => key === state.item.key);
   if (art && drag === state) {
@@ -6125,23 +6744,19 @@ function paintResizePreview(state, preview) {
   }
 }
 
-function queueResizePreview(state) {
-  if (state.frame || state.running) return;
-  state.frame = requestAnimationFrame(() => {
-    state.frame = 0;
-    if (drag !== state || !resizeIsCurrent(state)) return;
-    const geometry = state.geometry;
-    state.running = (async () => {
-      const projection = await projectResize(state, geometry);
-      if (drag !== state || !projection) return;
-      state.projection = projection;
-      await drawPreview({ resizing: { state, root: projection.root } });
-    })().catch((error) => {
-      if (drag === state) status(error.message, true);
-    }).finally(() => {
-      state.running = null;
-      if (drag === state && geometry !== state.geometry) queueResizePreview(state);
-    });
+function paintResizeFrame(state) {
+  if (state.frame || state.running || drag !== state || !resizeIsCurrent(state)) return;
+  const geometry = state.geometry;
+  state.running = projectResize(state, geometry, true).catch((error) => {
+    if (drag === state) status(error.message, true);
+  }).finally(() => {
+    state.running = null;
+    if (drag === state && geometry !== state.geometry) {
+      state.frame = requestAnimationFrame(() => {
+        state.frame = 0;
+        paintResizeFrame(state);
+      });
+    }
   });
 }
 
@@ -6163,7 +6778,10 @@ async function commitResize(state) {
   for (const { key, attribute, value } of projection?.changes ?? []) changed = prepareSet(key, attribute, value, undefined, false) || changed;
   if (changed || state.painted) {
     renderInspector();
-    if (changed) await recordDraft(before, view); else await drawPreview(view);
+    if (changed) {
+      const paintedResize = state.paintedProjection === projection ? state.painted : undefined;
+      await recordDraft(before, { ...view, paintedResize });
+    } else await drawPreview(view);
   }
 }
 
@@ -6220,8 +6838,7 @@ function startDrag(event) {
   const groups = new Map([...layer.children].filter((entry) => movable.has(entry.dataset?.fairyKey))
     .map((entry) => [entry, entry.getAttribute("transform") || ""]));
   drag = {
-    ...state, id: event.pointerId, groups, layer, key: keys.size === 1 ? node.key : undefined,
-    geometry: dragGeometry(groups, layer, previewResult.size), start,
+    ...state, id: event.pointerId, groups, layer, key: keys.size === 1 ? node.key : undefined, start,
     client: [event.clientX, event.clientY], offset: [0, 0], moved: false,
   };
 }
@@ -6306,10 +6923,12 @@ function applyDragMove(state, finishing = false) {
     state.moved = true;
     $("canvas-viewport").classList.add("is-resizing-object");
     renderResizeHandles(layer, editTransform.matrix, geometry.extent, geometry.origin);
-    if (!finishing) queueResizePreview(state);
+    if (!finishing) paintResizeFrame(state);
     return;
   }
   if (!state.moved) {
+    // Take the geometry before moving the selection. Ordinary clicks never need it.
+    state.geometry = dragGeometry(state.groups, state.layer, state.preview.size);
     state.moved = true;
     skipCanvasClick = true;
     paintResizeHandles();
@@ -6325,12 +6944,16 @@ function applyDragMove(state, finishing = false) {
   const enabled = state.geometry && !event.altKey && $("alignment-guides").getAttribute("aria-pressed") === "true";
   const aligned = enabled ? alignmentGuides(state.geometry.bounds, offset, state.geometry.targets, 6 / zoom) : { offset, lines: [] };
   state.offset = aligned.offset;
-  state.guideLayer.replaceChildren(...aligned.lines.map((coordinates) => {
-    const line = document.createElementNS(state.group.namespaceURI, "line");
+  for (const [index, coordinates] of aligned.lines.entries()) {
+    let line = state.guideLayer.children[index];
+    if (!line) {
+      line = document.createElementNS(state.group.namespaceURI, "line");
+      line.setAttribute("vector-effect", "non-scaling-stroke");
+      state.guideLayer.append(line);
+    }
     for (const [index, attribute] of ["x1", "y1", "x2", "y2"].entries()) line.setAttribute(attribute, coordinates[index]);
-    line.setAttribute("vector-effect", "non-scaling-stroke");
-    return line;
-  }));
+  }
+  while (state.guideLayer.childElementCount > aligned.lines.length) state.guideLayer.lastElementChild.remove();
   for (const [group, transform] of state.groups) group.setAttribute("transform", "translate(" + state.offset.join(" ") + ") " + transform);
   shareGesture({ keys: [...state.groups.keys()].map(({ dataset }) => dataset.fairyKey), offset: state.offset });
 }
@@ -6787,8 +7410,15 @@ function renderStates(root = current && effectiveRoot()) {
     return { key, name: attrs.name, alias: attrs.alias, choices, selected, home: preview?.home ?? attrs.homePage };
   });
   const changedPages = pages.size > 0 || previewInteractions.size > 0;
-  const signature = JSON.stringify([current.path, canEdit, changedPages, controls]);
-  if (signature === statesSignature) return;
+  const signature = JSON.stringify([current.path, canEdit, changedPages, controls.map(({ selected, ...control }) => control)]);
+  if (signature === statesSignature) {
+    const selected = new Map(controls.map(({ key, selected }) => [key, selected]));
+    for (const choice of strip.querySelectorAll("[data-controller-page]")) {
+      const pressed = String(selected.get(choice.dataset.previewController) === choice.dataset.controllerPage);
+      if (choice.getAttribute("aria-pressed") !== pressed) choice.setAttribute("aria-pressed", pressed);
+    }
+    return;
+  }
   statesSignature = signature;
   const focused = strip.contains(document.activeElement) ? document.activeElement.dataset : undefined;
   let restoreFocus;
@@ -6814,7 +7444,7 @@ function renderStates(root = current && effectiveRoot()) {
         if (controllerPreviewOwner === current) {
           const [lastName, lastInput] = Array.from(pages).at(-1) ?? [];
           if (lastName === name && lastInput.value === page.id) return;
-        } else if (!previewRendering && selected === page.id) return;
+        } else if (!previewRendering && choice.getAttribute("aria-pressed") === "true") return;
         selectControllerPage(name, page.id);
         controllerPreviewOwner = current;
         queueControllerPreview();
@@ -6903,9 +7533,14 @@ function showStrip(kind, { refresh = false, transitionName, viewCenter } = {}) {
       safeArea.orientation = orientation.value;
       redraw();
     });
-    show.addEventListener("change", () => { safeArea.show = show.checked; redraw(); });
+    show.addEventListener("change", () => {
+      safeArea.show = show.checked;
+      const viewCenter = preserveCanvasZoom();
+      if (!refreshSafeAreaPreview(viewCenter)) drawPreview({ viewCenter });
+    });
     strip.append(mode, orientation, overlay, bounds, measure);
-    drawPreview({ viewCenter });
+    strip.hidden = false;
+    if (refresh || restoreScene || !refreshSafeAreaPreview(viewCenter)) drawPreview({ viewCenter });
   } else if (refreshTimeline(undefined, !refresh || transitionName !== undefined, transitionName)) strip.append(transitionStrip.element);
   strip.hidden = !strip.childElementCount;
 }

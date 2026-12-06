@@ -77,30 +77,44 @@ export function externalTextDecoration(font, size, underline) {
 }
 
 export function trueTypeGlyphQuad(font, character, rasterSize, { contentScale = 1, bold = false, italic = false } = {}) {
-  // shortcut: Runtime synthetic bold changes its atlas expansion above 55 px; derive that step from the rasterized mask.
-  if (bold && rasterSize > 55) return undefined;
   const box = font.glyphBounds(character);
   if (box === undefined) return undefined;
   const logical = (pixels) => Math.fround(pixels / contentScale);
-  if (box === null) return [-1, -1 - Number(bold), 1, 1 - Number(bold)].map(logical);
-
-  // Unity's atlas packs the 26.6 control box outward with one pixel of padding.
-  const subpixel = trueTypeSubpixelScale(rasterSize, font.unitsPerEm);
-  let left = subpixel(box.xMin), right = subpixel(box.xMax);
-  if (italic) {
-    const points = font.glyphPoints?.(character);
-    if (!points?.length) return undefined;
-    left = Infinity;
-    right = -Infinity;
-    for (let index = 0; index < points.length; index += 2) {
-      const y = subpixel(points[index + 1]);
-      const x = subpixel(points[index]) + Math.sign(y) * Math.floor((Math.abs(y) + 2) / 4);
-      left = Math.min(left, x);
-      right = Math.max(right, x);
+  let quad = [-1, -1, 1, 1];
+  if (box !== null) {
+    const subpixel = trueTypeSubpixelScale(rasterSize, font.unitsPerEm);
+    const points = font.glyphSubpixels?.(character, rasterSize);
+    let left = subpixel(box.xMin), right = subpixel(box.xMax);
+    let bottom = subpixel(box.yMin), top = subpixel(box.yMax);
+    if (points?.length || italic) {
+      const outline = points ?? font.glyphPoints?.(character)?.map(subpixel);
+      if (!outline?.length) return undefined;
+      left = bottom = Infinity;
+      right = top = -Infinity;
+      for (let index = 0; index < outline.length; index += 2) {
+        const y = outline[index + 1];
+        const x = outline[index] + (italic ? Math.sign(y) * Math.floor((Math.abs(y) + 2) / 4) : 0);
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+        bottom = Math.min(bottom, y);
+        top = Math.max(top, y);
+      }
     }
+    // Composite glyph headers can differ from their expanded 26.6 control box.
+    quad = [Math.floor(left / 64) - 1, -Math.ceil(top / 64) - 1,
+      Math.ceil(right / 64) + 1, -Math.floor(bottom / 64) + 1];
   }
-  return [Math.floor(left / 64) - 1, -Math.ceil(subpixel(box.yMax) / 64) - 1 - Number(bold),
-    Math.ceil(right / 64) + 1 + Number(bold), -Math.floor(subpixel(box.yMin) / 64) + 1].map(logical);
+  if (bold) {
+    const strength = Math.fround(Math.max(1, rasterSize / 55));
+    const expansion = box === null ? 0 : Math.round(strength);
+    const top = Math.fround(-quad[1] + strength);
+    const height = quad[1] - quad[3] - expansion;
+    // CharacterInfo truncates the synthetic-bold rectangle after single-precision addition.
+    quad[1] = -Math.trunc(top) || 0;
+    quad[2] += expansion;
+    quad[3] = -Math.trunc(Math.fround(top + height)) || 0;
+  }
+  return quad.map(logical);
 }
 
 export function trueTypeGlyphInk(font, character, rasterSize, { contentScale = 1, editor = false, italic = false } = {}) {
@@ -304,7 +318,7 @@ export function fairyTextLayout(runs, attrs, { width, height, input = false, mea
         chars.push(item);
         if (item.advance !== 0) advance += item.advance + (advance !== 0 ? spacing : 0);
         if (item.missing || item.bitmap === null && !item.size) canMoveWord = false;
-        else if (char === " " || char === "\t") { canMoveWord = true; wordLength = 0; }
+        else if (/^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$/.test(char)) { canMoveWord = true; wordLength = 0; }
         else if (canMoveWord && (style.script || /^[A-Za-z0-9."']$/.test(char))) wordLength++;
         else if (style.script && chars.length > 1) { canMoveWord = true; wordLength = 2; }
         else canMoveWord = false;

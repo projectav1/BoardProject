@@ -1,3 +1,4 @@
+import { listItemDisplayAttrs } from "../../lib/fairy-project.mjs";
 import { instanceControllerBindings, isExportedController, readController, setInstanceController } from "./fairy-controller-data.mjs";
 import { t } from "./fairy-i18n.mjs";
 import { isTreeList, treeBranch, treeRows } from "./fairy-tree.mjs";
@@ -549,7 +550,7 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
     submitting = true;
     try {
       const autoClearItems = clear.checked === originallyCleared ? originalAutoClear : clear.checked ? "true" : null;
-      await submit({ rows, defaultItem, autoClearItems, save });
+      await submit({ rows: rows.map((row) => ({ ...row, attrs: listItemDisplayAttrs(row.attrs) })), defaultItem, autoClearItems, save });
       delete feedback.dataset.error;
       if (save) modal.close();
       else feedback.textContent = t("Değişiklikler taslağa uygulandı.", "Changes applied to the draft.");

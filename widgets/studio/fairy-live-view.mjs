@@ -1,6 +1,6 @@
 import { t } from "./fairy-i18n.mjs";
 import { validSharedInputEdit, validSharedInputRestore, validSharedInputText } from "./fairy-input.mjs";
-import { preservePreviewInputFocus, previewPopupDismissKey, previewSliderControl, previewSoundTarget, refreshPreviewClips, setPreviewInputValue, trackPlayClick } from "./fairy-preview.mjs";
+import { applyObservedPreviewPositions, preservePreviewInputFocus, previewPopupDismissKey, previewSliderControl, previewSoundTarget, refreshPreviewClips, setPreviewInputValue, trackPlayClick } from "./fairy-preview.mjs";
 import { encodeScrollWheel } from "./fairy-scroll.mjs";
 import { installCanvasNotes } from "./fairy-notes.mjs";
 import { dismissPreviewTooltip, showPresentedTooltip } from "./fairy-tooltips.mjs";
@@ -16,7 +16,8 @@ const validParticipant = (person) => typeof person?.id === "string" && person.id
 const playTarget = '[data-fairy-play-key]:is([role="button"], [role="option"], [role="treeitem"], [role="slider"])';
 const inputTarget = "[data-fairy-shared-input]";
 
-export function installFairyLiveView({ viewport, roster, context, watch, panels, sendInteraction, render, move, onCanvasChange, notes }) {
+export function installFairyLiveView({ viewport, roster, context, watch, panels, sendInteraction, render, move, onCanvasChange, notes,
+  applyPositions = applyObservedPreviewPositions }) {
   const document = viewport.ownerDocument;
   const window = document.defaultView;
   const stage = viewport.parentElement;
@@ -481,7 +482,15 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
       return;
     }
     if (pending || inputComposing()) return;
-    const { signature, view } = latest;
+    const { signature, view, rootSignature, layoutSignature } = latest;
+    if (shown?.playing && shown.rootSignature === rootSignature && shown.layoutSignature === layoutSignature &&
+        shown.gesture === "null" && !view.gesture && !pendingInputs.size && !sliderGesture && !scrollGesture && !playPress &&
+        applyPositions(shown.mount, shown.root, shown.playSession, view.scene.options.observation)) {
+      shown.signature = signature;
+      shown.version = view.version;
+      showPresentedTooltip(shown.mount, view.tooltip);
+      return;
+    }
     // Keep SVG measurements available while staging a frame behind the visible one.
     const mount = create("div", "fairy-live-mount");
     mount.dataset.staging = "";
@@ -524,7 +533,8 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
       else artwork.setAttribute("aria-hidden", "true");
       const mode = playing ? t("Oynatılıyor", "Playing") : undefined;
       const previousMount = shown?.mount;
-      shown = { signature, mount, version: frame.version, mode, playing, playSession, editing: scene.editing,
+      shown = { signature, rootSignature, layoutSignature, root: scene.root, mount,
+        version: frame.version, mode, playing, playSession, editing: scene.editing,
         gesture: JSON.stringify(frame.gesture ?? null) };
       syncNotes();
       if (latest.view.scene.options.playing && latest.view.scene.options.playSession === playSession) {
@@ -566,10 +576,18 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
         view.version < active.version || view.version <= (latest?.view.version ?? 0) || !view.scene) return;
     const { panels: presentedPanels, ...canvas } = view.scene;
     const previous = latest?.view.scene;
+    const movieClockOrigin = view.movieClock?.[0];
     const sameCanvas = previous && canvas.root === previous.root && canvas.options === previous.options &&
-      canvas.selection === previous.selection && canvas.editing === previous.editing;
-    const signature = sameCanvas ? latest.signature : JSON.stringify(canvas);
-    latest = { view, signature };
+      canvas.selection === previous.selection && canvas.editing === previous.editing && movieClockOrigin === latest.view.movieClock?.[0];
+    const rootSignature = previous && canvas.root === previous.root ? latest.rootSignature : JSON.stringify(canvas.root);
+    let { layoutSignature, signature } = latest ?? {};
+    if (!sameCanvas) {
+      const { observation, ...options } = canvas.options;
+      const { frames, safeLayouts, ...observedLayout } = observation ?? {};
+      layoutSignature = JSON.stringify([options, observation && observedLayout, canvas.selection, canvas.editing, movieClockOrigin]);
+      signature = rootSignature + "\n" + layoutSignature + "\n" + JSON.stringify([frames, safeLayouts]);
+    }
+    latest = { view, signature, rootSignature, layoutSignature };
     if (!view.tooltip || view.scene.options.playSession !== shown?.playSession) showPresentedTooltip(shown?.mount, null);
     if (!view.scene.options.playing || view.scene.options.playSession !== shown?.playSession) {
       clearPendingInputs();
@@ -711,7 +729,9 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
   }, true);
   return {
     update, refresh: () => refresh(), showOwn, interact,
-    refreshNotes: () => canvasNotes?.refresh(),
+    refreshNotes: (paths) => {
+      if (!paths || paths.includes(followed?.path)) return canvasNotes?.refresh();
+    },
     followedCanvas: () => followed && { id: followed.id, svg: shown?.mount.firstElementChild, viewport: frame },
   };
 }

@@ -6,6 +6,7 @@ const number = (value, fallback = 0) => {
 };
 const limits = (value, min, max) => Math.max(min, Math.min(max, value));
 const precision = (value) => Number(value.toFixed(3));
+const dot = (x, y, u, v) => float(float(x * u) + float(y * v));
 
 export function isEditablePolygon(type) {
   return type === "polygon" || type === "regular_polygon";
@@ -18,19 +19,85 @@ export function polygonPoints(value, width, height) {
   return points.length >= 3 ? points : [[0, 0], [width, 0], [width, height], [0, height]];
 }
 
-export function polygonStrokeFragments(points, width) {
+function triangleContains(point, a, b, c) {
+  const cx = float(c[0] - a[0]), cy = float(c[1] - a[1]);
+  const bx = float(b[0] - a[0]), by = float(b[1] - a[1]);
+  const px = float(point[0] - a[0]), py = float(point[1] - a[1]);
+  const d00 = dot(cx, cy, cx, cy), d01 = dot(cx, cy, bx, by), d02 = dot(cx, cy, px, py);
+  const d11 = dot(bx, by, bx, by), d12 = dot(bx, by, px, py);
+  const inverse = float(1 / float(float(d00 * d11) - float(d01 * d01)));
+  const u = float(float(float(d11 * d02) - float(d01 * d12)) * inverse);
+  const v = float(float(float(d00 * d12) - float(d01 * d02)) * inverse);
+  return u >= 0 && v >= 0 && float(u + v) < 1;
+}
+
+function fillTriangles(points) {
+  const rest = points.slice(), triangles = [];
+  while (rest.length > 3) {
+    const count = rest.length;
+    let clipped = false;
+    for (let index = 0; index < count; index++) {
+      const a = rest[index], b = rest[(index + 1) % count], c = rest[(index + 2) % count];
+      const turn = float(float(float(a[1] - b[1]) * float(c[0] - b[0])) +
+        float(float(b[0] - a[0]) * float(c[1] - b[1])));
+      if (!(turn >= 0)) continue;
+      let ear = true;
+      for (let offset = 3; offset < count; offset++) {
+        if (triangleContains(rest[(index + offset) % count], a, b, c)) {
+          ear = false;
+          break;
+        }
+      }
+      if (!ear) continue;
+      triangles.push([a, b, c]);
+      rest.splice((index + 1) % count, 1);
+      clipped = true;
+      break;
+    }
+    if (!clipped) break;
+  }
+  // FairyGUI emits the first remaining triangle even if it could not clip another ear.
+  triangles.push(rest.slice(0, 3));
+  return triangles;
+}
+
+function simpleOutline(points) {
+  const turn = (a, b, [x, y]) => Math.sign((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]));
+  const overlaps = (a, b, c, d) => Math.max(Math.min(a, b), Math.min(c, d)) <= Math.min(Math.max(a, b), Math.max(c, d));
+  const count = points.length;
+  for (let i = 0; i < count; i++) {
+    const a = points[i], b = points[(i + 1) % count];
+    if (a[0] === b[0] && a[1] === b[1]) return false;
+    for (let j = i + 2; j < (i === 0 ? count - 1 : count); j++) {
+      const c = points[j], d = points[(j + 1) % count];
+      if (!overlaps(a[0], b[0], c[0], d[0]) || !overlaps(a[1], b[1], c[1], d[1])) continue;
+      if (turn(a, b, c) * turn(a, b, d) <= 0 && turn(c, d, a) * turn(c, d, b) <= 0) return false;
+    }
+  }
+  return true;
+}
+
+function strokeFragments(points, width) {
   const edges = points.map(([x, y], index) => {
     const [nextX, nextY] = points[(index + 1) % points.length];
-    const dx = nextX - x, dy = nextY - y;
-    const length = Math.hypot(dx, dy);
-    const half = length > .00001 ? width / (2 * length) : 0;
-    const sx = dy * half, sy = -dx * half;
-    return [[x - sx, y - sy], [x + sx, y + sy], [nextX + sx, nextY + sy], [nextX - sx, nextY - sy]];
+    const dx = float(nextX - x), dy = float(nextY - y);
+    const length = float(Math.sqrt(float(float(dx * dx) + float(dy * dy))));
+    const offset = (axis) => length > .00001 ? float(float(float(axis / length) * width) * .5) : 0;
+    const sx = offset(dy), sy = offset(-dx);
+    return [[float(x - sx), float(y - sy)], [float(x + sx), float(y + sy)],
+      [float(nextX + sx), float(nextY + sy)], [float(nextX - sx), float(nextY - sy)]];
   });
-  return edges.flatMap((edge, index) => {
-    const previous = edges[(index + edges.length - 1) % edges.length];
-    return [edge, [previous[3], previous[2], edge[1]], [previous[3], edge[1], edge[0]]];
-  });
+  const joint = (previous, edge) => [[previous[3], previous[2], edge[1]], [previous[3], edge[1], edge[0]]];
+  const fragments = edges.flatMap((edge, index) => index ? [edge, ...joint(edges[index - 1], edge)] : [edge]);
+  return fragments.concat(joint(edges.at(-1), edges[0]));
+}
+
+export function polygonMesh(value, width, height, lineWidth) {
+  const points = polygonPoints(value, width, height).map((point) => point.map(float));
+  const fill = fillTriangles(points);
+  // A shared path avoids antialiasing seams between adjacent triangles of a simple polygon.
+  const mergeFill = fill.length === 1 || fill.length === points.length - 2 && simpleOutline(points);
+  return { fill, mergeFill, outline: lineWidth ? strokeFragments(points, float(lineWidth)) : [] };
 }
 
 function regularSides(value) {

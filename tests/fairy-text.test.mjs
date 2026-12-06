@@ -23,7 +23,22 @@ test("dynamic text keeps atlas padding, fixed-point italic shear and blank glyph
     [-2, -15, 16, 2].map((pixel) => Math.fround(pixel / 1.25)));
   assert.deepEqual(trueTypeGlyphQuad(font, " ", 32, { bold: true }), [-1, -2, 1, 0]);
   assert.equal(trueTypeGlyphQuad(font, "?", 19), undefined);
-  assert.equal(trueTypeGlyphQuad(font, "A", 64, { bold: true }), undefined);
+  assert.deepEqual(trueTypeGlyphQuad(font, "A", 55, { bold: true }), [-2, -40, 34, 4]);
+  assert.deepEqual(trueTypeGlyphQuad(font, "A", 56, { bold: true }), [-2, -41, 35, 3]);
+  assert.deepEqual(trueTypeGlyphQuad(font, "A", 83, { bold: true }), [-2, -59, 52, 6]);
+  assert.deepEqual(trueTypeGlyphQuad(font, "A", 110, { bold: true }), [-2, -78, 67, 7]);
+  assert.deepEqual(trueTypeGlyphQuad(font, "A", 111, { bold: true }), [-2, -79, 68, 6]);
+  assert.deepEqual(trueTypeGlyphQuad(font, " ", 256, { bold: true }), [-1, -5, 1, -3]);
+});
+
+test("a scaled outline determines the atlas edges when its composite header differs", () => {
+  const font = {
+    unitsPerEm: 1000,
+    glyphBounds: () => ({ xMin: 39, yMin: -180, xMax: 170, yMax: 400 }),
+    glyphSubpixels: () => [320, -1408, 1392, 3312, 768, 3072],
+  };
+  assert.deepEqual(trueTypeGlyphQuad(font, ";", 128), [4, -53, 23, 23]);
+  assert.deepEqual(trueTypeGlyphQuad(font, ";", 128, { bold: true }), [4, -55, 25, 22]);
 });
 
 test("TrueType ink closes off-curve contours through their implied midpoint", () => {
@@ -163,6 +178,25 @@ test("FairyGUI uses its XML defaults for fractional or invalid spacing", () => {
   assert.deepEqual(positions("0x1", "2147483648"), defaults);
   assert.deepEqual(positions(" -1 ", "+5"), [[22, [2, 11]], [51, [2, 11]]]);
   assert.deepEqual(positions("65535", "65541", true), positions("-1", "5"));
+});
+
+test("native Unicode whitespace keeps word wrapping, Shrink and Ellipsis consistent", () => {
+  const whitespace = "\v\f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
+  const options = { width: 45, height: 40, measure: (_char, pixels) => pixels * .4 };
+  const layout = (space, mode) => fairyTextLayout([{ text: `A${space}BB${space}CCC`, style: {} }],
+    { autoSize: mode, fontSize: 24 }, options);
+  const metrics = (text) => [text.textWidth, text.textHeight, text.fontSize, text.marker,
+    text.lines.map(line => [line.width, line.height, line.chars.length, Boolean(line.trailing)])];
+  for (const mode of ["height", "shrink", "ellipsis"]) {
+    const expected = metrics(layout(" ", mode));
+    for (const space of whitespace) assert.deepEqual(metrics(layout(space, mode)), expected);
+  }
+  for (const space of ["\ufeff", "\u200b"]) {
+    assert.notDeepEqual(metrics(layout(space, "height")), metrics(layout(" ", "height")));
+  }
+  assert.equal(layout("\u00a0", "shrink").fontSize, 13);
+  const newline = layout("\n", "height");
+  assert.equal(newline.lines.length, 3);
 });
 
 test("Shrink uses the native size search for height and retry for width", () => {

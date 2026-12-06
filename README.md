@@ -16,6 +16,8 @@ Servis ortak revizyonları **.fairyboard** dizininde tutar. Aynı dosya iki otur
 
 Aynı projedeki kullanıcıların renkli imleçleri editör panellerinde görünür. Tuvalde imleçler aynı bileşen ve revizyon eşleştiğinde görünür. Ekipte biri kaydettiğinde taslaksız oturum yeni revizyonu alır, açık taslağı olan oturumda revizyon bildirimi görünür.
 
+Web ve YouTrack aynı Atölye canlı aktarım yolunu kullanır. Gzip destekleyen izleyiciler, sahne güncellemelerini sıkıştırılmış akışta tek tek alır. Play komutları düz akışta iletilir. Ters vekilin her iki akışı da yanıtın tamamlanmasını beklemeden iletmesi gerekir.
+
 **Ekip görünümü** menüsünden bir ekip üyesi seçerek tuvalini, bileşen sekmelerini, panel ölçülerini ve açtığı seçenek listelerini canlı izle. Sağ üstte açık bileşen ve revizyondaki etkin kişiler görünür. Katılımcılar paylaşılan görünümde klasörleri, sekmeleri ve hiyerarşiyi gezebilir, görünürlük denemeleri yapabilir ve **Play** kontrollerine tıklayabilir. Özellik değeri seçmek düzenleyici yetkisi gerektirir. Paylaşılan tıklamalar gösterimi ve gösterenin taslağını etkiler. Ortak revizyonu gösterenin **Kaydet** işlemi oluşturur. **Kendi tuvaline dön** düğmesi yerel sekmeleri ve panel düzenini geri getirir.
 
 **Düzenleme** kipinde tuvale sağ tıklayarak çerçevenin içine veya dışına not ekle. İşaretçinin üzerine gelerek kısa önizlemeyi, tıklayarak tam metni aç. Ekip görünümünde gösterilen düzenleme tuvalinin notları salt okunur açılır. Bir öğeye bağlı not, cihaz profili veya yön değiştiğinde öğeyi izler. Bağlantısız eski notlar ve hedefi o anda görünmeyen notlar kayıtlı tuval koordinatında açılır.
@@ -38,6 +40,8 @@ YouTrack proje sekmesindeki **FairyGUI** düğmesi, kullanıcının o projedeki 
 5. YouTrack uygulama ayarlarında `fairyServiceOrigin` ve `fairyBridgeSecret` alanlarına servisteki değerleri gir. Proje sekmesinden düzenleyici ve izleyici oturumlarıyla açılışı doğrula. `READ_ISSUE` proje erişimi, `UPDATE_ISSUE` düzenleme yetkisi sağlar. Açılış bağlantısı tek kullanımlıktır ve Atölye kullanıcı oturumunu güvenli bir çerezle sürdürür. [JetBrains gizli uygulama ayarları](https://www.jetbrains.com/help/youtrack/devportal/app-settings.html#secret-settings)
 
 Çalışma alanı yetkileri, tek kullanımlık bağlantı ve ekip imleçlerinin kimliği `node --test tests/fairy-youtrack.test.mjs` ile yerelde sınanabilir.
+
+Canlı sahne ve Play komutları `GET /api/workspaces/<id>/presence` yanıtından akış halinde gelir. Ters vekilin bu yanıtı bağlantı açıkken istemciye ilettiğini doğrula. Atölye, tamponlamayı kapatmak için `X-Accel-Buffering: no` başlığını gönderir. Nginx kuralı bu başlığı göz ardı ediyorsa presence yolu için `proxy_buffering off` kullan. [Nginx yanıt tamponlama belgeleri](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering)
 
 YouTrack oturumu sona erdiğinde taslağın bulunduğu Atölye sekmesini açık tut. Aynı hesapla YouTrack proje sekmesinden Atölye’yi ayrı bir sekmede açıp taslağına dön. Atölye döndüğünde oturumu yeniden kontrol eder. **Yeniden bağlan** düğmesiyle kontrolü başlatabilirsin.
 

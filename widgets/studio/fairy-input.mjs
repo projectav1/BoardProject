@@ -74,8 +74,10 @@ export function inputFieldEdit(before, after, selection) {
 }
 
 const restrictionAtom = /\[(?:\\.|[^\[\]\\])+\]|\\(?:[pP]\{[\w]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|[dDwWsSnrtfv]|[^\w])|\.|[^\[\]\\()|^$+*?{}]/gy;
+const subtractionStart = /\[((?:\\.|[^\[\]\\-]|-(?!\[))+)-(?=\[)/y;
 const restrictionRepeat = /^(?:[+*?]|\{\d+(?:,\d*)?\})\??$/;
 const fixedRestrictionRepeat = /\{(\d+)\}\??/y;
+const restrictionEscape = /\\(?:[pP]\{[\w]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|.)/g;
 const literalEscape = /^\\(?:u[\da-fA-F]{4}|x[\da-fA-F]{2}|[nrtfv]|[^\w])$/;
 const restrictionGaps = (text) => text.replace(/[^\n\t]/g, "");
 const shorthand = { d: /\p{Nd}/u, s: /[\p{Z}\t\n\v\f\r\u0085]/u, w: /[\p{L}\p{Mn}\p{Nd}\p{Pc}]/u };
@@ -119,42 +121,75 @@ function restrictionSuffixStart(text, atom, repeat) {
   return first;
 }
 
+function readSubtractedClass(pattern, start) {
+  const groups = [];
+  subtractionStart.lastIndex = start;
+  let index = start;
+  for (let match; (match = subtractionStart.exec(pattern));) {
+    if (match[1] === "^") return;
+    groups.push(`[${match[1]}]`);
+    index = subtractionStart.lastIndex;
+  }
+  if (!groups.length) return;
+  restrictionAtom.lastIndex = index;
+  const leaf = restrictionAtom.exec(pattern)?.[0];
+  const leafEnd = restrictionAtom.lastIndex;
+  const end = leafEnd + groups.length;
+  if (!leaf?.startsWith("[") || leaf === "[^]" || pattern.slice(leafEnd, end) !== "]".repeat(groups.length)) return;
+  groups.push(leaf);
+  return { groups, end };
+}
+
+function compileRestrictionAtom(atom) {
+  if (atom === ".") return "[^\\n]";
+  const inside = atom.startsWith("[");
+  return atom.replace(restrictionEscape, (token) => {
+    if (!/^\\(?:[dDwWsS]|[pP]\{)/.test(token)) {
+      if (!literalEscape.test(token)) throw new Error("Unsupported restriction escape");
+      return token;
+    }
+    const chars = bmpClass(token);
+    return inside ? chars : `[${chars}]`;
+  });
+}
+
 export function inputRestriction(pattern) {
   if (!pattern) return;
   const assertion = /^\(\?<?[=!]([^()]*)\)$/.exec(pattern);
   if (assertion && (!assertion[1] || inputRestriction(assertion[1]))) return restrictionGaps;
+  const wrapper = /^\((?:\?:)?((?:\\.|[^()\\])*)\)(?![\s\S])/.exec(pattern);
+  if (wrapper) return wrapper[1] ? inputRestriction(wrapper[1]) : restrictionGaps;
   const anchored = pattern.startsWith("^");
   const atoms = [];
   let index = Number(anchored);
-  restrictionAtom.lastIndex = index;
-  for (let match; (match = restrictionAtom.exec(pattern));) {
-    index = restrictionAtom.lastIndex;
+  while (index < pattern.length) {
+    restrictionAtom.lastIndex = index;
+    const atom = restrictionAtom.exec(pattern)?.[0];
+    const subtraction = !atom && pattern[index] === "[" ? readSubtractedClass(pattern, index) : undefined;
+    if (!atom && !subtraction) break;
+    if (atom === "[^]") return;
+    index = subtraction?.end ?? restrictionAtom.lastIndex;
     fixedRestrictionRepeat.lastIndex = index;
     const fixed = anchored ? fixedRestrictionRepeat.exec(pattern) : null;
     if (fixed) {
       if (Number(fixed[1]) > 2147483647) return;
-      index = restrictionAtom.lastIndex = fixedRestrictionRepeat.lastIndex;
+      index = fixedRestrictionRepeat.lastIndex;
     }
-    atoms.push([match[0], fixed?.[0] ?? ""]);
+    atoms.push([atom ?? subtraction.groups, fixed?.[0] ?? ""]);
   }
   let tail = pattern.slice(index);
   const end = tail.endsWith("$");
   if (end) tail = tail.slice(0, -1);
   // shortcut: Keep compound repetitions fixed-length and anchored until a bounded general matcher is available.
   if (tail && (atoms.length !== 1 || !restrictionRepeat.test(tail))) return;
+  const bounds = /^\{(\d+)(?:,(\d*))?\}/.exec(tail);
+  if (bounds && (Number(bounds[1]) > 2147483647 || Number(bounds[2]) > 2147483647)) return;
   try {
-    const escaped = /\\(?:[pP]\{[\w]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|.)/g;
     const source = atoms.map(([atom, repeat]) => {
-      if (atom === ".") return "[^\\n]" + repeat;
-      const inside = atom.startsWith("[");
-      return atom.replace(escaped, (token) => {
-        if (!/^\\(?:[dDwWsS]|[pP]\{)/.test(token)) {
-          if (!literalEscape.test(token)) throw new Error("Unsupported restriction escape");
-          return token;
-        }
-        const chars = bmpClass(token);
-        return inside ? chars : `[${chars}]`;
-      }) + repeat;
+      // Each repeat must apply the subtraction to the entire single-unit match.
+      const unit = typeof atom === "string" ? compileRestrictionAtom(atom) : atom.map(compileRestrictionAtom)
+        .reduceRight((excluded, base) => `(?:(?!${excluded})${base})`);
+      return unit + repeat;
     }).join("");
     // .NET's non-multiline $ also matches immediately before the final LF.
     const regex = new RegExp((anchored ? "^" : "") + source + tail + (end ? "(?=\\n?$(?![\\s\\S]))" : ""), "g");

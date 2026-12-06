@@ -38,6 +38,44 @@ test("input restrictions preserve LF and TAB gaps and apply native UTF-16 regex 
   assert.equal(inputRestriction("\\w+")("Aéİş\u0301א‿\u200c\u200d_!1"), "Aéİş\u0301א‿_1");
 });
 
+test("input restrictions reject native-invalid classes and repetition bounds", () => {
+  for (const pattern of ["[^]", "[^]+", "^[^]$", "(?=[^])", "[A-Z]{2147483648}",
+    "[A-Z]{999999999999999999999}", "[A-Z]{0,2147483648}", "[A-Z]{2147483648,}",
+    "^[A-Z]{0,2147483648}$", "^[A-Z]{2147483648}B$", "[A-Z]{3,2}"]) {
+    assert.equal(inputRestriction(pattern), undefined, pattern);
+  }
+  assert.equal(inputRestriction("[A-Z]{0,2147483647}")("A0B"), "AB");
+  assert.equal(inputRestriction("[A-Z]{0000000000000000000002}")("AB0CD"), "ABCD");
+  assert.equal(inputRestriction("[A-Z]{2,}")("A0BC"), "BC");
+  assert.equal(inputRestriction("[^A]")("AB0"), "B0");
+});
+
+test("input restrictions subtract nested character classes with native UTF-16 and repeat behavior", () => {
+  const fixtures = [
+    ["[a-z-[aeiou]]+", "aebicodufxyz", "bcdfxyz"],
+    ["[\\d-[0-9]]+", "A0١٢३4٩𝟙", "١٢३٩"],
+    ["[^a-z-[aeiou]]+", "abcXYZ0aeiou\n\t", "XYZ0\n\t"],
+    ["[a-z-[aeiou-[e]]]+", "aeiobecdf", "ebecdf"],
+    ["[a-z\\--[aeiou]]+", "a-bei", "-b"],
+    ["^[a-z-[aeiou]]{2}$", "bc", "bc"],
+    ["^[a-z-[aeiou]]{2}$", "ab", ""],
+    ["[a-z-[aeiou]]+$", "123abcz", "bcz"],
+    ["[a-z-[a-z]]+", "abc\n\t", "\n\t"],
+  ];
+  for (const [pattern, input, expected] of fixtures) assert.equal(inputRestriction(pattern)(input), expected, pattern);
+  for (const invalid of ["[a-z-[aeiou]x]", "[a-z-[aeiou]-[x]]", "[a-z-[aeiou]", "[a-z-[^]]"]) {
+    assert.equal(inputRestriction(invalid), undefined, invalid);
+  }
+});
+
+test("a whole capturing or noncapturing group applies its existing filter to the same chunk", () => {
+  assert.equal(inputRestriction("(\\d+)")("A21B٣"), "21٣");
+  const label = inputRestriction("(?:^[A-Z]{2}[0-9]{4}$)");
+  assert.equal(label("AB1234\n"), "AB1234\n");
+  assert.equal(label("AAB1234"), "");
+  assert.equal(inputRestriction("(a+)+$"), undefined);
+});
+
 test("input edits retain the selected range and reject boundaries inside surrogate pairs", () => {
   assert.deepEqual(inputFieldEdit("111", "1111", [1, 1]), { before: "111", start: 1, end: 1, text: "1" });
   const edit = inputFieldEdit("A😀B", "A😁B");
@@ -319,13 +357,31 @@ test("fixed repetitions in an anchored restriction work in local and followed Pl
   }
 });
 
+test("a subtracted class remains writable and filters the same replacement on both sides of Play", async () => {
+  const attrs = 'restrict="[a-z-[aeiou]]+" singleLine="true"';
+  const source = { text: "M9X" };
+  const host = await inputFixture(attrs, false, source);
+  const guest = await inputFixture(attrs, true, source);
+  for (const view of [host, guest]) assert.equal(view.control.readOnly, false);
+  typeAt(guest.control, 1, 2, "badec", "insertFromPaste");
+  const [{ value, edit, key }] = guest.actions;
+  assert.equal(value, "MbdcX");
+  assert.equal(key, host.key);
+  assert.deepEqual(edit, { before: "M9X", start: 1, end: 2, text: "badec" });
+  assert.equal(setPreviewInputValue(host.control, edit), true);
+  assert.equal(host.control.value, value);
+  assert.equal(guest.control.selectionStart, 4);
+});
+
 test("unsupported authored restrictions surface a diagnostic and leave Play input read-only", async () => {
-  const { actions, control } = await inputFixture('restrict="(a+)+$"', true, { diagnostics: ["input-restrict"] });
-  assert.equal(control.readOnly, true);
-  assert.equal(control.hasAttribute("data-fairy-shared-input"), false);
-  assert.equal(setPreviewInputValue(control, "A"), false);
-  assert.equal(control.value, "Start");
-  assert.deepEqual(actions, []);
+  for (const pattern of ["(a+)+$", "[^]", "[A-Z]{2147483648}"]) for (const following of [false, true]) {
+    const { actions, control } = await inputFixture(`restrict="${pattern}"`, following, { diagnostics: ["input-restrict"] });
+    assert.equal(control.readOnly, true);
+    assert.equal(control.hasAttribute("data-fairy-shared-input"), false);
+    assert.equal(setPreviewInputValue(control, "A"), false);
+    assert.equal(control.value, "Start");
+    assert.deepEqual(actions, []);
+  }
 });
 
 test("anchored remote Play input rejects stale edits and keeps the host's active selection", async () => {

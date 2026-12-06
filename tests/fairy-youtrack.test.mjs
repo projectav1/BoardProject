@@ -20,12 +20,12 @@ const unrelated = '33333333-3333-4333-8333-333333333333';
 const workspaces = { ALARGA: first, LIMAN: second };
 const person = { id: 'user-1', name: 'YouTrack member' };
 
-function send(server, path, { body, rawBody, headers = {}, binary = false } = {}) {
+function send(server, path, { body, rawBody, method, headers = {}, binary = false } = {}) {
   return new Promise((resolve, reject) => {
     const data = rawBody ?? (body === undefined ? undefined : JSON.stringify(body));
     const req = request({
       host: '127.0.0.1', port: server.address().port, path,
-      method: data === undefined ? 'GET' : 'POST',
+      method: method ?? (data === undefined ? 'GET' : 'POST'),
       headers: { Host: new URL(origin).host, ...(data && { 'Content-Type': 'application/json' }), ...headers }
     }, async (res) => {
       try {
@@ -60,6 +60,50 @@ async function openHostedSession({ server, service }, { projectId = 'ALARGA', ..
   const exchange = await send(server, '/api/youtrack/session', { body: { ticket }, headers: { Origin: origin, ...(Cookie && { Cookie }) } });
   assert.equal(exchange.status, 200);
   return exchange.headers['set-cookie'][0].split(';')[0];
+}
+
+function openInteractionStream(server, path, Cookie) {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port: server.address().port, path,
+      headers: { Host: new URL(origin).host, Cookie } }, res => {
+      const lines = [], waiters = [];
+      let buffer = '', ended = false;
+      const finish = () => {
+        ended = true;
+        for (const waiter of waiters.splice(0)) waiter.reject(new Error('Interaction stream ended'));
+      };
+      res.setEncoding('utf8');
+      res.on('data', chunk => {
+        buffer += chunk;
+        let newline;
+        while ((newline = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          const waiter = waiters.shift();
+          if (waiter) waiter.resolve(line);
+          else lines.push(line);
+        }
+      });
+      res.on('end', finish);
+      res.on('close', finish);
+      res.on('error', finish);
+      resolve({ status: res.statusCode, headers: res.headers, lines,
+        nextLine() {
+          if (lines.length) return Promise.resolve(lines.shift());
+          if (ended) return Promise.reject(new Error('Interaction stream ended'));
+          return new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('Interaction stream did not deliver a line')), 2000);
+            waiters.push({ resolve: line => { clearTimeout(timeout); resolve(line); },
+              reject: error => { clearTimeout(timeout); reject(error); } });
+          });
+        },
+        closed: new Promise(resolve => res.once('close', resolve)),
+        close() { res.destroy(); req.destroy(); },
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 async function componentPreloadFixture(t, revisions) {
@@ -642,9 +686,14 @@ async function playPresenceFixture(t) {
         editing: !playing, selection: [], options: { playing, playSession },
       } }, ...extra,
     });
-    return { poll, publish };
+    return { poll, publish, stream: () => openInteractionStream(server,
+      '/api/workspaces/' + first + '/presence?' + new URLSearchParams({ path, rev: '1', session }), editorCookie) };
   }
   return { path, viewer, otherViewer, startPresenter,
+    sceneStream: (id, extra = {}) => openInteractionStream(server,
+      '/api/workspaces/' + first + '/presence?' + new URLSearchParams({
+        path: viewerPath, rev: '1', session: viewerSession, watch: id, version: '1', sceneVersion: '1', ...extra,
+      }), viewerCookie),
     withoutCookie: (extra) => presence(undefined, viewerSession, 1, viewerPath, extra),
     outsideWorkspace: (extra) => presence(viewerCookie, viewerSession, 1, viewerPath, extra, unrelated),
   };
@@ -727,6 +776,26 @@ test('hosted scene deltas preserve skipped changes, panel deletion and legacy fu
   assert.deepEqual(reset.scene, scene);
 });
 
+test('hosted deltas validate replacement fields and enforce the accumulated UTF-8 size limit', async (t) => {
+  const { startPresenter } = await playPresenceFixture(t);
+  const presenter = startPresenter();
+  const root = { tag: 'component', key: '0', attrs: Object.fromEntries(Array.from({ length: 14 }, (_, index) =>
+    ['attr' + index, 'ö'.repeat(32000)])), children: [] };
+  const scene = { root, editing: true, selection: [], options: {} };
+  assert.equal((await presenter.poll(1, { live: { version: 1, dirty: false, gesture: null, scene } })).status, 200);
+  const update = (sequence, base, changes) => presenter.poll(sequence, {
+    live: { version: sequence, dirty: true, gesture: null, delta: { base, changes } },
+  });
+  const library = 'ş'.repeat(48000);
+  const available = 1024 * 1024 - Buffer.byteLength(JSON.stringify({ ...scene, panels: { library, inspector: '' } }));
+  const inspector = 'x'.repeat(available);
+  assert.equal((await update(2, 1, { panels: true, library, inspector })).status, 200);
+  assert.equal((await update(3, 2, { inspector: inspector + 'x' })).status, 400);
+  assert.equal((await update(4, 2, { options: { playing: 'yes' } })).status, 400);
+  assert.equal((await update(5, 2, { root: { ...root, attrs: {}, children: [{ ...root, attrs: {} }] } })).status, 400);
+  assert.equal((await update(6, 2, { root: { ...root, attrs: {} }, inspector: inspector + 'x' })).body.publishedVersion, 6);
+});
+
 test('hosted Play retries a lost interaction in either direction and acknowledges each batch', async (t) => {
   const { path, viewer, startPresenter } = await playPresenceFixture(t);
   const presenter = startPresenter();
@@ -790,6 +859,275 @@ test('a hosted idle poll wakes for an ordered Play command and keeps its acknowl
   assert.deepEqual(retry.interactions, delivered.interactions);
   const acked = (await presenter.poll(5, { interactionAck: 3 })).body;
   assert.equal(acked.interactions, undefined);
+});
+
+test('a hosted interaction stream delivers ordered Play batches without another presenter POST', async (t) => {
+  const { path, viewer, startPresenter } = await playPresenceFixture(t);
+  const presenter = startPresenter();
+  await presenter.publish(1, true, { interactionAck: 0 });
+  const [target] = (await viewer(1)).body.livePeers;
+  const watch = { id: target.id, version: target.version };
+  const stream = await presenter.stream();
+  try {
+    assert.equal(stream.status, 200);
+    assert.match(stream.headers['content-type'], /^application\/x-ndjson\b/);
+    assert.equal(await stream.nextLine(), '');
+    const actions = ['First', 'Second'].map(key => ({ kind: 'play', key: 'root/' + key, path, revision: 1 }));
+    await viewer(2, { watch, interactionBatch: actions, interactionSequence: 2 });
+    const firstDelivery = JSON.parse(await stream.nextLine());
+    assert.deepEqual(firstDelivery.interactions, actions.map(action => ({ ...action, role: 'viewer' })));
+    assert.ok(Number.isSafeInteger(firstDelivery.interactionVersion));
+
+    const repeated = (await presenter.poll(2, { interactionAck: 0 })).body;
+    assert.equal(repeated.interactionVersion, firstDelivery.interactionVersion);
+    assert.deepEqual(repeated.interactions, firstDelivery.interactions);
+    const next = { ...actions[0], key: 'root/Next' };
+    await viewer(3, { watch, interaction: next, interactionSequence: 3 });
+    const acked = (await presenter.poll(3, { interactionAck: firstDelivery.interactionVersion })).body;
+    const secondDelivery = JSON.parse(await stream.nextLine());
+    assert.ok(secondDelivery.interactionVersion > firstDelivery.interactionVersion);
+    assert.deepEqual(secondDelivery.interactions, [{ ...next, role: 'viewer' }]);
+    if (acked.interactions) {
+      assert.equal(acked.interactionVersion, secondDelivery.interactionVersion);
+      assert.deepEqual(acked.interactions, secondDelivery.interactions);
+    }
+    const complete = (await presenter.poll(4, { interactionAck: secondDelivery.interactionVersion })).body;
+    assert.equal(complete.interactions, undefined);
+    assert.equal(complete.interactionVersion, undefined);
+  } finally { stream.close(); }
+});
+
+test('a hosted viewer scene stream chains deltas without another watcher POST and reports withdrawal', async (t) => {
+  const { viewer, startPresenter, sceneStream } = await playPresenceFixture(t);
+  const presenter = startPresenter();
+  const movie = { path: 'assets/Example/Film.jta', frame: 2, elapsed: 18.25, reversed: true, repeated: true, at: 1800000000000 };
+  const movieOptions = (checkpoint) => ({ playing: true, observation: { movies: [['root/0:0:0', checkpoint]] } });
+  const scene = {
+    root: { tag: 'component', key: '0', attrs: {}, children: [] },
+    editing: false, selection: [], options: movieOptions(movie),
+    panels: { library: '<div>Library</div>', inspector: '<div>Before</div>' },
+  };
+  const movieClock = [performance.timeOrigin, -1800000000000];
+  const publication = await presenter.poll(1, { live: { version: 1, dirty: false, gesture: null, scene, movieClock } });
+  assert.equal(publication.status, 200);
+  assert.equal(publication.body.presenceSceneStream, true);
+  assert.equal(publication.body.moviePlaybackPresence, true);
+  const [clockOrigin, entered, leaving] = publication.body.presenceClock;
+  assert.equal(clockOrigin, movieClock[0]);
+  assert.ok(entered >= 0 && leaving >= entered);
+  const [{ id }] = (await viewer(1)).body.livePeers;
+  const joined = await viewer(2, { watch: { id, version: 0, delta: true } });
+  assert.deepEqual(joined.body.liveView.scene, scene);
+  assert.deepEqual(joined.body.liveView.movieClock, movieClock);
+  assert.equal(joined.body.presenceSceneStream, true);
+  const stream = await sceneStream(id);
+  try {
+    assert.equal(stream.status, 200);
+    assert.match(stream.headers['content-type'], /^application\/x-ndjson\b/);
+    assert.equal(await stream.nextLine(), '');
+    let previousPresenceVersion = joined.body.presenceVersion;
+    const largePanel = '<div>' + 'x'.repeat(50_000) + '</div>';
+    const { at, ...paused } = movie;
+    const invalidClock = await presenter.poll(2, { live: { version: 2, dirty: true, gesture: null, movieClock: [clockOrigin, "bad"] } });
+    assert.equal(invalidClock.status, 400);
+    for (const checkpoint of [{ ...movie, frame: -1 }, { ...movie, elapsed: -1 }, { ...movie, at: 'now' }, { ...movie, reversed: 'true' }]) {
+      const rejected = await presenter.poll(2, { live: { version: 2, dirty: true, gesture: null,
+        delta: { base: 1, changes: { options: movieOptions(checkpoint) } } } });
+      assert.equal(rejected.status, 400);
+    }
+    for (const [version, changes] of [[2, { options: movieOptions(paused), selection: ['0'] }],
+      [3, { inspector: largePanel, library: largePanel }], [4, { inspector: '<div>After</div>' }]]) {
+      const updated = await presenter.poll(version, { live: { version, dirty: true, gesture: null,
+        movieClock: version === 3 ? [clockOrigin - 1000, movieClock[1]] : movieClock,
+        delta: { base: version - 1, changes } } });
+      assert.equal(updated.status, 200);
+      const frame = JSON.parse(await stream.nextLine());
+      assert.equal(frame.liveView.id, id);
+      assert.equal(frame.liveView.version, version);
+      assert.equal(frame.liveView.sceneVersion, version);
+      assert.equal(frame.liveView.scene, undefined);
+      assert.deepEqual(frame.liveView.delta, { base: version - 1, changes });
+      assert.deepEqual(frame.liveView.movieClock, version === 3 ? undefined : movieClock);
+      assert.ok(frame.presenceVersion > previousPresenceVersion);
+      previousPresenceVersion = frame.presenceVersion;
+    }
+    assert.equal((await presenter.poll(5, { live: null })).status, 200);
+    const withdrawn = JSON.parse(await stream.nextLine());
+    assert.equal(withdrawn.liveView, null);
+    assert.ok(withdrawn.presenceVersion > previousPresenceVersion);
+  } finally { stream.close(); }
+});
+
+test('a hosted Loader3D-only stage shares a calibrated clock and publishes its terminal pose', async (t) => {
+  const { viewer, startPresenter, sceneStream } = await playPresenceFixture(t);
+  const presenter = startPresenter();
+  const clip = { path: 'assets/Example/Rig.json', animation: 'walk', time: .35, at: 1800000000000 };
+  const options = checkpoint => ({ playing: true, observation: { skeletons: [['root/0:0:0', checkpoint]] } });
+  const scene = { root: { tag: 'component', key: '0', attrs: {}, children: [] }, editing: false, selection: [], options: options(clip) };
+  const movieClock = [performance.timeOrigin, -1800000000000];
+  const first = await presenter.poll(1, { live: { version: 1, dirty: false, scene, gesture: null, movieClock } });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.skeletonPlaybackPresence, true);
+  const [{ id }] = (await viewer(1)).body.livePeers;
+  const joined = await viewer(2, { watch: { id, version: 0, delta: true } });
+  assert.deepEqual(joined.body.liveView.movieClock, movieClock);
+  assert.deepEqual(joined.body.liveView.scene.options, options(clip));
+  const stream = await sceneStream(id);
+  try {
+    assert.equal(await stream.nextLine(), '');
+    const publishOptions = (next) => presenter.poll(2, { live: { version: 2, dirty: true, gesture: null, movieClock,
+      delta: { base: 1, changes: { options: options(next) } } } });
+    for (const malformed of [{ ...clip, time: -1 }, { ...clip, at: 'later' }, { ...clip, animation: [] }]) {
+      assert.equal((await publishOptions(malformed)).status, 400);
+    }
+    const { at, ...stopped } = clip;
+    stopped.time = 1;
+    assert.equal((await publishOptions(stopped)).status, 200);
+    const { liveView } = JSON.parse(await stream.nextLine());
+    assert.deepEqual(liveView.movieClock, movieClock);
+    assert.deepEqual(liveView.delta, { base: 1, changes: { options: options(stopped) } });
+  } finally { stream.close(); }
+});
+
+test('a hosted viewer scene stream requires its registered watcher session and scope', async (t) => {
+  const { viewer, startPresenter, sceneStream } = await playPresenceFixture(t);
+  const presenter = startPresenter();
+  await presenter.publish(1, false);
+  const [{ id }] = (await viewer(1)).body.livePeers;
+  for (const extra of [{}, { session: randomUUID() }]) {
+    const unregistered = await sceneStream(id, extra);
+    try { assert.equal(unregistered.status, 204); }
+    finally { unregistered.close(); }
+  }
+  await viewer(2, { watch: { id, version: 1, sceneVersion: 1, delta: true } });
+  for (const extra of [{ path: 'assets/Example/Other.xml' }, { rev: '2' }, { watch: 'a'.repeat(24) }]) {
+    const mismatch = await sceneStream(id, extra);
+    try { assert.equal(mismatch.status, 204); }
+    finally { mismatch.close(); }
+  }
+});
+
+test('a hosted viewer scene stream closes before delivering a scene after cookie revocation', async (t) => {
+  const fixture = await hostedFixture(t);
+  const editor = await openHostedSession(fixture, { id: 'scene-editor', name: 'Editor', role: 'editor' });
+  const viewer = await openHostedSession(fixture, { id: 'scene-viewer', name: 'Viewer', role: 'viewer' });
+  const path = 'assets/Example/Page.xml', session = randomUUID(), viewerSession = randomUUID();
+  const route = '/api/workspaces/' + first + '/presence?' + new URLSearchParams({ path, rev: '1' });
+  const post = (Cookie, body) => send(fixture.server, route, { body, headers: { Cookie } });
+  assert.equal((await post(editor, { session, sequence: 1, point: null,
+    live: { version: 1, dirty: false, gesture: null,
+      scene: { root: { tag: 'component', key: '0', attrs: {}, children: [] },
+        editing: true, selection: [], options: { playing: false } } } })).status, 200);
+  const [target] = (await post(viewer, { session: viewerSession, sequence: 1, point: null })).body.livePeers;
+  await post(viewer, { session: viewerSession, sequence: 2, point: null,
+    watch: { id: target.id, version: 1, sceneVersion: 1, delta: true } });
+  const stream = await openInteractionStream(fixture.server, route + '&' + new URLSearchParams({
+    session: viewerSession, watch: target.id, version: '1', sceneVersion: '1',
+  }), viewer);
+  try {
+    assert.equal(stream.status, 200);
+    assert.equal(await stream.nextLine(), '');
+    await openHostedSession(fixture, { id: 'replacement-scene-viewer', name: 'Replacement', role: 'viewer' }, viewer);
+    assert.equal((await post(editor, { session, sequence: 2, point: null,
+      live: { version: 2, dirty: true, gesture: null, delta: { base: 1, changes: { selection: ['0'] } } } })).status, 200);
+    await Promise.race([stream.closed, delay(2000).then(() => { throw new Error('Revoked scene stream stayed open'); })]);
+    assert.ok(stream.lines.every(line => !line || !JSON.parse(line).liveView));
+    assertSessionRequired(await post(viewer, { session: viewerSession, sequence: 3, point: null }));
+  } finally { stream.close(); }
+});
+
+test('a hosted interaction stream cannot deliver pending Play after its cookie is revoked', async (t) => {
+  const fixture = await hostedFixture(t);
+  const editor = await openHostedSession(fixture, { id: 'stream-editor', name: 'Editor', role: 'editor' });
+  const viewer = await openHostedSession(fixture, { id: 'stream-viewer', name: 'Viewer', role: 'viewer' });
+  const path = 'assets/Example/Page.xml', session = randomUUID(), viewerSession = randomUUID();
+  const route = '/api/workspaces/' + first + '/presence?' + new URLSearchParams({ path, rev: '1' });
+  const post = (Cookie, body) => send(fixture.server, route, { body, headers: { Cookie } });
+  await post(editor, { session, sequence: 1, point: null, interactionAck: 0,
+    live: { version: 1, dirty: false, gesture: null,
+      scene: { root: { tag: 'component', key: '0', attrs: {}, children: [] },
+        editing: false, selection: [], options: { playing: true } } } });
+  const [target] = (await post(viewer, { session: viewerSession, sequence: 1, point: null })).body.livePeers;
+  const streamPath = route + '&session=' + session;
+  assert.equal((await send(fixture.server, streamPath, { headers: { Cookie: viewer } })).status, 403);
+  assert.equal((await send(fixture.server, streamPath.replace('&rev=1', '&rev=2'), { headers: { Cookie: editor }, binary: true })).status, 204);
+  const stream = await openInteractionStream(fixture.server, streamPath, editor);
+  try {
+    assert.equal(stream.status, 200);
+    assert.equal(await stream.nextLine(), '');
+    await openHostedSession(fixture, { id: 'replacement-editor', name: 'Replacement', role: 'editor' }, editor);
+    const interaction = { kind: 'play', key: 'root/Revoked', path, revision: 1 };
+    await post(viewer, { session: viewerSession, sequence: 2, point: null,
+      watch: { id: target.id, version: target.version }, interaction, interactionSequence: 2 });
+    await Promise.race([stream.closed, delay(2000).then(() => { throw new Error('Revoked stream stayed open'); })]);
+    assert.ok(stream.lines.every(line => !line || !JSON.parse(line).interactions?.length));
+    assertSessionRequired(await post(editor, { session, sequence: 2, point: null, interactionAck: 0 }));
+  } finally { stream.close(); }
+});
+
+test('hosted notes wake held presence and expose versions only for the own and watched components', async (t) => {
+  const saved = new Map();
+  const fixture = await hostedFixture(t, {
+    notes: (_id, path) => [...(saved.get(path)?.values() ?? [])],
+    saveNote(_id, path, note, author) {
+      if (!saved.has(path)) saved.set(path, new Map());
+      saved.get(path).set(note.id, { ...note, author });
+    },
+    deleteNote: (_id, path, id) => ({ changes: Number(saved.get(path)?.delete(id) ?? false) }),
+  });
+  const { server } = fixture;
+  const viewer = await openHostedSession(fixture, { ...person, role: 'viewer' });
+  const editor = await openHostedSession(fixture, { id: 'editor', name: 'Editor', role: 'editor' });
+  const own = 'assets/Example/Viewer.xml', watched = 'assets/Example/Page.xml', other = 'assets/Example/Other.xml';
+  const route = (action, path) => '/api/workspaces/' + first + '/' + action + '?' + new URLSearchParams({ path });
+  const viewerSession = randomUUID(), editorSession = randomUUID();
+  const poll = (Cookie, session, sequence, path, extra = {}) => send(server, route('presence', path), {
+    headers: { Cookie }, body: { session, sequence, point: null, interactionAck: 0, ...extra },
+  });
+  const published = await poll(editor, editorSession, 1, watched, {
+    live: { version: 1, dirty: false, gesture: null, scene: {
+      root: { tag: 'component', key: '0', attrs: {}, children: [] },
+      editing: true, selection: [], options: {},
+    } },
+  });
+  assert.equal(published.status, 200);
+  const watch = { id: published.body.participants.find(({ self }) => self).liveId, version: 1 };
+  const initial = (await poll(viewer, viewerSession, 1, own, { watch })).body;
+  assert.deepEqual(initial.noteVersions, [[own, 0], [watched, 0]]);
+  const note = { id: randomUUID(), x: -25, y: 50, text: 'Authenticated note' };
+  const save = (Cookie, path) => send(server, route('notes', path), { headers: { Cookie }, body: note });
+  assert.equal((await save(viewer, watched)).status, 403);
+  assertSessionRequired(await send(server, route('notes', watched), { body: note }));
+  let settled = false;
+  const held = poll(viewer, viewerSession, 2, own, { watch, since: initial.presenceVersion });
+  held.then(() => { settled = true; });
+  await delay(25);
+  assert.equal(settled, false);
+  assert.equal((await save(editor, watched)).status, 200);
+  const changed = (await held).body;
+  assert.ok(changed.presenceVersion > initial.presenceVersion);
+  assert.deepEqual(changed.noteVersions, [[own, 0], [watched, changed.presenceVersion]]);
+  assert.deepEqual((await send(server, route('notes', watched), { headers: { Cookie: viewer } })).body.notes,
+    [{ ...note, avatarUrl: null, author: 'Editor' }]);
+  assert.equal((await send(server, route('notes', watched) + '&note=' + note.id,
+    { method: 'DELETE', headers: { Cookie: viewer } })).status, 403);
+  assert.equal((await save(editor, own)).status, 200);
+  const both = (await poll(viewer, viewerSession, 3, own, { watch })).body;
+  assert.deepEqual(both.noteVersions, [[own, both.presenceVersion], [watched, changed.presenceVersion]]);
+  const unrelated = (await poll(viewer, randomUUID(), 1, other)).body;
+  assert.deepEqual(unrelated.noteVersions, [[other, 0]]);
+  const dedup = (await poll(viewer, randomUUID(), 1, watched, { watch })).body;
+  assert.deepEqual(dedup.noteVersions, [[watched, changed.presenceVersion]]);
+  const remove = () => send(server, route('notes', watched) + '&note=' + note.id,
+    { method: 'DELETE', headers: { Cookie: editor } });
+  assert.equal((await remove()).status, 200);
+  const deleted = (await poll(viewer, viewerSession, 4, own, { watch })).body;
+  assert.deepEqual(deleted.noteVersions, [[own, both.presenceVersion], [watched, deleted.presenceVersion]]);
+  assert.deepEqual((await send(server, route('notes', watched), { headers: { Cookie: viewer } })).body.notes, []);
+  assert.equal((await remove()).status, 200);
+  const unchanged = (await poll(viewer, viewerSession, 5, own, { watch })).body;
+  assert.equal(unchanged.presenceVersion, deleted.presenceVersion);
+  assert.deepEqual(unchanged.noteVersions, deleted.noteVersions);
 });
 
 test('a held hosted response checks the session again after an account change', async (t) => {
@@ -1820,4 +2158,42 @@ test('the project widget uses Host storage for the account preference and keeps 
   assert.equal(widget.state, 'youtrack');
   assert.equal(storageAccesses, 0);
   assert.deepEqual(writes, ['First label', 'Latest label']);
+});
+
+test('hosted ordered interaction batches validate, deduplicate lost acknowledgements and reject overflow atomically', async (t) => {
+  const { path, viewer, startPresenter } = await playPresenceFixture(t);
+  const presenter = startPresenter();
+  await presenter.publish(1, true);
+  const initial = (await viewer(1, { interactionAck: 0 })).body;
+  assert.equal(initial.interactionBatch, true);
+  const [target] = initial.livePeers;
+  const watch = { id: target.id, version: target.version };
+  const action = key => ({ kind: 'play', key: 'root/' + key, path, revision: 1 });
+  let sequence = 2;
+  for (const interactionBatch of [[], Array(21).fill(action('a')), [action('a'), { ...action('b'), kind: 'invalid' }],
+    [{ ...action('input'), kind: 'play-input', value: '\u754c'.repeat(2100) }]]) {
+    assert.equal((await viewer(sequence, { watch, interactionBatch, interactionSequence: sequence })).status, 400);
+    sequence++;
+  }
+  assert.equal((await viewer(sequence, { watch, interaction: action('a'), interactionBatch: [action('b')], interactionSequence: sequence })).status, 400);
+  sequence++;
+  const first = [action('first'), action('second')];
+  const id = sequence;
+  assert.equal((await viewer(sequence++, { watch, interactionBatch: first, interactionSequence: id })).body.interactionSequence, id);
+  assert.equal((await viewer(sequence++, { watch, interactionBatch: first, interactionSequence: id })).body.interactionSequence, id);
+  const delivered = (await presenter.poll(2, { interactionAck: 0 })).body;
+  assert.deepEqual(delivered.interactions.map(action => action.key), ['root/first', 'root/second']);
+  assert.deepEqual((await presenter.poll(3, { interactionAck: 0 })).body.interactions, delivered.interactions);
+  const fill = Array.from({ length: 20 }, (_, i) => action('fill' + i));
+  assert.equal((await viewer(sequence, { watch, interactionBatch: fill, interactionSequence: sequence })).status, 200);
+  sequence++;
+  const overflow = Array.from({ length: 11 }, (_, i) => action('overflow' + i));
+  const overflowId = sequence;
+  assert.equal((await viewer(sequence++, { watch, interactionBatch: overflow, interactionSequence: overflowId })).status, 429);
+  const queued = (await presenter.poll(4, { interactionAck: delivered.interactionVersion })).body;
+  assert.deepEqual(queued.interactions.map(action => action.key), fill.map(action => action.key));
+  await presenter.poll(5, { interactionAck: queued.interactionVersion });
+  assert.equal((await viewer(sequence++, { watch, interactionBatch: overflow, interactionSequence: overflowId })).body.interactionSequence, overflowId);
+  assert.deepEqual((await presenter.poll(6, { interactionAck: queued.interactionVersion })).body.interactions.map(action => action.key),
+    overflow.map(action => action.key));
 });

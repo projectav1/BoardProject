@@ -242,22 +242,19 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   const tokens = new WeakMap();
   const restoredScroll = new WeakMap();
   const salt = win.crypto.randomUUID().slice(0, 8);
-  let nextToken = 0, publishFrame = 0, menu, authorPopup, followedPopup, dismissedPopup, pendingOpen, searchTimer;
+  let nextToken = 0, menu, authorPopup, followedPopup, dismissedPopup, pendingOpen, searchTimer;
   let mirroredLayout;
   let measuredLayout;
-
-  function publish() {
-    if (!publishFrame) publishFrame = win.requestAnimationFrame(() => { publishFrame = 0; onPublish?.(); });
-  }
+  let capturedPanels;
 
   function dirty(part) {
     part.dirty = true;
-    if (!part.mirror) publish();
+    if (!part.mirror) onPublish?.();
   }
 
   function layoutChanged() {
     measuredLayout = undefined;
-    publish();
+    onPublish?.();
   }
 
   const layoutObserver = new win.MutationObserver(layoutChanged);
@@ -342,8 +339,8 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   const scrollAt = (element) => element ? [Math.max(0, Math.round(element.scrollLeft)), Math.max(0, Math.round(element.scrollTop))] : [0, 0];
   function capture(part) {
     if (!part.dirty || part.mirror && part.html !== undefined) return;
-    const box = part.target?.getBoundingClientRect();
-    const viewport = part.scroller && box?.height ? { target: part.target, top: box.top - 180, bottom: box.bottom + 180 } : undefined;
+    const box = part.scroller && part.target?.getBoundingClientRect();
+    const viewport = box?.height ? { target: part.target, top: box.top - 180, bottom: box.bottom + 180 } : undefined;
     for (const maxNodes of [900, 420, 160, 64]) {
       const controls = new Map();
       const root = safeTree(part.source, document, { viewport, maxNodes, control(element) {
@@ -372,8 +369,17 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
       scroll[name] = (part.mirror ? part.ownScroll ?? part.scroll : part.scroll) ?? [0, 0];
     }
     if (authorPopup && [...parts.values()].some((part) => part.controls.get(authorPopup)?.element.isConnected)) output.popup = authorPopup;
-    if (Object.keys(scroll).length) output.scroll = scroll;
-    return output;
+    if (capturedPanels && capturedPanels.layout === layout && capturedPanels.popup === output.popup &&
+        [...parts.keys()].every((name) => {
+          const previous = capturedPanels.scroll[name];
+          return capturedPanels[name] === output[name] && previous[0] === scroll[name][0] && previous[1] === scroll[name][1];
+        })) return capturedPanels;
+    if (layout) Object.freeze(layout);
+    if (parts.size) {
+      for (const point of Object.values(scroll)) Object.freeze(point);
+      output.scroll = Object.freeze(scroll);
+    }
+    return capturedPanels = Object.freeze(output);
   }
 
   function mirrorAnchor(key) {
@@ -505,7 +511,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     if (expanded === null) control.removeAttribute("aria-expanded");
     else control.setAttribute("aria-expanded", expanded);
     if (restore && control.isConnected) control.focus({ preventScroll: true });
-    if (origin === "author") { authorPopup = undefined; publish(); }
+    if (origin === "author") { authorPopup = undefined; onPublish?.(); }
   }
 
   function positionMenu() {
@@ -584,7 +590,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     const selected = rows.find((row) => row.getAttribute("aria-selected") === "true") ?? rows[0];
     if (focus) selected.focus({ preventScroll: true });
     selected.scrollIntoView({ block: "nearest" });
-    if (origin === "author") { authorPopup = key; publish(); }
+    if (origin === "author") { authorPopup = key; onPublish?.(); }
   }
 
   function bindingAt(target) {
@@ -655,7 +661,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     if (binding?.mirror && binding.kind === "filter") {
       const value = binding.control.value;
       win.clearTimeout(searchTimer);
-      searchTimer = win.setTimeout(() => send({ kind: "choose", key: binding.key, value }), 120);
+      searchTimer = win.setTimeout(() => send({ kind: "choose", key: binding.key, value }), 60);
     }
   }, true);
   win.addEventListener("resize", positionMenu);

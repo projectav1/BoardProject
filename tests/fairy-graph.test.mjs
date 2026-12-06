@@ -3,7 +3,7 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { applyXmlOperations, parseXml } from "../lib/fairy-project.mjs";
-import { graphCornerRadii, renderPreview } from "../widgets/studio/fairy-preview.mjs";
+import { advancePreviewPositions, applyObservedPreviewPositions, graphCornerRadii, previewObservation, renderPreview } from "../widgets/studio/fairy-preview.mjs";
 import { editPolygon, polygonVertices, regularPolygonDistances } from "../widgets/studio/fairy-polygon.mjs";
 
 class Element {
@@ -21,7 +21,11 @@ class Element {
   contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
   append(...children) { this.children.push(...children); }
   prepend(child) { this.children.unshift(child); }
-  replaceChildren(...children) { this.children = children; }
+  replaceChildren(...children) {
+    this.children = children;
+    for (const child of children) child.parentNode = this;
+  }
+  querySelectorAll() { return []; }
   *descendants() { for (const child of this.children) { yield child; yield* child.descendants(); } }
   addEventListener() {}
 }
@@ -46,6 +50,107 @@ async function render(playing, source = component) {
 
 const pathPoints = (path) => [...path.matchAll(/[ML]([\d+eE.-]+) ([\d+eE.-]+)/g)]
   .map(([, x, y]) => [x, y].map((part) => Number(Number(part).toFixed(4))));
+
+test("Play reuses SVG for independent XY transitions and samples the same poses as full rendering", async () => {
+  const graph = (id, children, mode = 1, childrenSafe = false) => `<graph id="${id}" xy="42,19" size="24,17" pivot="0.3,0.6" anchor="true"
+    customData='{"safeArea":${mode},"applyToChildren":${childrenSafe}}'
+    type="rect" rotation="17" fillColor="#336699">${children}</graph>`;
+  const notch = { x: 15, y: 7, width: 395, height: 91 };
+  for (const [safeArea, modes, dependent, childrenSafe, sharedLayout] of [
+    [undefined, [1, 1], false, false],
+    [notch, [1, 2], false, false],
+    [notch, [3, 0], false, false],
+    [notch, [1, 2], false, false, true],
+    [notch, [1, 1], true, false],
+    [notch, [1, 1], false, true],
+  ]) {
+    const source = { path: "assets/Test/Motion.xml", root: parseXml(`<component size="400,100">
+      <displayList>
+        ${graph("left", '<relation target="" sidePair="center-center,top-top"/>', modes[0], childrenSafe)}
+        ${graph("right", dependent ? '<relation target="left" sidePair="left-left"/>' : "", modes[1])}
+        ${sharedLayout ? `
+          <group id="fixed" xy="110,35" size="120,60" advanced="true" layout="hz" autoSizeDisabled="true">
+            <relation target="" sidePair="width-width%"/>
+          </group>
+          <graph id="a" group="fixed" xy="110,35" size="40,20" type="rect"/>
+          <graph id="b" group="fixed" xy="150,35" size="80,23" type="rect"/>
+        ` : ""}
+      </displayList>
+      <transition name="move" autoPlay="true" autoPlayRepeat="2" frameRate="24">
+        <item time="0" type="XY" target="left" tween="true" duration="12" startValue="42,-"
+          endValue="62,-" ease="Quad.Out"/>
+        <item time="5" type="XY" target="right" tween="true" duration="7" startValue="-,19"
+          endValue="-,43" ease="Linear"/>
+      </transition>
+    </component>`) };
+    const createMount = () => Object.assign(new Element("div"), { ownerDocument: {
+      createElementNS: (_namespace, tag) => new Element(tag), createElement: () => ({ getContext: () => null }),
+    } });
+    const mount = createMount(), reference = createMount(), observer = createMount(), observedReference = createMount();
+    const renderAt = (mount, playTime, observation) => renderPreview({ mount, component: source,
+      options: { onInteraction() {}, playSession: "motion", playTime, size: [430, 110], safeArea, observation } });
+    const first = await renderAt(mount, 0);
+    await renderAt(reference, 0);
+    assert.equal(first.animating, true);
+    assert.equal(first.safeAreaActive, Boolean(safeArea));
+    assert.equal(Boolean(previewObservation(reference).safeLayouts), Boolean(sharedLayout));
+    const [artwork] = mount.children;
+    assert.equal(advancePreviewPositions(mount, source.root, "stale", 0.1), undefined);
+    assert.equal(advancePreviewPositions(mount, { ...source.root }, "motion", 0.1), undefined);
+    if (dependent || childrenSafe) {
+      assert.equal(advancePreviewPositions(mount, source.root, "motion", 0.25), undefined);
+      assert.notDeepEqual((await renderAt(mount, 0.25)).elements[1].bounds, first.elements[1].bounds);
+      continue;
+    }
+    const transforms = (mount) => [...mount.descendants()]
+      .map((node) => node.getAttribute("transform")).filter(Boolean);
+    const observed = await renderAt(observer, 20, previewObservation(reference));
+    const [observedArt] = observer.children;
+    for (const time of [0.125, 0.25, 0.5, 0.75, 1]) {
+      const fast = advancePreviewPositions(mount, source.root, "motion", time);
+      const full = await renderAt(reference, time);
+      assert.equal(fast, first);
+      assert.equal(mount.children[0], artwork);
+      assert.deepEqual(fast.elements, full.elements);
+      assert.deepEqual(transforms(mount), transforms(reference));
+      assert.deepEqual(previewObservation(mount).frames, previewObservation(reference).frames);
+      assert.deepEqual(fast.activeTransitions, full.activeTransitions);
+      assert.equal(fast.animating, full.animating);
+      const observation = previewObservation(reference);
+      assert.deepEqual(previewObservation(mount).safeLayouts, observation.safeLayouts);
+      const observedFull = await renderAt(observedReference, 20, observation);
+      assert.equal(applyObservedPreviewPositions(observer, source.root, "motion", observation), observed);
+      assert.equal(observer.children[0], observedArt);
+      assert.deepEqual(observed.elements, observedFull.elements);
+      assert.deepEqual(transforms(observer), transforms(observedReference));
+    }
+    assert.equal(first.animating, false);
+    const end = transforms(observer);
+    const observation = previewObservation(reference);
+    assert.equal(applyObservedPreviewPositions(observer, source.root, "stale", observation), undefined);
+    assert.equal(applyObservedPreviewPositions(observer, source.root, "motion",
+      { ...observation, frames: [...observation.frames, ["root/nested", observation.frames[0][1]]] }), undefined);
+    assert.equal(applyObservedPreviewPositions(observer, source.root, "motion", { ...observation, frames: [] }), undefined);
+    if (sharedLayout) {
+      const changed = structuredClone(observation);
+      const boxes = changed.safeLayouts[0][1];
+      const children = source.root.children[0].children;
+      boxes.find(([key]) => key === children.find(({ attrs }) => attrs.id === "a").key)[1][0] += 10;
+      assert.equal(applyObservedPreviewPositions(observer, source.root, "motion", changed), undefined);
+      const resized = structuredClone(observation);
+      resized.safeLayouts[0][1].find(([key]) => key === children[0].key)[1][2] += 5;
+      assert.equal(applyObservedPreviewPositions(observer, source.root, "motion", resized), undefined);
+      const shifted = structuredClone(observation);
+      shifted.safeLayouts[0][1].find(([key]) => key === children[0].key)[1][0] += 0.25;
+      const shiftedFull = await renderAt(observedReference, 20, shifted);
+      assert.equal(applyObservedPreviewPositions(observer, source.root, "motion", shifted), observed);
+      assert.deepEqual(observed.elements, shiftedFull.elements);
+      assert.deepEqual(transforms(observer), transforms(observedReference));
+      assert.equal(applyObservedPreviewPositions(observer, source.root, "motion", observation), observed);
+    }
+    assert.deepEqual(transforms(observer), end);
+  }
+});
 
 test("FairyGUI corner tuples expand a scalar and keep independent authored corners", () => {
   assert.deepEqual(graphCornerRadii("14"), [14, 14, 14, 14]);
@@ -175,22 +280,50 @@ for (const playing of [false, true]) {
   });
 }
 
-test("Play paints the native ellipse contours and keeps the analytic hit shape", async () => {
+test("Edit and Play paint the same native ellipse contours and keep the analytic hit shape", async () => {
   const source = { path: component.path, root: parseXml(`<component size="200,200" mask="viewport"><displayList>
     <graph id="viewport" type="eclipse" size="200,200" lineSize="0" fillColor="#ffffff" touchable="false"/>
     <graph id="status" type="eclipse" xy="70,70" size="56,56" lineSize="3" lineColor="#e7e7e7" fillColor="#3fb950"/>
+    <graph id="notice" type="eclipse" size="20,20" lineSize="0" fillColor="#ff0000"/>
+    <graph id="wideBorder" type="ellipse" size="20,12" lineSize="15" fillColor="#223344" lineColor="#556677"/>
   </displayList></component>`) };
-  const edit = await render(false, source);
-  assert.equal(edit.filter((node) => node.tag === "ellipse").length, 2);
+  for (const playing of [false, true]) {
+    const artwork = await render(playing, source);
+    const pathsFor = (rgb) => artwork.filter((node) => node.getAttribute("fill") === `rgba(${rgb},1)`)
+      .map((node) => node.getAttribute("d"));
+    const [outer, inner] = pathsFor("231,231,231")[0].split("Z").map(pathPoints);
+    assert.equal(outer.length, 44);
+    assert.equal(inner.length, 44);
+    assert.deepEqual(outer.slice(0, 3), [[56, 28], [55.715, 31.9848], [54.8658, 35.8885]]);
+    assert.deepEqual(inner.slice(0, 3), [[53, 28], [52.7455, 31.5579], [51.9873, 35.0433]]);
+    assert.deepEqual(pathPoints(pathsFor("63,185,80")[0]), inner);
+    assert.equal(pathPoints(pathsFor("255,255,255")[0]).length, 158);
+    assert.equal(pathPoints(pathsFor("255,0,0")[0]).length, 40);
+    const fill = pathsFor("34,51,68").map(pathPoints);
+    const border = pathsFor("85,102,119").map(pathPoints);
+    assert.equal(fill.length, 40);
+    assert.equal(border.length, 80);
+    assert.deepEqual(fill[0], [[10, 6], [5, 6], [5.0616, 4.5921]]);
+    assert.deepEqual(border[0], [[5, 6], [20, 6], [5.0616, 4.5921]]);
+    assert.ok(artwork.some((node) => node.getAttribute("d") === "M200 100A100 100 0 1 1 0 100A100 100 0 1 1 200 100Z"));
+  }
+});
 
-  const artwork = await render(true, source);
-  const pathFor = (rgb) => artwork.find((node) => node.getAttribute("fill") === `rgba(${rgb},1)`).getAttribute("d");
-  const [outer, inner] = pathFor("231,231,231").split("Z").map(pathPoints);
-  assert.equal(outer.length, 44);
-  assert.equal(inner.length, 44);
-  assert.deepEqual(outer.slice(0, 3), [[56, 28], [55.715, 31.9848], [54.8658, 35.8885]]);
-  assert.deepEqual(inner.slice(0, 3), [[53, 28], [52.7455, 31.5579], [51.9873, 35.0433]]);
-  assert.deepEqual(pathPoints(pathFor("63,185,80")), inner);
-  assert.equal(pathPoints(pathFor("255,255,255")).length, 158);
-  assert.ok(artwork.some((node) => node.getAttribute("d") === "M200 100A100 100 0 1 1 0 100A100 100 0 1 1 200 100Z"));
+test("free Graph polygons paint FairyGUI fill triangles and bevel their stroke corners", async () => {
+  const source = { path: component.path, root: parseXml(`<component size="100,100"><displayList>
+    <graph id="reversed" type="polygon" size="100,100" points="0,0,0,100,100,100,100,0"
+      lineSize="10" lineColor="#abcdef" fillColor="#345678"/>
+  </displayList></component>`) };
+  for (const playing of [false, true]) {
+    const artwork = await render(playing, source);
+    const pathsFor = (rgb) => artwork.filter((node) => node.getAttribute("fill") === `rgba(${rgb},1)`)
+      .map((node) => pathPoints(node.getAttribute("d")));
+    assert.deepEqual(pathsFor("52,86,120"), [[[0, 0], [0, 100], [100, 100]]]);
+    const stroke = pathsFor("171,205,239");
+    assert.equal(stroke.length, 12);
+    assert.deepEqual(stroke[0], [[-5, 0], [5, 0], [5, 100], [-5, 100]]);
+    assert.deepEqual(stroke.slice(-2), [[[0, -5], [0, 5], [5, 0]], [[0, -5], [5, 0], [-5, 0]]]);
+    if (playing) assert.ok(artwork.some((node) => node.getAttribute("fill-rule") === "evenodd" &&
+      node.getAttribute("d") === "M0 0L0 100L100 100L100 0Z"));
+  }
 });
