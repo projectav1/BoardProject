@@ -2,7 +2,27 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseXml } from "../lib/fairy-project.mjs";
 import { instanceControllerBindings, setInstanceController } from "../widgets/studio/fairy-controller-data.mjs";
-import { controllerState } from "../widgets/studio/fairy-preview.mjs";
+import { controllerState, gearAppearance } from "../widgets/studio/fairy-preview.mjs";
+
+test("reused Gear definitions still honor first entries, defaults and instance text on each page", () => {
+  const node = parseXml(`<text text="Base" xy="0,0">
+    <gearDisplay controller="mode" pages="0,1"/>
+    <gearXY controller="mode" pages="0,0,1" values="2,3,0.02,0.03|20,30|-" default="7,9,0.07,0.09" positionsInPercent="true"/>
+    <gearText controller="mode" pages="0,0,1" values="First|Duplicate|" default="Fallback"/>
+  </text>`);
+  const show = (page, properties) => gearAppearance(node, new Map([["mode", page]]), node.attrs, undefined, undefined, properties);
+  assert.equal(show("0").effective.text, "First");
+  assert.deepEqual(show("0").effective.positionRatio, ["0.02", "0.03"]);
+  assert.equal(show("1").effective.text, "");
+  assert.equal(show("1", { gearText: [{ page: "1", value: "Instance" }] }).effective.text, "Instance");
+  assert.equal(show("2").shown, false);
+  assert.equal(show("2").effective.text, "Fallback");
+  node.children[0].attrs.pages = "2";
+  node.children[1].attrs.values = "5,6,0.05,0.06|20,30|-";
+  assert.equal(show("2").shown, true);
+  assert.equal(show("0").effective.xy, "5,6");
+  assert.deepEqual(show("1").effective.positionRatio, ["0.07", "0.09"]);
+});
 
 const parent = parseXml(`<component>
   <controller name="parent" pages="0,Home,1,Middle,2,Final">

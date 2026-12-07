@@ -1,3 +1,15 @@
+export function editCanvasHit(event) {
+  const { target } = event;
+  const layer = target?.closest?.("[data-fairy-key]");
+  if (!layer?.hasAttribute("data-fairy-untouchable") || event.altKey || event.type === "click" && event.detail === 0) return target;
+  const art = layer.ownerSVGElement;
+  // Keep the overlay editable in empty space and in the Alt-click stack.
+  return layer.ownerDocument.elementsFromPoint(event.clientX, event.clientY).find((hit) => {
+    const candidate = hit.closest("[data-fairy-key]");
+    return candidate && candidate.ownerSVGElement === art && !candidate.hasAttribute("data-fairy-untouchable");
+  }) ?? target;
+}
+
 export function pixelHitRuns(rgba, width, height, top = 0) {
   const runs = [];
   const columns = Math.floor(width / 2);

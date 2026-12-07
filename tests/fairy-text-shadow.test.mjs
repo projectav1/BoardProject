@@ -15,6 +15,7 @@ function element(tag) {
   return {
     tag, children: [], style: {}, listeners: new Map(),
     get id() { return attrs.get("id"); },
+    get firstElementChild() { return this.children[0] ?? null; },
     setAttribute(name, value) { attrs.set(name, String(value)); },
     getAttribute(name) { return attrs.get(name) ?? null; },
     hasAttribute(name) { return attrs.has(name); },
@@ -86,7 +87,7 @@ const shadowColor = "rgba(64,32,16,0.5019607843137255)";
 const inkColor = "rgba(170,187,204,1)";
 const outlineColor = "rgba(16,32,48,1)";
 
-function textMount({ gradientTextures } = {}) {
+function textMount({ gradientTextures, measure } = {}) {
   return Object.assign(element("div"), {
     ownerDocument: {
       baseURI: origin + "/", location: { origin },
@@ -102,8 +103,8 @@ function textMount({ gradientTextures } = {}) {
       createElement(tag) {
         if (tag === "canvas") return {
           getContext: () => ({
-            measureText() {
-              return { width: 12, fontBoundingBoxAscent: 24, fontBoundingBoxDescent: 6,
+            measureText(character) {
+              return { width: measure?.(character, this.font) ?? 12, fontBoundingBoxAscent: 24, fontBoundingBoxDescent: 6,
                 actualBoundingBoxLeft: 0, actualBoundingBoxAscent: 20, actualBoundingBoxRight: 12, actualBoundingBoxDescent: 4 };
             },
             createImageData: (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
@@ -135,6 +136,41 @@ async function fixture(xml, playing = false, {
   assert.deepEqual(result.diagnostics, []);
   return { mount, bounds: result.elements[0].bounds, actions };
 }
+
+test("device redraws reuse browser glyph metrics and invalidate them when font availability changes", async () => {
+  let measured = 0, advance = 12;
+  const mount = textMount({ measure() { measured++; return advance; } });
+  const fonts = Object.assign(new EventTarget(), { size: 0, status: "loaded" });
+  mount.ownerDocument.fonts = fonts;
+  const xml = '<text id="caption" font="Arial" fontSize="24" autoSize="both" text="ALARGA"/>';
+  const draw = (size) => fixture(xml, false, { mount, previewOptions: { size } });
+  const original = (await draw([300, 120])).bounds.width;
+  const cold = measured;
+  assert.ok(cold > 0);
+  assert.equal((await draw([320, 140])).bounds.width, original);
+  assert.equal(measured, cold);
+
+  advance = 19;
+  fonts.size++;
+  const afterAdded = (await draw([360, 160])).bounds.width;
+  assert.ok(afterAdded > original);
+  assert.equal(measured, cold * 2);
+  advance = 20;
+  fonts.dispatchEvent(new Event("loadingdone"));
+  const afterLoad = (await draw([340, 150])).bounds.width;
+  assert.ok(afterLoad > afterAdded);
+  assert.equal(measured, cold * 3);
+
+  advance = 21;
+  fonts.status = "loading";
+  assert.ok((await draw([340, 150])).bounds.width > afterLoad);
+  const duringLoad = measured;
+  await draw([340, 150]);
+  assert.ok(measured > duringLoad, "pending fonts may still change the metrics");
+
+  const other = textMount({ measure: () => 9 });
+  assert.ok((await fixture(xml, false, { mount: other })).bounds.width < original);
+});
 
 test("plain text resolves template defaults before UBB and keeps publish samples in source preview", async () => {
   const stats = `id="stats" fontSize="24" color="#aabbcc" text="HP {bonus=[color=#feab1a]+250[/color]}" vars="true" autoClearText="true"`;
@@ -484,6 +520,12 @@ test("effect-free face alpha preserves its native redraw history in a Play scene
 test("a fresh follower uses the presenter's face-alpha history from the observation", async () => {
   const mount = textMount();
   const follower = textMount();
+  const query = mount.querySelectorAll.bind(mount);
+  let alphaScans = 0;
+  mount.querySelectorAll = (selector) => {
+    if (selector === "[data-fairy-face-alpha]") alphaScans++;
+    return query(selector);
+  };
   const playSession = Symbol();
   const render = (value, parentAlpha) => fixture(historyFaces(value), true, { mount, parentAlpha, previewOptions: { playSession } });
   const snapshot = () => JSON.parse(JSON.stringify(previewObservation(mount)));
@@ -494,12 +536,15 @@ test("a fresh follower uses the presenter's face-alpha history from the observat
   await render("A", .25);
   const fallback = snapshot();
   assert.deepEqual(fallback.textAlpha, [[JSON.stringify(["root", "assets/Test/Shadow.xml", "text", "face"]), true]]);
+  assert.equal(alphaScans, 1);
   await follow("A", fallback);
   assertFaceFrame(follower, "A", 63, 32);
 
   await render("B", .25);
   assertFaceFrame(mount, "B", 32, 32);
   const authored = snapshot();
+  assert.equal(authored.textAlpha, undefined);
+  assert.equal(alphaScans, 1);
   await follow("B", authored);
   assertFaceFrame(follower, "B", 32, 32);
   const freshFollower = await follow("B", authored, textMount());

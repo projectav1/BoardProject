@@ -1,4 +1,6 @@
 import { t } from "./fairy-i18n.mjs";
+import { isTreeList } from "./fairy-tree.mjs";
+import { canonicalImageFillMethod } from "../../lib/fairy-project.mjs";
 
 export const fieldLabels = {
   name: t("Ad", "Name"), xy: t("Konum", "Position"), size: t("Boyut", "Size"), scale: t("Ölçek", "Scale"),
@@ -51,7 +53,7 @@ export const fieldLabels = {
   treeView: t("Ağaç görünümü", "Tree view"), indent: t("Seviye girintisi", "Indent per level"),
   clickToExpand: t("Klasörü açma", "Expand folders"), level: t("Düğüm seviyesi", "Node level"),
   isFolder: t("Düğüm türü", "Node type"),
-  lineItemCount: t("Birincil öğe sayısı", "Primary item count"),
+  lineItemCount: t("Sütun sayısı", "Column count"),
   lineItemCount2: t("Satır sayısı", "Row count"), renderOrder: t("Çizim sırası", "Render order"),
   apex: t("Öndeki öğe dizini", "Front item index"),
   target: t("Hedef", "Target"), sidePair: t("Bağlantı", "Relation"),
@@ -97,33 +99,20 @@ const textFields = ["text", ...textStyleFields, ...textLayoutFields, "strokeSize
 export const listLayoutFields = ["autoItemSize", "foldInvisibleItems", "scrollItemToViewOnClick"];
 export const treeSettingsFields = ["indent", "clickToExpand"];
 
-export function listPropertyFields({ layout = "column", renderOrder, overflow, scrollBarFlags }) {
-  const fields = ["layout"];
-  if (layout === "pagination") fields.push("lineItemCount2", "lineItemCount");
-  else if (layout === "flow_hz" || layout === "flow_vt") fields.push("lineItemCount");
-  if (layout !== "row") fields.push("lineGap");
-  if (layout !== "column") fields.push("colGap");
-  fields.push("align", "vAlign", "overflow", "renderOrder");
-  if (renderOrder === "arch") fields.push("apex");
-  fields.push("selectionMode", "selectionController");
-  if (overflow === "scroll" && (Number(scrollBarFlags) & 8)) fields.push("pageController");
-  fields.push("margin", "treeView", "defaultItem");
-  return fields;
+export const listPropertyFields = ["layout", "lineItemCount2", "lineItemCount", "lineGap", "colGap",
+  "align", "vAlign", "overflow", "renderOrder", "apex", "selectionMode", "selectionController", "pageController", "margin", "treeView", "defaultItem"];
+
+export function listPropertyEnabled({ layout = "column", renderOrder }, attribute) {
+  if (attribute === "lineItemCount2") return layout === "flow_vt" || layout === "pagination";
+  if (attribute === "lineItemCount") return layout === "flow_hz" || layout === "pagination";
+  if (attribute === "lineGap") return layout !== "row";
+  if (attribute === "colGap") return layout !== "column";
+  return attribute !== "apex" || renderOrder === "arch";
 }
 export const imageFillFields = ["fillMethod", "fillOrigin", "fillClockwise", "fillAmount"];
 
-const imageFillMethodAliases = new Map([
-  ["horizontal", "hz"], ["1", "hz"], ["vertical", "vt"], ["2", "vt"],
-  ["3", "radial90"], ["4", "radial180"], ["5", "radial360"],
-]);
-
-function fillMethodForFields(value) {
-  const method = String(value ?? "").trim().toLowerCase();
-  return imageFillMethodAliases.get(method) ?? method;
-}
-
 export function imageFillFieldEnabled(method, attribute) {
-  return attribute !== "fillClockwise" || !["hz", "vt"].includes(fillMethodForFields(method));
+  return attribute !== "fillClockwise" || !["hz", "vt"].includes(canonicalImageFillMethod(method));
 }
 
 export function imageBrightnessValue(color) {
@@ -187,12 +176,14 @@ export function nativeExtensionDefault(node, attribute, part) {
 }
 
 export function nativeNumberLimits(node, attribute) {
+  if (attribute === "fillAmount" && ["image", "loader"].includes(node.tag)) return { min: 0, max: 100 };
   if (attribute === "designImageAlpha") return { min: 0, max: 100 };
   if (["designImageOffsetX", "designImageOffsetY"].includes(attribute)) return { min: -2147483648, max: 2147483647 };
   if (attribute === "frame" && ["loader", "loader3d", "loader3D", "movieclip", "jta"].includes(node.tag)) return { min: 0, max: 2147483647 };
   if (node.tag === "list" || node.tag === "tree") {
     if (["lineItemCount", "lineItemCount2", "apex"].includes(attribute)) return { min: 0, max: 32767 };
     if (["lineGap", "colGap", "columnGap"].includes(attribute)) return { min: -32768, max: 32767 };
+    if (attribute === "indent" && isTreeList(node)) return { min: 0, max: 2147483647 };
   }
   const text = ["text", "richtext", "inputtext"].includes(node.tag);
   const titleFont = attribute === "titleFontSize" && ["Button", "Label"].includes(node.tag);
@@ -260,7 +251,7 @@ const fixedChoices = {
   overflow: [["visible", t("Görünür", "Visible")], ["hidden", t("Kırp", "Clip")], ["scroll", t("Kaydır", "Scroll")]],
   scroll: [["vertical", t("Dikey", "Vertical")], ["horizontal", t("Yatay", "Horizontal")], ["both", t("Her iki yön", "Both directions")]],
   scrollBar: [["default", t("Projeden al", "Project default")], ["visible", t("Her zaman görünür", "Always visible")],
-    ["auto", t("Otomatik", "Automatic")], ["hidden", t("Gizli", "Hidden")]],
+    ["auto", t("Kaydırırken görünür", "Visible on scrolling")], ["hidden", t("Gizli", "Hidden")]],
   clickToExpand: [["0", t("Kapalı", "Off")], ["1", t("Tek tıklama", "Single click")], ["2", t("Çift tıklama", "Double click")]],
   isFolder: [["true", t("Klasör", "Folder")], ["false", t("Yaprak", "Leaf")]],
   selectionMode: [["none", t("Seçim yok", "No selection")], ["single", t("Tek seçim", "Single selection")],
@@ -277,10 +268,10 @@ const fixedChoices = {
   downEffect: [["none", t("Yok", "None")], ["dark", t("Karart", "Darken")], ["scale", t("Ölçekle", "Scale")]],
   popupDirection: [["auto", t("Otomatik", "Automatic")], ["up", t("Yukarı", "Up")], ["down", t("Aşağı", "Down")]],
   homePageType: [["specific", t("Belirli sayfa", "Specific page")], ["branch", t("Dal adına göre", "By branch name")], ["variable", t("Değişkene göre", "By variable")]],
+  // FairyGUI Editor's menu uses its own labels for the saved integer.
   keyboardType: [["0", t("Standart klavye", "Default keyboard")], ["1", "ASCII"],
     ["2", t("Sayı ve noktalama", "Numbers and punctuation")], ["3", "URL"], ["4", t("Sayı tuşları", "Number pad")],
-    ["5", t("Telefon", "Phone")], ["6", t("Ad ve telefon", "Name and phone")], ["7", t("E-posta", "Email")],
-    ["9", t("Sosyal", "Social")], ["10", t("Arama", "Search")], ["11", t("Ondalık", "Decimal")]],
+    ["5", t("Telefon", "Phone")], ["6", t("E-posta", "Email")]],
   propertyId: [["0", t("Metin", "Text")], ["1", t("İkon", "Icon")], ["2", t("Renk", "Color")], ["3", t("Kontur rengi", "Stroke color")], ["4", t("Oynat", "Play")],
     ["5", t("Kare", "Frame")], ["6", t("Zaman farkı", "Time delta")], ["7", t("Zaman ölçeği", "Time scale")], ["8", t("Yazı boyutu", "Font size")], ["9", t("Seçili", "Selected")]],
 };
@@ -349,7 +340,7 @@ export function fieldChoices(node, attribute, { controllers = [], parent, target
     return transitionItem && attrs.type === "Animation" ? targets : [["", t("Sahip bileşen", "Owner component")], ...targets];
   }
   if (attribute === "fillOrigin") {
-    const method = fillMethodForFields(attrs.fillMethod);
+    const method = canonicalImageFillMethod(attrs.fillMethod);
     if (method === "hz") return [["0", t("Sol", "Left")], ["1", t("Sağ", "Right")]];
     if (method === "vt") return [["0", t("Üst", "Top")], ["1", t("Alt", "Bottom")]];
     if (method === "radial90") return [

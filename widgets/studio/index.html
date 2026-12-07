@@ -361,13 +361,25 @@ dialog::backdrop { background: #0009; }
   <script type="module">
 import { browserUUID } from "./fairy-uuid.mjs";
 import { initLanguage, initYouTrackLanguage, locale, t } from "./fairy-i18n.mjs";
+
+async function waitForYouTrack(request) {
+  let timer;
+  try {
+    return await Promise.race([request, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("YouTrack did not respond")), 10000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 var widget = document.body.dataset.transport === "youtrack";
 var standalone = widget && window.parent === window && !window.YTApp;
 var host = null;
 var project = "";
 if (widget && !standalone) {
   try {
-    host = await window.YTApp.register();
+    host = await waitForYouTrack(window.YTApp.register());
     project = window.YTApp.entity?.id || "project";
   } catch {}
   await initYouTrackLanguage(host, window.YTApp);
@@ -1012,7 +1024,7 @@ var DesignSync = class {
   async exchange(data) {
     if (this.host) {
       const options = data.mutation ? { scope: true, method: "POST", body: data } : { scope: true, method: "GET" };
-      return this.host.fetchApp("backend/document", options);
+      return waitForYouTrack(this.host.fetchApp("backend/document", options));
     }
     const response = await fetch("/api/room", {
       method: "POST",
@@ -1532,6 +1544,12 @@ if (host) {
     message.setAttribute("role", "status");
     content.append(message);
     showDialog("FairyGUI", content);
+    const actions = el("div", "dialog-actions");
+    const retry = (text) => {
+      message.textContent = text;
+      actions.replaceChildren(button(t("Yeniden hazırla", "Prepare again"), "", () => launcher.click(), "button button-primary", true));
+      if (!actions.isConnected) content.append(actions);
+    };
     const errors = {
       fairy_not_configured: t("Atölye bağlantısı uygulama ayarlarında henüz yapılandırılmamış.", "The Atölye connection is missing from the app settings."),
       fairy_not_mapped: t("Bu YouTrack projesi bir FairyGUI çalışma alanıyla eşleştirilmemiş.", "This YouTrack project has no linked FairyGUI workspace."),
@@ -1541,19 +1559,19 @@ if (host) {
     try {
       const requestedAt = Date.now();
       const requestedTick = performance.now();
-      const session = await host.fetchApp("backend/fairySession", { scope: true, method: "POST" });
+      const session = await waitForYouTrack(host.fetchApp("backend/fairySession", { scope: true, method: "POST" }));
       if (!content.isConnected || !ui.dialog.open) return;
       const target = typeof session?.url === "string" && URL.parse(session.url);
       if (!target || target.protocol !== "https:" || target.username || target.password || target.search ||
           target.pathname !== "/fairy/connect" || !/^#[A-Za-z0-9_-]{43}$/.test(target.hash)) {
-        message.textContent = Object.hasOwn(errors, session?.error) ? errors[session.error] : errors.fairy_unavailable;
+        if (Object.hasOwn(errors, session?.error) && session.error !== "fairy_unavailable") message.textContent = errors[session.error];
+        else retry(errors.fairy_unavailable);
         return;
       }
       message.textContent = t("FairyGUI çalışma alanı bu sekmede açılır.", "The FairyGUI workspace opens in this tab.");
       target.searchParams.set("lang", locale);
       const link = el("a", "button button-primary", t("FairyGUI’yi aç", "Open FairyGUI"));
       Object.assign(link, { href: target.href, target: "_top", rel: "noreferrer" });
-      const actions = el("div", "dialog-actions");
       actions.append(link);
       content.append(actions);
       // Include request latency and a navigation margin; the server remains authoritative.
@@ -1562,8 +1580,7 @@ if (host) {
       const expire = () => {
         link.removeAttribute("href");
         if (!content.isConnected || !ui.dialog.open) return;
-        message.textContent = t("Bağlantının süresi doldu. Yeni bir bağlantı hazırlayın.", "The connection expired. Prepare a new connection.");
-        actions.replaceChildren(button(t("Yeniden hazırla", "Prepare again"), "", () => launcher.click(), "button button-primary", true));
+        retry(t("Bağlantının süresi doldu. Yeni bir bağlantı hazırlayın.", "The connection expired. Prepare a new connection."));
       };
       if (remaining() <= 0) expire();
       else {
@@ -1578,7 +1595,7 @@ if (host) {
         });
       }
     } catch {
-      if (content.isConnected && ui.dialog.open) message.textContent = errors.fairy_unavailable;
+      if (content.isConnected && ui.dialog.open) retry(errors.fairy_unavailable);
     } finally {
       launcher.disabled = false;
     }
@@ -2633,7 +2650,7 @@ function issueDialog() {
     submit.disabled = true;
     try {
       if (host) {
-        const result = await host.fetchApp("backend/issue", { scope: true, method: "POST", body: { id: input.value.trim() } });
+        const result = await waitForYouTrack(host.fetchApp("backend/issue", { scope: true, method: "POST", body: { id: input.value.trim() } }));
         issue = normalizeIssue(result?.issue);
       } else {
         issue = normalizeIssue({ url: input.value.trim() });

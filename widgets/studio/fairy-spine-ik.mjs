@@ -1,4 +1,5 @@
-const radians = Math.PI / 180;
+import { point, radians, worldBone } from "./fairy-spine-bone.mjs";
+
 const identity = [1, 0, 0, 1, 0, 0];
 
 function mode(bone) {
@@ -7,51 +8,49 @@ function mode(bone) {
 
 function toLocal([a, b, c, d, x, y], [targetX, targetY]) {
   const determinant = a * d - b * c;
-  if (!determinant) return null;
+  if (Math.abs(determinant) <= .0001) return null;
   const dx = targetX - x, dy = targetY - y;
-  return [(d * dx - b * dy) / determinant, (a * dy - c * dx) / determinant];
-}
-
-function toWorld({ x, y, rotation, sx, sy, shearX, shearY }, parent, translationOnly = false) {
-  const horizontal = (rotation + shearX) * radians;
-  const vertical = (rotation + shearY + 90) * radians;
-  const a = Math.cos(horizontal) * sx, b = Math.cos(vertical) * sy;
-  const c = Math.sin(horizontal) * sx, d = Math.sin(vertical) * sy;
-  const [pa, pb, pc, pd, px, py] = parent;
-  const tx = pa * x + pb * y + px, ty = pc * x + pd * y + py;
-  return translationOnly ? [a, b, c, d, tx, ty] :
-    [pa * a + pb * c, pa * b + pb * d, pc * a + pd * c, pc * b + pd * d, tx, ty];
+  const inverse = 1 / determinant;
+  return [(d * dx - b * dy) * inverse, (a * dy - c * dx) * inverse];
 }
 
 function mixRotation(current, desired, mix) {
-  let difference = (desired - current) % 360;
+  let difference = desired - current;
   if (difference > 180) difference -= 360;
   if (difference < -180) difference += 360;
   return current + difference * mix;
 }
 
-function aimBone(world, local, bones, member, target, definition, values, mix) {
+function aimBone(world, local, bones, member, target, values, mix, uniform, angleUnit) {
   const bone = bones[member];
   const inherit = mode(bone);
-  const name = definition.name ?? member;
-  if (inherit !== "normal" && inherit !== "onlyTranslation") {
-    throw new Error("Unsupported Spine one-bone IK inheritance: " + name);
-  }
-  const translationOnly = inherit === "onlyTranslation";
   const parent = world[bone.parent] ?? identity;
   const applied = local[member];
-  const destination = translationOnly ? target : toLocal(parent, target);
-  if (!destination) throw new Error("Unsupported singular Spine IK ancestor transform: " + name);
-  const [x, y] = translationOnly ? world[member].slice(4) : [applied.x, applied.y];
-  const dx = destination[0] - x, dy = destination[1] - y;
+  const translationOnly = inherit === "onlyTranslation";
+  const scaleFree = inherit === "noScale" || inherit === "noScaleOrReflection";
+  let basis = parent, aimOffset = 0;
+  if (inherit === "noRotationOrReflection") {
+    const [a, b, c, d, x, y] = parent;
+    // The aiming basis keeps the parent X axis and constructs a perpendicular Y axis.
+    const height = Math.abs(a * d - b * c) / Math.max(.0001, a * a + c * c);
+    basis = [a, -c * height, c, a * height, x, y];
+    aimOffset = Math.atan2(c, a) / angleUnit;
+  }
+  const localTarget = translationOnly ? null : toLocal(basis, target);
+  const wx = target[0] - world[member][4], wy = target[1] - world[member][5];
+  const dx = translationOnly ? wx : localTarget ? localTarget[0] - applied.x : 0;
+  const dy = translationOnly ? wy : localTarget ? localTarget[1] - applied.y : 0;
   const { rotation, sx, sy, shearX } = applied;
-  const aim = Math.atan2(dy, dx) / radians - shearX - (sx < 0 ? 180 : 0);
-  const distance = Math.hypot(dx, dy), length = (bone.length ?? 0) * sx;
-  const scale = length > 0 && (values.compress && distance < length || values.stretch && distance > length)
-    ? 1 + (distance / length - 1) * mix : 1;
-  const next = { ...applied, rotation: mixRotation(rotation, aim, mix), sx: sx * scale, sy: definition.uniform ? sy * scale : sy };
+  const aim = Math.atan2(dy, dx) / angleUnit + aimOffset - shearX + (sx < 0 ? 180 : 0);
+  const length = (bone.length ?? 0) * sx;
+  let scale = 1;
+  if (length > .0001 && (values.compress || values.stretch)) {
+    const distance = scaleFree ? Math.hypot(wx, wy) : Math.hypot(dx, dy);
+    if (values.compress && distance < length || values.stretch && distance > length) scale += (distance / length - 1) * mix;
+  }
+  const next = { ...applied, rotation: mixRotation(rotation, aim, mix), sx: sx * scale, sy: uniform ? sy * scale : sy };
   local[member] = next;
-  world[member] = toWorld(next, parent, translationOnly);
+  world[member] = worldBone(next, parent, inherit, angleUnit);
 }
 
 function ellipseBend(firstLength, xRadius, yRadius, distanceSquared, direction) {
@@ -79,81 +78,112 @@ function ellipseBend(firstLength, xRadius, yRadius, distanceSquared, direction) 
   return [xRadius * cosine, yRadius * Math.sqrt(Math.max(0, 1 - cosine ** 2)) * direction];
 }
 
-function aimChain(world, local, bones, [upper, lower], target, definition, values, mix) {
+function collapsedEllipse(firstLength, xRadius, yRadius, distanceSquared, direction, halfTurn) {
+  let reachX = firstLength;
+  if (xRadius) {
+    // A horizontal ellipse has two possible projections on the target circle.
+    const radiusSquared = xRadius * xRadius;
+    const scaledDistance = radiusSquared * distanceSquared;
+    const root = Math.sqrt(4 * radiusSquared * scaledDistance) / 2;
+    const outward = root / radiusSquared, inward = -scaledDistance / root;
+    reachX = Math.abs(outward) < Math.abs(inward) ? outward : inward;
+  }
+  const remaining = distanceSquared - reachX * reachX;
+  if (remaining >= 0) {
+    const reachY = Math.sqrt(remaining) * direction;
+    const horizontal = (reachX - firstLength) / xRadius, vertical = reachY / yRadius;
+    let angle = Math.atan2(vertical, horizontal);
+    // The collapsed axis can leave the local angle undefined even when the position is finite.
+    if (!Number.isFinite(angle)) angle = xRadius ? Math.acos(Math.max(-1, Math.min(1, horizontal))) * direction
+      : Math.asin(Math.max(-1, Math.min(1, vertical)));
+    return [reachX, reachY, angle];
+  }
+  const foldsThroughOrigin = xRadius > firstLength;
+  const minAngle = foldsThroughOrigin ? Math.acos(-firstLength / xRadius) : halfTurn;
+  const minX = foldsThroughOrigin ? firstLength + xRadius * Math.cos(minAngle) : firstLength - xRadius;
+  const maxX = firstLength + xRadius;
+  return distanceSquared <= (minX * minX + maxX * maxX + yRadius * yRadius) / 2
+    ? [minX, 0 * direction, minAngle * direction]
+    : [maxX, yRadius * direction, yRadius ? Math.PI / 2 * direction : 0];
+}
+
+function aimChain(world, local, bones, [upper, lower], target, definition, values, mix, angleUnit) {
   const first = bones[upper], second = bones[lower];
   const name = definition.name ?? upper;
-  if (second.parent !== upper || mode(first) !== "normal" || mode(second) !== "normal") {
-    throw new Error("Unsupported Spine two-bone IK chain: " + name);
-  }
+  if (second.parent !== upper) throw new Error("Unsupported Spine two-bone IK chain: " + name);
+  if (mode(first) !== "normal" || mode(second) !== "normal") return;
   const parent = world[first.parent] ?? identity;
-  const destination = toLocal(parent, target);
-  if (!destination) throw new Error("Unsupported singular Spine IK ancestor transform: " + name);
   const a = local[upper], b = local[lower];
   const sx = Math.abs(a.sx), sy = Math.abs(a.sy);
   const uniform = Math.abs(sx - sy) <= 0.0001;
-  if (!sx || !sy) throw new Error("Unsupported zero Spine two-bone IK scale: " + name);
   const childY = !uniform || values.stretch ? 0 : b.y;
-  const jointX = b.x * a.sx, jointY = childY * a.sy;
-  const shearX = a.shearX * radians, shearY = a.shearY * radians;
-  const firstLength = Math.hypot(jointX * Math.cos(shearX) - jointY * Math.sin(shearY),
-    jointX * Math.sin(shearX) + jointY * Math.cos(shearY));
+  // A singular ancestor maps both the joint and the target to the ancestor origin.
+  const joint = toLocal(parent, point(world[upper], b.x, childY)) ?? [0, 0];
+  const firstX = joint[0] - a.x, firstY = joint[1] - a.y;
+  const firstLength = Math.sqrt(firstX * firstX + firstY * firstY);
   const rawLength = (second.length ?? 0) * Math.abs(b.sx);
   const secondLength = rawLength * sx;
   if (firstLength < 0.0001) {
-    aimBone(world, local, bones, upper, target, definition, { stretch: values.stretch }, mix);
+    aimBone(world, local, bones, upper, target, { stretch: values.stretch }, mix, false, angleUnit);
     local[lower] = { ...b, y: childY, rotation: 0 };
-    world[lower] = toWorld(local[lower], world[upper]);
+    world[lower] = worldBone(local[lower], world[upper], undefined, angleUnit);
     return;
   }
-  const dx = destination[0] - a.x, dy = destination[1] - a.y;
-  const distanceSquared = dx * dx + dy * dy;
+  const destination = toLocal(parent, target) ?? [0, 0];
+  let dx = destination[0] - a.x, dy = destination[1] - a.y;
+  let distanceSquared = dx * dx + dy * dy;
   const distance = Math.sqrt(distanceSquared);
   const reach = firstLength + secondLength;
   const softness = (values.softness ?? 0) * sx * (Math.abs(b.sx) + 1) / 2;
-  let solveDistanceSquared = distanceSquared;
-  let direction = Math.atan2(dy, dx);
-  if (softness > 0 && distance > reach - softness) {
-    // The endpoint slows from full speed to rest over the two softness spans.
-    const excess = Math.min(2 * softness, distance - reach + softness);
-    const endpoint = reach - softness + excess - excess ** 2 / (4 * softness);
-    solveDistanceSquared = endpoint ** 2;
-    if (endpoint < 0 && distance) direction = Math.atan2(-dy, -dx);
+  const excess = distance - firstLength - secondLength + softness;
+  if (softness > 0 && excess > 0 && distance) {
+    // Ease the target vector itself so the bend keeps its direction near the pivot.
+    const remaining = 1 - Math.min(1, excess / (2 * softness));
+    const reduction = (excess - softness * (1 - remaining * remaining)) / distance;
+    dx -= reduction * dx;
+    dy -= reduction * dy;
+    distanceSquared = dx * dx + dy * dy;
   }
 
   const bendDirection = values.bendPositive === false ? -1 : 1;
-  let linkX, linkY, linkAngle;
+  const yRadius = rawLength * sy;
+  let reachX, reachY, bend;
   if (uniform || !rawLength) {
-    const cosine = secondLength ? (solveDistanceSquared - firstLength ** 2 - secondLength ** 2) / (2 * firstLength * secondLength)
-      : Math.sign(distance - firstLength);
-    linkAngle = Math.acos(Math.max(-1, Math.min(1, cosine))) * bendDirection;
-    linkX = secondLength * Math.cos(linkAngle);
-    linkY = secondLength * Math.sin(linkAngle);
+    const cosine = secondLength ? (distanceSquared - firstLength ** 2 - secondLength ** 2) / (2 * firstLength * secondLength)
+      : distanceSquared > firstLength * firstLength ? 1 : -1;
+    bend = Math.acos(Math.max(-1, Math.min(1, cosine))) * bendDirection;
+    reachX = firstLength + secondLength * Math.cos(bend);
+    reachY = secondLength * Math.sin(bend);
+  } else if (!secondLength || !yRadius) {
+    [reachX, reachY, bend] = collapsedEllipse(firstLength, secondLength, yRadius, distanceSquared, bendDirection, angleUnit * 180);
   } else {
-    [linkX, linkY] = ellipseBend(firstLength, secondLength, rawLength * sy, solveDistanceSquared, bendDirection);
-    linkAngle = Math.atan2(linkY, linkX);
+    const [linkX, linkY] = ellipseBend(firstLength, secondLength, yRadius, distanceSquared, bendDirection);
+    reachX = firstLength + linkX;
+    reachY = linkY;
+    bend = Math.atan2(linkY / yRadius, linkX / secondLength);
   }
-  const aim = direction - Math.atan2(linkY, firstLength + linkX);
-  const jointAngle = Math.atan2(jointY, jointX);
-  const tipAngle = jointAngle + linkAngle;
-  const upperRotation = (aim - jointAngle) / radians;
-  const reflection = Math.sign(a.sx * a.sy);
-  const lowerRotation = Math.atan2(Math.sin(tipAngle) / a.sy, Math.cos(tipAngle) / a.sx) / radians -
-    b.shearX * reflection - (b.sx < 0 ? 180 : 0);
-  const stretch = uniform && values.stretch && softness <= 0 && distance > reach ? 1 + (distance / reach - 1) * mix : 1;
+  const aim = uniform ? Math.atan2(dy * reachX - dx * reachY, dx * reachX + dy * reachY)
+    : Math.atan2(dy, dx) - Math.atan2(reachY, reachX);
+  const reflection = (a.sx < 0) === (a.sy < 0) ? 1 : -1;
+  const jointAngle = Math.atan2(childY, b.x) * reflection;
+  const upperRotation = (aim - jointAngle) / angleUnit + (a.sx < 0 ? 180 : 0);
+  const lowerRotation = ((bend + jointAngle) / angleUnit - b.shearX) * reflection + (b.sx < 0 ? 180 : 0);
+  const solvedDistance = Math.sqrt(distanceSquared);
+  const stretch = uniform && values.stretch && solvedDistance > reach ? 1 + (solvedDistance / reach - 1) * mix : 1;
   local[upper] = { ...a, rotation: mixRotation(a.rotation, upperRotation, mix),
     sx: a.sx * stretch, sy: definition.uniform ? a.sy * stretch : a.sy, shearX: 0, shearY: 0 };
   local[lower] = { ...b, y: childY, rotation: mixRotation(b.rotation, lowerRotation, mix) };
-  world[upper] = toWorld(local[upper], parent);
-  world[lower] = toWorld(local[lower], world[upper]);
+  world[upper] = worldBone(local[upper], parent, undefined, angleUnit);
+  world[lower] = worldBone(local[lower], world[upper], undefined, angleUnit);
 }
 
 // Matrices use Spine's row order. The scheduler supplies already applied bone
 // transforms and recomputes unconstrained descendants after the constraint.
-export function applySpineIK(world, local, bones, members, target, definition, values = definition) {
+export function applySpineIK(world, local, bones, members, target, definition, values = definition, angleUnit = radians) {
   const mix = values.mix ?? 1;
   if (!mix) return;
   const position = world[target].slice(4);
-  if (members.length === 1) aimBone(world, local, bones, members[0], position, definition, values, mix);
-  else if (members.length === 2) aimChain(world, local, bones, members, position, definition, values, mix);
+  if (members.length === 1) aimBone(world, local, bones, members[0], position, values, mix, definition.uniform, angleUnit);
+  else if (members.length === 2) aimChain(world, local, bones, members, position, definition, values, mix, angleUnit);
   else throw new Error("Unsupported Spine IK bone count: " + definition.name);
 }

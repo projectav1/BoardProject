@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { applyXmlOperations, parseXml } from "../lib/fairy-project.mjs";
+import { fairyObjectType } from "../widgets/studio/fairy-preview.mjs";
 import { colorFields, fieldChoices, fieldLabels, nativeExtensionDefault, nativeExtensionFields, nativeNumberLimits,
   numericField, numericLiteral, propertyFields, sourceChoices } from "../widgets/studio/fairy-fields.mjs";
 
@@ -41,13 +42,51 @@ function inspector() {
     renderInspector() {},
     propertyInput: (_node, _attribute, _change, context) => Object.assign(element("div"), { context }),
     catalog: { settings: { Common: { textColor: "#123456", fontSize: 16, buttonClickSound: "ui://audio" } } },
-    child: (node, name) => node?.children.find(child => child.tag === name),
+    child: (node, name) => node?.children.find(child => child.tag === name), fairyObjectType,
     referencedComponent: ({ attrs }) => models.get(attrs.src),
     loadComponent: async path => models.get(path),
   };
   runInNewContext(source.slice(source.indexOf("const labelInputFields ="), source.indexOf("function labelInputSettings(")), state);
   return { state, models };
 }
+
+test("ComboBox starting title follows edits and can only identify the first matching row", () => {
+  const { state } = inspector();
+  let xml = '<component extention="ComboBox"><ComboBox><item value="first"/><item title="Alpha" value="second"/>' +
+    '<item title="Beta" value="third"/></ComboBox></component>';
+  let panels;
+  Object.assign(state, {
+    current: { path: "ComboBox.xml" }, editable: () => true, isCanvasEdit: () => true, typeOf: () => "ComboBox",
+    effectiveRoot: () => parseXml(xml), findNode: (root) => root,
+    propertyFields, propertyInput: (_node, attribute, change) => ({ attribute, change }),
+    button: (label, click) => ({ label, click, hidden: false }),
+    dialog: (_title, content) => { panels = content; },
+    prepareSet(key, attribute, value) {
+      xml = applyXmlOperations(xml, [{ type: "set", key, attribute, value }]);
+      return true;
+    },
+  });
+  runInNewContext(source.slice(source.indexOf("function openComboBoxItems("), source.indexOf("const typedTransitionValues")),
+    state);
+  state.openComboBoxItems("0");
+  const rows = panels.filter(({ tag }) => tag === "details");
+  const start = (index) => rows[index].children[2].children.find((button) => button.label === "Use as starting title");
+  const available = () => Array.from(rows, (_, index) => Boolean(start(index) && !start(index).hidden));
+  const rename = (index, title) => rows[index].children[1].children.find((field) => field.attribute === "title").change("title", title);
+  assert.deepEqual(available(), [false, true, true]);
+  rename(0, "Alpha");
+  rename(2, "Alpha");
+  assert.deepEqual(available(), [true, false, false]);
+  start(2).click();
+  assert.equal(parseXml(xml).children[0].attrs.title, undefined);
+  rename(0, null);
+  rename(2, "Delta");
+  assert.deepEqual(available(), [false, true, true]);
+  start(2).click();
+  const metadata = parseXml(xml).children[0];
+  assert.equal(metadata.attrs.title, "Delta");
+  assert.deepEqual(metadata.children.map(({ attrs }) => attrs.value), ["first", "second", "third"]);
+});
 
 test("Button override switches preserve inherited values and allow clearing each override", () => {
   const { state } = inspector();
@@ -84,13 +123,48 @@ test("Label input settings inherit the named text input through nested component
   ]) {
     models.set(path, { path, kind: "component", extension: "Label", root: parseXml(xml) });
   }
-  const { defaults, input } = await state.compositeTemplateDefaults(models.get("outer"), 22);
+  const { defaults, input } = await state.compositeTemplateDefaults(models.get("outer"), state.loadComponent);
   assert.equal(input, true);
   assert.equal(defaults.titleColor, "#ff0000");
   assert.equal(defaults.titleFontSize, "22");
   assert.equal(defaults.maxLength, "3");
   assert.equal(defaults.password, "true");
-  assert.equal((await state.compositeTemplateDefaults(models.get("plain"), 22)).input, false);
+  assert.equal((await state.compositeTemplateDefaults(models.get("plain"), state.loadComponent)).input, false);
+});
+
+test("inherited Inspector values use the same open template drafts as the canvas", async () => {
+  const { state, models } = inspector();
+  const outer = '<component extention="Button"><Button volume="50"/><displayList><component name="title" src="nested"/></displayList></component>';
+  const inner = '<component extention="Label"><displayList><text name="title" text="Saved" fontSize="16"/></displayList></component>';
+  const saved = new Map();
+  const views = new Map();
+  function add(path, xml, edits) {
+    const root = parseXml(xml);
+    const resource = { path, root, kind: "component", hash: path + "-saved" };
+    saved.set(root, xml);
+    models.set(path, resource);
+    views.set(path, { hash: resource.hash, draft: new Map(edits(root).map((edit) => [edit.attribute, { type: "set", ...edit }])) });
+    return resource;
+  }
+  const resource = add("outer", outer, (root) => [{ key: root.children[0].key, attribute: "volume", value: "75" }]);
+  const template = add("nested", inner, (root) => {
+    const key = root.children[0].children[0].key;
+    return [{ key, attribute: "text", value: "Draft" }, { key, attribute: "fontSize", value: "24" }, { key, attribute: "input", value: "true" }];
+  });
+  Object.assign(state, {
+    workspace: {}, historicalRevision: null, openComponents: views, tabHasDraft: (view) => Boolean(view?.draft.size),
+    controllerEdits: () => [],
+    rootWithFields: (_apply, _transient, root, draft) => parseXml(applyXmlOperations(saved.get(root), [...draft.values()])),
+  });
+  runInNewContext(source.slice(source.indexOf("const previewDraftRoots ="), source.indexOf("function loadEditorMetadata(")), state);
+  const draft = await state.compositeTemplateDefaults(resource, state.previewComponentLoader(22));
+  assert.deepEqual([draft.defaults.title, draft.defaults.titleFontSize, draft.defaults.volume, draft.input], ["Draft", "24", "75", true]);
+  assert.equal(template.root.children[0].children[0].attrs.text, "Saved");
+
+  state.historicalRevision = 21;
+  const historical = await state.compositeTemplateDefaults(resource, state.previewComponentLoader(21));
+  assert.deepEqual([historical.defaults.title, historical.defaults.titleFontSize, historical.defaults.volume, historical.input],
+    ["Saved", "16", "50", false]);
 });
 
 test("a nested title override of zero is inherited and can be explicitly copied or reset", async () => {
@@ -105,7 +179,7 @@ test("a nested title override of zero is inherited and can be explicitly copied 
         <component name="title" src="nested"><Label titleFontSize="0"/></component>
       </displayList></component>`) };
     models.set(resource.path, resource);
-    const { defaults } = await state.compositeTemplateDefaults(resource, 31);
+    const { defaults } = await state.compositeTemplateDefaults(resource, state.loadComponent);
     assert.equal(defaults.titleFontSize, "0");
 
     let xml = `<${extension}/>`;
@@ -144,7 +218,7 @@ test("Button and Label title controls inherit template text and preserve authore
     const resource = { path: extension, kind: "component", extension,
       root: parseXml(`<component extention="${extension}"><displayList>${template}</displayList></component>`) };
     models.set(resource.path, resource);
-    const { defaults } = await state.compositeTemplateDefaults(resource, 31);
+    const { defaults } = await state.compositeTemplateDefaults(resource, state.loadComponent);
     let xml = `<${extension}/>`;
     const titleField = (canEdit = true) => state.propertyInput(parseXml(xml), "title", (attribute, value) => {
       xml = applyXmlOperations(xml, [{ type: "set", key: "0", attribute, value }]);

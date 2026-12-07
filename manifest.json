@@ -1,8 +1,9 @@
 {
+  "$schema": "https://json.schemastore.org/youtrack-app.json",
   "name": "atolye-design-studio",
   "title": "Atölye",
   "description": "YouTrack projeleri için ortak tasarım tuvali.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minYouTrackVersion": "2026.2.0",
   "widgets": [
     {

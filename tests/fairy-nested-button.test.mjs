@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { parseXml } from "../lib/fairy-project.mjs";
+import { editCanvasHit } from "../widgets/studio/fairy-hit-test.mjs";
+import { buildCanvasGroups } from "../widgets/studio/fairy-hierarchy.mjs";
 import { applyObservedPreviewButtons, controllerKey, dismissPreviewPopup, previewObservation, previewPopupDismissKey, previewSoundTarget, refreshPreviewSafeArea, renderPreview, stopPreviewStageSounds } from "../widgets/studio/fairy-preview.mjs";
 
 const playKey = "[data-fairy-play-key]";
@@ -149,6 +151,54 @@ function fakeStage() {
 }
 
 const template = (name, xml) => ({ path: `assets/Test/${name}.xml`, root: parseXml(xml) });
+
+test("Edit clicks and drag starts reach an object behind an untouchable overlay", async () => {
+  const component = template("HUD", `<component size="1920,1080"><displayList>
+    <graph id="control" xy="10,10" size="100,50" type="rect"/>
+    <component id="feedback" size="1920,600" touchable="false"/>
+  </displayList></component>`);
+  const [control, feedback] = component.root.children[0].children;
+  const { mount, send } = fakeStage();
+  const selections = [], opened = [];
+  await renderPreview({ mount, component, onSelect: (key) => selections.push(key), onOpen: (key) => opened.push(key) });
+  const art = mount.firstElementChild;
+  const [lower, upper] = [control, feedback].map(({ attrs }) => {
+    const layer = art.querySelector(`[data-fairy-object-id="${attrs.id}"]`);
+    Object.assign(layer, { ownerSVGElement: art, ownerDocument: mount.ownerDocument });
+    return layer.querySelector("[data-fairy-hit]");
+  });
+  let hits = [upper, lower];
+  mount.ownerDocument.elementsFromPoint = () => hits;
+  const pointer = { clientX: 25, clientY: 25, detail: 1 };
+  send(upper, "click", pointer);
+  send(upper, "dblclick", { ...pointer, detail: 2 });
+  send(upper, "click", { detail: 0 });
+  assert.deepEqual(selections, [control.key, feedback.key]);
+  assert.deepEqual(opened, [control.key]);
+
+  const editor = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8");
+  const state = {
+    activeKey: "0", selectedKeys: new Set(["0"]), groupScope: undefined, drag: null, editCanvasHit, buildCanvasGroups,
+    document: mount.ownerDocument, $: () => ({ querySelector: () => art }),
+    effectiveRoot: () => component.root, objectLocked: () => false,
+    findNode: (_root, key) => [control, feedback].find((node) => node.key === key),
+    canMoveCanvasObjects: () => true, toolPoint: () => ({ x: 25, y: 25 }),
+    canvasMoveState: (_root, keys) => ({ movable: keys }),
+  };
+  runInNewContext(editor.slice(editor.indexOf("function canvasGroupTarget("), editor.indexOf("function toolPoint(")) +
+    editor.slice(editor.indexOf("function startDrag("), editor.indexOf("const nudgeOffsets")), state);
+  state.startDrag({ ...pointer, type: "pointerdown", button: 0, target: upper });
+  assert.equal(state.drag.key, control.key);
+  state.drag = null;
+  state.activeKey = feedback.key;
+  state.selectedKeys = new Set([feedback.key]);
+  state.startDrag({ ...pointer, type: "pointerdown", button: 0, target: upper });
+  assert.equal(state.drag.key, feedback.key, "explicit selection still moves the overlay");
+
+  hits = [upper];
+  send(upper, "click", pointer);
+  assert.equal(selections.at(-1), feedback.key, "the overlay remains editable where no object is behind it");
+});
 
 test("a matrix scene keeps its nested Controller and visibility across edit and follower renders", async () => {
   const host = template("Host", `<component size="100,100"><displayList>
@@ -708,6 +758,64 @@ test("Play keeps Guild row commands reachable after the containing button shows 
   scene.send(focused, "keydown", { key: "Enter" });
   scene.send(scene.button("Promote"), "keyup", { key: "Enter" });
   assert.deepEqual(scene.actions, [{ key: controllerKey(scene.rowKey, "action"), value: "1" }]);
+});
+
+test("Unity GTree writes row text and icons to the Gear pages set by cell construction", async () => {
+  const { mount } = fakeStage();
+  const document = mount.ownerDocument;
+  document.baseURI = "http://fixture.test/";
+  document.location = { origin: "http://fixture.test" };
+  const create = document.createElement;
+  document.createElement = (tag) => tag === "img" ? { naturalWidth: 12, naturalHeight: 12, decode: async () => {} } : create(tag);
+  const row = template("TreeCaption", `<component size="140,48" extention="Button">
+    <controller name="expanded" pages="0,Closed,1,Open" exported="true"/>
+    <controller name="leaf" pages="0,Folder,1,Leaf"/>
+    <displayList>
+      <text id="title" name="title" size="130,20" autoSize="none" text="Closed design">
+        <gearText controller="expanded" pages="0,1" values="Closed design|Open design"/>
+      </text>
+      <text id="caption" name="caption" xy="0,22" size="130,20" autoSize="none" text="Folder design">
+        <gearText controller="leaf" pages="0,1" values="Folder design|Leaf design"/>
+      </text>
+      <loader id="badge" name="badge" xy="125,0" size="12,12" url="ui://listtestbase">
+        <gearIcon controller="leaf" pages="0,1" values="ui://listtestbase|ui://listtestbase"/>
+      </loader>
+    </displayList>
+    <customProperty target="caption" propertyId="0"/><customProperty target="badge" propertyId="1"/>
+    <Button mode="Check"/>
+  </component>`);
+  const owner = template("TreeCaptions", `<component size="140,160"><displayList>
+    <list id="tree" treeView="true" size="140,160" defaultItem="ui://listtestrow">
+      <item isFolder="true" title="Open title"><property target="caption" propertyId="0" value="Folder caption"/></item>
+      <item level="1" title="Leaf title">
+        <property target="caption" propertyId="0" value="Leaf caption"/>
+        <property target="badge" propertyId="1" value="ui://listtestcustom"/>
+      </item>
+      <item isFolder="true" title="Other open title" controllers="expanded,0"/>
+    </list>
+  </displayList></component>`);
+  const resources = [{ id: "row", path: row.path, packageId: "listtest", kind: "component" },
+    ...["base", "custom"].map((id) => ({ id, path: id + ".png", packageId: "listtest", kind: "image" }))];
+  const listKey = "root/" + owner.root.children[0].children[0].key;
+  const interactions = new Map(), playSession = Symbol();
+  async function draw() {
+    const result = await renderPreview({ mount, component: owner, catalog: { engine: "Unity", resources },
+      assetUrl: (path) => "/" + path, loadComponent: () => row, options: { playSession, interactions, onInteraction() {} } });
+    assert.deepEqual(result.diagnostics, []);
+    return mount.querySelectorAll("[data-fairy-tree-row]").map((cell) => {
+      const nodes = [...descendants(cell)];
+      const text = nodes.filter(({ tag, textContent }) => tag === "tspan" && textContent)
+        .map(({ textContent }) => textContent.trim()).join(" ");
+      return [text, nodes.find(({ tag }) => tag === "image")?.getAttribute("href").split("/").at(-1)];
+    });
+  }
+  const open = [["Open title Folder caption", "base.png"], ["Leaf title Leaf caption", "custom.png"],
+    ["Closed design Folder design", "base.png"]];
+  assert.deepEqual(await draw(), open);
+  interactions.set(listKey, { expanded: { 0: false, 2: true } });
+  assert.deepEqual(await draw(), [["Closed design Folder caption", "base.png"], ["Other open title Folder design", "base.png"]]);
+  interactions.set(listKey, { expanded: { 0: true } });
+  assert.deepEqual(await draw(), open);
 });
 
 test("Play pointer release reaches a nested Button in an ordinary Button", async () => {

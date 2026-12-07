@@ -7,22 +7,23 @@ import { geometrySourceValue } from "../widgets/studio/fairy-fields.mjs";
 import { childOrderMoves } from "../widgets/studio/fairy-hierarchy.mjs";
 import { listItemOperations, readListItems, showListItemDraft } from "../widgets/studio/fairy-list-items.mjs";
 import { matrixPreviewRoot } from "../widgets/studio/fairy-matrix-scenarios.mjs";
-import { movePositions, solveCanvasMove } from "../widgets/studio/fairy-positions.mjs";
+import { movePositions, resizeFromHandle, solveCanvasMove } from "../widgets/studio/fairy-positions.mjs";
 import { isTreeList } from "../widgets/studio/fairy-tree.mjs";
 
 const source = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
 const inspectorRemovalCode = section("    const removeLabel = branch?.length > 1 ?", "    if (treeItem) {");
 const keyboardCode = [
+  section("const hasDraft =", "const hasOpenDrafts ="),
   section("const child = (node, name)", "function prepareSet("),
   section("function prepareSet(", "function clearDraft("),
   section("function escapeXml(", "function assetUrl("),
+  section("const previewAssetAddresses", "async function loadComponent("),
   section("const relationRules =", "function detailList("),
   section("async function stepDevice(", "function renderCatalogFilters("),
   section("function removeSelectedLayers(", "function selectedCanvasLayout("),
   section("function canvasGroupsToUngroup(", "function canvasGroupTarget("),
-  section("function canMoveCanvasObjects(", "function moveDrag("),
-  section("function restoreMovedLayers(", "const newNodeId"),
+  section("function canMoveCanvasObjects(", "const newNodeId"),
   section("async function replay(", "async function save("),
   section("function structural(operation)", "function removeSelectedLayers("),
   section("const sharedViewHasFocus =", '$("new-component").addEventListener('),
@@ -58,7 +59,15 @@ function keyboardFixture() {
     return { key: node.key, bounds: { x, y } };
   });
   const body = {}, focusCalls = [];
-  const viewport = { focus: (options) => focusCalls.push(options), classList: { add() {}, remove() {} } };
+  const pointerActions = new Map(), captures = new Set(), frames = new Map();
+  let frameId = 0;
+  const viewport = {
+    focus: (options) => focusCalls.push(options), classList: { add() {}, remove() {} },
+    addEventListener: (type, action) => pointerActions.set(type, action),
+    setPointerCapture: (id) => captures.add(id),
+    hasPointerCapture: (id) => captures.has(id),
+    releasePointerCapture: (id) => captures.delete(id),
+  };
   const art = { isConnected: true };
   const listeners = [], deviceSteps = [];
   const device = { options: [0, 1, 2], selectedIndex: 1, dispatchEvent: () => deviceSteps.push(device.selectedIndex - 1) };
@@ -72,10 +81,11 @@ function keyboardFixture() {
     draft: new Map(), inserts: new Map(), draftUndo: [], draftRedo: [], selectedKeys: new Set([group.key, sibling.key]),
     previewResult: { committed: true, elements: positions(root), size: [100, 100], sourceSize: [100, 100], controllers },
     window: { addEventListener: (type, listener) => { if (type === "keydown") listeners.push(listener); } },
-    document: { body, querySelector: () => state.dialogOpen },
-    $: (id) => ({ device, "canvas-viewport": viewport, scene: { querySelector: () => art }, "shortcut-guide": { hidden: true }, dialog: { close() {} } })[id],
+    document: { body, querySelector: () => state.dialogOpen, createElementNS: () => ({ setAttribute() {}, remove() {}, childElementCount: 0 }) },
+    $: (id) => ({ device, "canvas-viewport": viewport, scene: { querySelector: () => art }, "alignment-guides": { getAttribute: () => "false" },
+      "shortcut-guide": { hidden: true }, dialog: { close() {} } })[id],
     canvasLiveView: { followedCanvas: () => state.following },
-    canvasNotes: { position() {} },
+    canvasNotes: { position() {}, close() {} },
     t: (_tr, en) => en, status: () => {}, editable: () => true, isCanvasEdit: () => state.editing,
     handToolActive: () => state.canvasTool === "hand", objectLocked: (id) => id === locked.attrs.id,
     Event, geometrySourceValue, movePositions, solveCanvasMove, element: () => ({}),
@@ -89,6 +99,12 @@ function keyboardFixture() {
     previewComponentLoader: () => () => {},
     catalog: {}, assetUrl: () => {}, canvasLayoutOptions: () => ({}), shareGesture: () => {}, renderInspector: () => {},
     finishNumberEdit: () => {},
+    requestAnimationFrame: (callback) => { frames.set(++frameId, callback); return frameId; },
+    cancelAnimationFrame: (id) => frames.delete(id),
+    dragGeometry: () => undefined, toolPoint: ({ clientX, clientY }) => ({ x: clientX, y: clientY }),
+    resizeFromHandle, renderResizeHandles() {}, paintResizeFrame() {}, resizeIsCurrent: () => true,
+    DOMPoint: class { constructor(x, y) { Object.assign(this, { x, y }); } matrixTransform() { return this; } },
+    finishPolygonDrag() {},
     updateDraft: async () => {
       state.renderId++;
       state.previewResult.elements = positions(state.effectiveRoot());
@@ -96,6 +112,7 @@ function keyboardFixture() {
     },
   };
   runInNewContext(keyboardCode, state);
+  runInNewContext(section('for (const [type, action] of [["pointerdown", startDrag]', '$("canvas-viewport").addEventListener("pointerdown", (event) => {'), state);
 
   async function keypress(key, target = viewport, flags = {}) {
     const event = { key, target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...flags };
@@ -111,8 +128,67 @@ function keyboardFixture() {
   }
   const xml = () => entries(state.effectiveRoot());
   const savedXml = () => applyXmlOperations(base, state.pendingOperations());
-  return { state, keypress, releaseDrag, group, member, locked, sibling, deviceSteps, focusCalls, base, xml, savedXml };
+  function startPointerDrag() {
+    const move = state.canvasMoveState(state.effectiveRoot(), state.selectedKeys, art, true);
+    state.drag = { ...move, id: 1, group: art, layer: { append() {} }, groups: new Map(),
+      client: [0, 0], start: { x: 0, y: 0 }, offset: [0, 0], moved: false };
+  }
+  function pointer(type, clientX, clientY, target = viewport) {
+    pointerActions.get(type)({ type, pointerId: 1, clientX, clientY, target, currentTarget: viewport });
+  }
+  const paintFrame = () => { for (const [id, callback] of frames) { frames.delete(id); callback(); } };
+  return { state, keypress, releaseDrag, group, member, locked, sibling, deviceSteps, focusCalls, base, xml, savedXml,
+    viewport, captures, startPointerDrag, pointer, paintFrame };
 }
+
+test("Edit drag survives SVG pointer capture transfer and commits the release coordinates", async () => {
+  const { state, startPointerDrag, pointer, paintFrame, captures, xml } = keyboardFixture();
+  startPointerDrag();
+  pointer("pointermove", 2, 0);
+  pointer("pointerup", 2, 0);
+  assert.equal(captures.size, 0);
+  assert.equal(state.draftUndo.length, 0);
+
+  startPointerDrag();
+  pointer("pointermove", 8, 0);
+  paintFrame();
+  pointer("lostpointercapture", 8, 0, {});
+  assert.ok(state.drag?.moved, "losing implicit capture on an SVG child keeps the drag active");
+  pointer("pointermove", 12, 4);
+  pointer("pointerup", 17, 7);
+  await new Promise(setImmediate);
+  assert.deepEqual(xml().map(({ attrs }) => attrs.xy), ["22,12", "20,30", "60,60", "87,87"]);
+  assert.equal(xml()[1].children[0].attrs.values, "20,30|57,57");
+  assert.equal(state.draftUndo.length, 1);
+});
+
+test("Edit drag captures before painting and cancels on real capture loss or pointercancel", () => {
+  const { state, startPointerDrag, pointer, paintFrame, captures } = keyboardFixture();
+  for (const type of ["lostpointercapture", "pointercancel"]) {
+    startPointerDrag();
+    pointer("pointermove", 8, 0);
+    assert.ok(captures.has(1));
+    assert.equal(state.drag.moved, false);
+    pointer(type, 8, 0, type === "pointercancel" ? {} : undefined);
+    paintFrame();
+    assert.equal(state.drag, null);
+    assert.equal(captures.size, 0);
+    assert.equal(state.draftUndo.length, 0);
+  }
+});
+
+test("Edit resize uses the release point when no move frame has run", () => {
+  const { state, startPointerDrag, pointer } = keyboardFixture();
+  const sizes = [];
+  state.commitResize = ({ geometry }) => sizes.push([...geometry.extent]);
+  startPointerDrag();
+  Object.assign(state.drag, {
+    resize: true, direction: [1, 1],
+    item: { bounds: { width: 50, height: 30 }, editTransform: {} },
+  });
+  pointer("pointerup", 22, 10);
+  assert.deepEqual(sizes, [[72, 40]]);
+});
 
 test("Relations retargets to Container and removes the relation through reversible drafts", () => {
   const { state } = keyboardFixture();

@@ -16,7 +16,9 @@ Servis ortak revizyonları **.fairyboard** dizininde tutar. Aynı dosya iki otur
 
 Aynı projedeki kullanıcıların renkli imleçleri editör panellerinde görünür. Tuvalde imleçler aynı bileşen ve revizyon eşleştiğinde görünür. Ekipte biri kaydettiğinde taslaksız oturum yeni revizyonu alır, açık taslağı olan oturumda revizyon bildirimi görünür.
 
-**Çalışma dalları** menüsü, seçili kayıtlı revizyondan ayrı bir Atölye çalışma alanı oluşturur. Her dalın revizyonları, notları ve canlı oturumları ayrıdır. Dalı oluşturan kişi, proje adının yanındaki göz düğmesiyle o dalın ekip izlemesini yönetebilir. YouTrack kipinde dalı oluşturan ad doğrulanmış oturumdan alınır ve kaynak projenin erişim yetkileri dala da uygulanır.
+**Çalışma dalları** menüsünde ana projeyi veya aynı ailedeki bir dalı kaynak seçip ayrı bir Atölye çalışma alanı oluşturabilirsin. Form, kopyalanacak kayıtlı revizyonu gösterir. Dal listesinde her kopyanın kaynak adı ve revizyonu yer alır. Her dal kendi revizyonlarını, notlarını ve canlı oturumlarını tutar.
+
+Bir dalı oluşturan düzenleyici o dalı silebilir ve proje adının yanındaki göz düğmesiyle ekip izlemesini yönetebilir. Silinen dal çalışma alanı listesinden kaldırılır ve canlı oturumları kapanır. Kaynak proje ile o daldan oluşturulmuş diğer dallar kullanılabilir. YouTrack kipinde oluşturucu doğrulanmış oturumdan alınır ve kaynak projenin erişim yetkileri dala da uygulanır.
 
 Üst bileşen, açık sekmelerdeki ilgili şablon taslaklarını önizlemede kullanır. İlişkilerde hedefi büyüteçle seçebilir ve çöp kutusuyla hedefe bağlı kuralları tek işlemde kaldırabilirsin. **Kaydet** XML değişikliklerini revizyona ekler.
 
@@ -61,9 +63,11 @@ YouTrack proje sekmesindeki **FairyGUI** düğmesi, kullanıcının o projedeki 
 
 Çalışma alanı yetkileri, tek kullanımlık bağlantı ve ekip imleçlerinin kimliği `node --test tests/fairy-youtrack.test.mjs` ile yerelde sınanabilir.
 
+Atölye oturumu en fazla dört saat geçerlidir. YouTrack aynı kullanıcıyı aynı proje için izleyici olarak yeniden doğruladığında servis, o proje için daha önce verdiği düzenleyici oturumlarını ve henüz kullanılmamış düzenleyici bağlantılarını iptal eder. Servis, YouTrack’teki yetki değişikliğini yeni bir doğrulama geldiğinde öğrenir.
+
 Canlı sahne ve Play komutları `GET /api/workspaces/<id>/presence` yanıtından akış halinde gelir. Ters vekilin bu yanıtı bağlantı açıkken istemciye ilettiğini doğrula. Atölye, tamponlamayı kapatmak için `X-Accel-Buffering: no` başlığını gönderir. Nginx kuralı bu başlığı göz ardı ediyorsa presence yolu için `proxy_buffering off` kullan. [Nginx yanıt tamponlama belgeleri](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering)
 
-YouTrack oturumu sona erdiğinde taslağın bulunduğu Atölye sekmesini veya Ekran Panosu’nu açık tut. Aynı hesapla YouTrack proje sekmesinden Atölye’yi ayrı bir sekmede açıp önceki sekmeye dön. Atölye, sekme yeniden görünür olduğunda veya ağ bağlantısı geri geldiğinde oturumu kontrol eder. **Yeniden bağlan** düğmesiyle kontrolü elle de başlatabilirsin. Düzenleyicide önceki Ekip Görünümü seçimi güncel yayına yeniden bağlanır. Ekipte yeni bir revizyon varsa Atölye taslağını korur ve yeni revizyonu bildirir. Ekran Panosu açık revizyonu, filtreleri ve yakınlaştırmayı koruyarak önizlemeleri yeniden yükler.
+YouTrack oturumu sona erdiğinde taslağın bulunduğu Atölye sekmesini veya Ekran Panosu’nu açık tut. YouTrack proje sayfasını ayrı bir tarayıcı sekmesinde aç. Aynı hesapla **FairyGUI → FairyGUI’yi aç** seçeneğini kullanıp önceki Atölye sekmesine dön. Açılış bağlantısı YouTrack’in bulunduğu tarayıcı sekmesini kullanır. Atölye, sekme yeniden görünür olduğunda veya ağ bağlantısı geri geldiğinde oturumu kontrol eder. **Yeniden bağlan** düğmesiyle kontrolü elle de başlatabilirsin. Düzenleyicide önceki Ekip Görünümü seçimi güncel yayına yeniden bağlanır. Ekipte yeni bir revizyon varsa Atölye taslağını korur ve yeni revizyonu bildirir. Ekran Panosu açık revizyonu, filtreleri ve yakınlaştırmayı koruyarak önizlemeleri yeniden yükler.
 
 Ortak bağlantı anahtarını değiştirirken yeni değeri hem `FAIRYBOARD_YOUTRACK_SECRET` hem de YouTrack’teki `fairyBridgeSecret` ayarına gir. Açık taslakların aynı hesapla yeniden bağlanabilmesi için önceki değeri servis ortamında geçici olarak `FAIRYBOARD_YOUTRACK_PREVIOUS_SECRET` değişkeninde tut. Yeni oturum yalnızca güncel anahtarla açılır. Açık sekmeler yeniden bağlandıktan sonra önceki değeri servis ortamından kaldır. Servis yeniden başlatıldığında kullanıcıların Atölye’yi YouTrack üzerinden yeniden açması gerekir.
 

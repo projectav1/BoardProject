@@ -384,19 +384,25 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
       focusChoice(row.key + "/url");
     }, null, "quiet"));
     detail.append(field(nameLabel, itemText(row, "name", nameLabel)), field(titleLabel, itemText(row, "title", titleLabel)));
-    const buttonItem = template?.extension === "Button" || row.attrs.selectedTitle !== undefined || row.attrs.selectedIcon !== undefined;
     const selectedTitle = t("Seçili başlık", "Selected title");
     const selectedIcon = t("Seçili ikon", "Selected icon");
-    if (buttonItem) detail.append(field(selectedTitle, inputFor("selectedTitle", selectedTitle, row.attrs, 3)));
-    detail.append(field(iconLabel, itemIcon(row)));
-    if (buttonItem) detail.append(field(selectedIcon,
+    const titleField = field(selectedTitle, inputFor("selectedTitle", selectedTitle, row.attrs, 3));
+    const iconField = field(selectedIcon,
       resourceControl(row.key + "/selectedIcon", selectedIcon, "icon", row.attrs.selectedIcon, resourceLabel(row.attrs.selectedIcon) || "—",
-        (value) => setAsset(row, "selectedIcon", value))));
-    const resets = [["title", t("Şablon başlığını kullan", "Use template title")], ["selectedTitle", t("Şablonun seçili başlığını kullan", "Use template selected title")]];
-    if (canEdit) for (const [attribute, label] of resets) {
-      if (attribute === "selectedTitle" && template?.extension !== "Button" && row.attrs.selectedTitle === undefined) continue;
-      detail.append(button(label, () => setAsset(row, attribute, null), null, "quiet"));
+        (value) => setAsset(row, "selectedIcon", value)));
+    detail.append(titleField, field(iconLabel, itemIcon(row)), iconField);
+    let resetSelectedTitle;
+    if (canEdit) {
+      resetSelectedTitle = button(t("Şablonun seçili başlığını kullan", "Use template selected title"),
+        () => setAsset(row, "selectedTitle", null), null, "quiet");
+      detail.append(button(t("Şablon başlığını kullan", "Use template title"), () => setAsset(row, "title", null), null, "quiet"), resetSelectedTitle);
     }
+    const showSelectedFields = (buttonItem) => {
+      titleField.hidden = iconField.hidden = !buttonItem && row.attrs.selectedTitle === undefined && row.attrs.selectedIcon === undefined;
+      if (resetSelectedTitle) resetSelectedTitle.hidden = !buttonItem && row.attrs.selectedTitle === undefined;
+    };
+    const hasTemplate = template?.kind === "component";
+    showSelectedFields(!hasTemplate && template?.extension === "Button");
     if (tree) {
       const info = treeRows(rows).find(({ item }) => item === row);
       detail.append(element("p", "list-item-template", t("Düzey ", "Level ") + info.level));
@@ -407,14 +413,17 @@ export function openListItemsDialog({ list, activeKey, canEdit, element, button,
       folder.addEventListener("change", () => { row.attrs.isFolder = String(folder.checked); paintRows(); });
       detail.append(field(t("Klasör", "Folder"), folder));
     }
-    if (template?.kind === "component") Promise.resolve(loadTemplate(template)).then(({ root }) => {
+    if (hasTemplate) Promise.resolve(loadTemplate(template)).then(({ root }) => {
       if (version !== detailVersion || !modal.open) return;
+      showSelectedFields((root.attrs.extention || root.attrs.extension) === "Button");
       const labels = new Map(root.children.filter(({ tag }) => tag === "customProperty")
         .map(({ attrs }) => [propertyIdentity(attrs), attrs.label]));
       const properties = [...row.properties, ...inheritedListItemProperties(row, root)];
       detail.append(...propertyFields(row, properties, labels), ...overridesFor(row, root));
     }).catch(() => {
-      if (version === detailVersion && modal.open) detail.append(...propertyFields(row, row.properties));
+      if (version !== detailVersion || !modal.open) return;
+      showSelectedFields(template.extension === "Button");
+      detail.append(...propertyFields(row, row.properties));
     });
     else detail.append(...propertyFields(row, row.properties));
   }

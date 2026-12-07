@@ -4,7 +4,7 @@ import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 
 const html = await readFile(new URL('../widgets/studio/index.html', import.meta.url), 'utf8');
-const bootstrap = html.slice(html.indexOf('var widget ='), html.indexOf('// public/editor/model.mjs'));
+const bootstrap = html.slice(html.indexOf('async function waitForYouTrack('), html.indexOf('// public/editor/model.mjs'));
 
 async function open({ embedded = true, app, widget = true, turkish = false } = {}) {
   let reloads = 0, storage = 0, registrations = 0;
@@ -22,19 +22,28 @@ async function open({ embedded = true, app, widget = true, turkish = false } = {
     get sessionStorage() { storage++; throw new Error('Sandbox storage denied'); },
   };
   window.parent = embedded ? {} : window;
-  if (app) window.YTApp = { async register() { registrations++; if (app === 'reject') throw Error('Host unavailable'); return host; } };
+  if (app) window.YTApp = { async register() {
+    registrations++;
+    if (app === 'reject') throw Error('Host unavailable');
+    return app === 'stall' ? new Promise(() => {}) : host;
+  } };
   const context = {
     window, document: { body, createElement: node },
     location: { reload() { reloads++; } },
     t: (tr, en) => turkish ? tr : en,
     initLanguage() {}, async initYouTrackLanguage() {}, started: 0,
+    setTimeout(callback, delay) {
+      assert.equal(delay, 10000);
+      if (app === 'stall') queueMicrotask(callback);
+    },
+    clearTimeout() {},
     fetch() { assert.fail('Bootstrap must not fall back to a network transport'); },
   };
   await runInNewContext('(async () => {' + bootstrap + '\nstarted++; } })()', context);
   return { context, body, registrations, get reloads() { return reloads; }, get storage() { return storage; } };
 }
 
-for (const app of [undefined, 'reject']) test(`embedded widget fails closed when Host registration is ${app ?? 'missing'}`, async () => {
+for (const app of [undefined, 'reject', 'stall']) test(`embedded widget fails closed when Host registration is ${app ?? 'missing'}`, async () => {
   const result = await open({ app });
   assert.equal(result.context.started, 0);
   assert.equal(result.storage, 0);

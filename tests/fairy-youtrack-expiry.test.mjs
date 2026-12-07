@@ -19,7 +19,7 @@ function fixture() {
   const context = { ...crypto, RequestError, URL, Map: CountedMap, Date: { now: () => now } };
   runInNewContext(source, context);
   const bridge = context.createYouTrackBridge({ origin, secret: 's'.repeat(43), workspaces: { PROJECT: workspaceId } }, () => ({}));
-  const launch = () => new URL(bridge.launch(person).url).hash.slice(1);
+  const launch = (actor = person) => new URL(bridge.launch(actor).url).hash.slice(1);
   const exchange = ticket => bridge.exchange({ headers: { origin } }, ticket);
   return { bridge, launch, exchange, now: value => { now = value; }, visits: () => visits };
 }
@@ -27,6 +27,8 @@ function fixture() {
 test('live tickets and sessions do not trigger a whole-map expiry scan per launch', () => {
   const f = fixture();
   for (let i = 0; i < 100; i++) f.exchange(f.launch());
+  const viewer = { ...person, id: 'another-user', role: 'viewer' };
+  for (let i = 0; i < 100; i++) f.exchange(f.launch(viewer));
   assert.equal(f.visits(), 0);
 });
 

@@ -1,9 +1,10 @@
-import { canonicalRelationRule, parseXml } from "../../lib/fairy-project.mjs";
+import { canonicalRelationRule, imageFillPercentage, listRowCountAttribute, parseXml, readListLayout, readXmlBoolean, readXmlInt32, writeListLayout } from "../../lib/fairy-project.mjs";
 import { browserUUID } from "./fairy-uuid.mjs";
 import { matchesYouTrackSubject, youTrackSessionError } from "./fairy-youtrack-session.mjs";
 import { assetPreviewUrl } from "./fairy-image-binary.mjs";
+import { editCanvasHit } from "./fairy-hit-test.mjs";
 import {
-  advancePreviewPositions, applyPreviewScrollGesture, cancelPreviewRender, cancelPreviewScrollGesture, controllerKey, dismissPreviewPopup, graphCornerRadii, groupFlag, numericResizeEdits, previewControllerPage, previewObservation, previewViewport,
+  advancePreviewPositions, applyPreviewScrollGesture, cancelPreviewRender, cancelPreviewScrollGesture, controllerKey, dismissPreviewPopup, equivalentPreviewDevice, fairyObjectType, fairyObjectTypes, graphCornerRadii, groupFlag, indexResources, numericResizeEdits, previewControllerPage, previewDeviceProfile, previewObservation, previewProfileOrientation, previewViewport,
   previewSliderControl, previewSoundTarget, readEditorControllerView, refreshPreviewClips, refreshPreviewSafeArea, renderPreview, roundToEven, setPreviewInputValue, stopPreviewStageSounds, storeEditorControllerView,
 } from "./fairy-preview.mjs";
 import { previewColorSpaceKey, readPreviewColorSpace } from "./fairy-blend.mjs";
@@ -15,7 +16,7 @@ import { controllerDependentPaths, controllerHomePage, controllerPatch, dependen
 import {
   colorFields, fieldChoices, fieldLabels, geometrySourceValue, graphInspectorFields, imageBrightnessColor, imageBrightnessValue,
   imageFillFieldEnabled, imageFillFields, imageFlipAxis, initialRangeValues, nativeExtensionDefault, nativeExtensionFields,
-  listLayoutFields, listPropertyFields, nativeNumberLimits, numericField, numericLiteral, patchSafeArea, propertyFields, safeAreaChoices, safeAreaData,
+  listLayoutFields, listPropertyEnabled, listPropertyFields, nativeNumberLimits, numericField, numericLiteral, patchSafeArea, propertyFields, safeAreaChoices, safeAreaData,
   sourceChoices, sourceColor, textInputFields, textLayoutFields, textSourceFlags, textStyleFields, treeSettingsFields, tupleFields,
 } from "./fairy-fields.mjs";
 import { arrangementEdits, arrangementTargets, createAlignmentGuides, groupResizeFromHandle, measureGrid, movePositions, resizeAnchorDelta, resizeFromHandle, solveCanvasMove } from "./fairy-positions.mjs";
@@ -26,10 +27,10 @@ import { dispatchScrollWheel, scrollMotionOptions } from "./fairy-scroll.mjs";
 import { installMiddlePan, sizeCanvasArtwork } from "./fairy-viewport.mjs";
 import { dismissPreviewTooltip, previewTooltipSnapshot } from "./fairy-tooltips.mjs";
 import { installCanvasNotes } from "./fairy-notes.mjs";
-import { installCanvasPresence, isLatestPlaySample } from "./fairy-presence.mjs";
+import { installCanvasPresence } from "./fairy-presence.mjs";
 import { installFairyLivePanels } from "./fairy-live-panels.mjs";
 import { installFairyLiveView } from "./fairy-live-view.mjs";
-import { createLiveSceneSnapshot } from "./fairy-live-scene.mjs";
+import { createLiveSceneSnapshot, isLatestSharedSample, snapshotLiveXml } from "./fairy-live-scene.mjs";
 import { createMatrixScenes, matrixPreviewRoot } from "./fairy-matrix-scenarios.mjs";
 import { durationlessTransition, readTransition, readTransitionAnimation, singleTransitionFields, transitionBoundaryEdits,
   transitionSupportsTween, transitionTweenEdit, writeTransitionAnimation } from "./fairy-transition.mjs";
@@ -130,9 +131,7 @@ function button(label, action, iconName, kind = "secondary") {
 }
 
 const types = {
-  frame: "Component", component: "Component", image: "Image", movieclip: "MovieClip", jta: "MovieClip", graph: "Graph",
-  text: "Text", richtext: "RichText", inputtext: "InputText", loader: "Loader", loader3d: "Loader3D", loader3D: "Loader3D",
-  list: "GList", tree: "GTree", group: "Group", controller: "Controller", relation: "Relation", transition: "Transition",
+  ...fairyObjectTypes, controller: "Controller", relation: "Relation", transition: "Transition",
   displayList: "Display List", item: "Item", action: "Action", customProperty: "Custom Property", property: "Property",
   Button: "Button", Label: "Label", Slider: "Slider", ScrollBar: "ScrollBar", ProgressBar: "ProgressBar", ComboBox: "ComboBox",
 };
@@ -160,6 +159,7 @@ let editorObjects = {};
 let objectViews = new Map();
 let visibilityByScope;
 let matrixInstance;
+let matrixCardView;
 let activeKey = "0";
 let selectedKeys = new Set([activeKey]);
 let groupScope;
@@ -192,9 +192,13 @@ let controllerView = {};
 let moveTool = true, canvasTool = "select", drag = null, previewResult;
 let placementTool, placementPath, spacePan = false;
 let relationTargetPick;
+let publishedCanvas;
 let parentComponents = [];
 const openComponents = new Map();
 const groupScopePaints = new WeakMap();
+const selectionPaints = new WeakMap();
+let teamStatusRead, teamViewWrite;
+const teamViewWriting = () => teamViewWrite?.owner === workspace && teamViewWrite?.generation === youTrackGeneration;
 const unsavedChanges = t("Kaydedilmemiş değişiklik", "Unsaved changes");
 const previewInteractions = new Map();
 const privatePlayFields = new Set();
@@ -234,8 +238,7 @@ const canvasNotes = installCanvasNotes({
 });
 const canvasPresence = installCanvasPresence({
   viewport: $("canvas-viewport"), scene: $("scene"), request: api,
-  context: () => !youTrackProblem && workspace && workspace.teamVisible !== false && historicalRevision === null && !$("workspace").hidden
-    ? apiPath("/presence", { path: current?.path, rev: current?.revision ?? workspace.revision }) : null,
+  context: livePresenceContext,
   followedCanvas: () => canvasLiveView.followedCanvas(),
   onRevision: (revision) => void refreshTeamRevision(revision),
   onLive: (activity) => canvasLiveView.update(activity),
@@ -246,24 +249,43 @@ const canvasPresence = installCanvasPresence({
     if (canvasLiveView.followedCanvas()) void canvasLiveView.refreshNotes(paths);
   },
 });
+
+function livePresenceContext() {
+  if (youTrackProblem || !workspace || workspace.teamVisible === false || historicalRevision !== null || $("workspace").hidden) return null;
+  // An early cursor packet on a new tab or revision would retire the previous scene on the server.
+  const owner = publishedCanvas?.workspaceId === workspace.id && editable() && !canvasLiveView.followedCanvas()
+    ? publishedCanvas.owner : current;
+  return apiPath("/presence", { path: owner?.path, rev: owner?.revision ?? workspace.revision });
+}
+
+function liveViewContext() {
+  if (youTrackProblem || !workspace || workspace.teamVisible === false || historicalRevision !== null ||
+      $("workspace").hidden || catalog?.workspaceId !== workspace.id) return null;
+  return { workspaceId: workspace.id, path: current?.path, revision: current?.revision ?? workspace.revision };
+}
+
 const livePanels = installFairyLivePanels({
   document, canEdit: () => editable(),
   onPublish: queueLiveCanvas,
   onInteract: (action) => canvasLiveView.interact(action),
+  onPopupLayout: () => canvasPresence.position(),
   onLayout: () => { updatePanelToggles(); canvasPresence.position(); },
 });
 const canvasLiveView = installFairyLiveView({
   viewport: $("canvas-viewport"), roster: $("active-people"),
-  context: () => !youTrackProblem && workspace && workspace.teamVisible !== false && current && historicalRevision === null ? {
-    workspaceId: workspace.id, path: current.path, revision: current.revision,
-  } : null,
+  context: liveViewContext,
   watch: (id) => { canvasPresence.watchLive(id); queueLiveCanvas(); },
   panels: livePanels,
   sendInteraction: (id, action) => canvasPresence.interact(id, action),
   render: renderLiveCanvas,
+  equivalentDevice(view, device) {
+    const sourceCatalog = catalog?.workspaceId === workspace?.id && catalog?.revision === view.revision
+      ? catalog : liveCatalogs.get(workspace?.id + ":" + view.revision);
+    return sourceCatalog?.revision === view.revision && equivalentPreviewDevice(view.scene.root, sourceCatalog, view.scene.options, device);
+  },
   move: paintLiveGesture,
   onCanvasChange: (kind) => {
-    if (kind !== "gesture") {
+    if (kind === undefined) {
       paintPlay();
       paintGroupScope();
       if (canvasLiveView.followedCanvas()) canvasNotes.close();
@@ -313,6 +335,15 @@ function status(message = "", error = false) {
   $("status").toggleAttribute("data-error", error);
 }
 
+function resetLiveInteractions() {
+  cancelAnimationFrame(interactionFrame);
+  clearTimeout(interactionTimer);
+  interactionFrame = interactionTimer = 0;
+  receivedInteractions.length = 0;
+  cancelPreviewScrollGesture($("scene"));
+  for (const origin of livePlayPresses.keys()) releaseLivePlayPress(origin, true);
+}
+
 function pauseYouTrack(error) {
   const first = !youTrackProblem;
   if (first && youTrackSubject) youTrackFollowTarget = canvasLiveView.followTarget();
@@ -325,12 +356,9 @@ function pauseYouTrack(error) {
   if (!first) return;
   youTrackSession = true;
   youTrackGeneration++;
+  teamStatusRead?.controller.abort();
   $("import-folder").hidden = $("import-resource").hidden = true;
-  cancelAnimationFrame(interactionFrame);
-  interactionFrame = 0;
-  receivedInteractions.length = 0;
-  cancelPreviewScrollGesture($("scene"));
-  for (const origin of livePlayPresses.keys()) releaseLivePlayPress(origin, true);
+  resetLiveInteractions();
   canvasPresence.refresh();
   updateActions();
   if (youTrackSubject) void reconnectYouTrack();
@@ -402,8 +430,13 @@ function setBusy(on) {
   updateActions();
 }
 
-const hasDraft = () => draft.size > 0 || inserts.size > 0;
-const tabHasDraft = (view) => Boolean(view && (view.draft.size || view.inserts.size));
+const hasDraft = () => hasFileDraft(draft, inserts);
+const tabHasDraft = (view) => Boolean(view && hasFileDraft(view.draft, view.inserts));
+function hasFileDraft(fields, added) {
+  if (added.size) return true;
+  for (const operation of fields.values()) if (operation.type !== "listLayout") return true;
+  return false;
+}
 const hasOpenDrafts = () => hasDraft() || numberEdit?.hasValue() || [...openComponents.values()].some(tabHasDraft);
 const editable = () => role !== "viewer" && historicalRevision === null;
 function updateCanvasTools() {
@@ -448,7 +481,7 @@ function updateCanvasTools() {
 function updateActions() {
   for (const id of ["settings", "versions", "download"]) $(id).disabled = busy || Boolean(youTrackProblem);
   $("workspace-branches").disabled = busy || opening || Boolean(youTrackProblem);
-  $("workspace-view").disabled = busy || opening || !workspace?.canManageView || Boolean(youTrackProblem);
+  $("workspace-view").disabled = busy || opening || teamViewWriting() || !workspace?.canManageView || Boolean(youTrackProblem);
   $("projects").disabled = Boolean(youTrackProblem);
   $("language").disabled = busy || opening || languageSwitching || Boolean(youTrackProblem);
   $("save").disabled = busy || opening || Boolean(youTrackProblem) || !editable() || !hasDraft() && !numberEdit?.hasValue();
@@ -493,10 +526,7 @@ function nativeUrl(resource) {
 
 function resourceFromUrl(value, branch = $("branch").value) {
   if (!value?.startsWith?.("ui://")) return null;
-  const address = value.slice(5);
-  const matches = catalog.resources.filter((resource) => resource.packageId + resource.id === address ||
-    resource.packageName + "/" + resource.name === address || resource.packageName + "/" + resource.name.replace(/\.[^.]+$/, "") === address);
-  return matches.find((item) => item.branch === branch) || matches.find((item) => !item.branch) || null;
+  return indexResources(catalog, branch).url(value) ?? null;
 }
 
 function skeletonInspectorChoices(node) {
@@ -521,7 +551,7 @@ async function readSkeletonSourceFile(resource, revision) {
 }
 
 function currentResource() {
-  return catalog?.resources.find((item) => item.path === current?.path) || null;
+  return current && catalog ? indexResources(catalog, $("branch").value).byPath.get(current.path) ?? null : null;
 }
 
 function componentName(path, resource = catalog?.resources.find((item) => item.path === path)) {
@@ -529,17 +559,20 @@ function componentName(path, resource = catalog?.resources.find((item) => item.p
 }
 
 function referencedComponent(node, owner = currentResource()) {
-  const id = node?.attrs?.src;
-  if (!id || !owner) return null;
-  const pkg = node.attrs.pkg || owner.packageId;
-  return resourceFromUrl("ui://" + pkg + id, $("branch").value || owner.branch);
+  const attrs = node?.attrs;
+  if (!owner || (!attrs?.src && !attrs?.fileName)) return null;
+  return indexResources(catalog, $("branch").value || owner.branch).source(attrs, owner.path) ?? null;
 }
 
 function typeOf(node) {
-  if (node.tag === "text" && groupFlag(node.attrs.input)) return "InputText";
-  if (isTreeList(node)) return "GTree";
-  if (node.tag !== "component") return Object.hasOwn(types, node.tag) ? types[node.tag] : node.tag;
-  return node.attrs.extention || node.attrs.extension || referencedComponent(node)?.extension || "Component";
+  if (node.tag !== "component") {
+    const type = fairyObjectType(node);
+    return type === node.tag && Object.hasOwn(types, type) ? types[type] : type;
+  }
+  const reference = referencedComponent(node);
+  const view = reference && openComponents.get(reference.path);
+  const draftType = view && view.revision === current?.revision ? view.componentType : undefined;
+  return fairyObjectType(node, draftType ?? reference?.extension);
 }
 
 function titleOf(node) {
@@ -570,6 +603,7 @@ function findNode(root, key) {
 const controllerEdits = (state = draft) => [...state.values()].filter((operation) => operation.type === "controller").map(({ edit }) => edit);
 const removalEdits = (state = draft) => [...state.values()].filter(({ type }) => type === "remove");
 const listItemDrafts = (state = draft) => [...state.values()].filter(({ type }) => type === "listItems");
+const listLayoutDraftKey = (key) => "list-layout:" + key;
 const childOrderDrafts = (state = draft) => [...state.values()].filter(({ type }) => type === "childOrder");
 const nodeInsertions = (state = draft) => [...state.values()].filter(({ type }) => type === "insertNode");
 const listDraftKey = (key) => "list-items:" + key;
@@ -578,8 +612,42 @@ function draftSourceNode(key) {
   return findNode(current.root, key) ?? draft.get("insert:" + key)?.node;
 }
 
+function applyPreviewField(root, field) {
+  return previewNodeWithField(root, field) ?? root;
+}
+
+function previewNodeWithField(node, field) {
+  const { key, attribute, value, adapter } = field;
+  if (node.key !== key) {
+    for (const [index, entry] of node.children.entries()) {
+      if (entry.key !== key && !key.startsWith(entry.key + ":")) continue;
+      const updated = previewNodeWithField(entry, field);
+      if (!updated) continue;
+      if (updated === entry) return node;
+      const children = node.children.slice();
+      children[index] = updated;
+      return { ...node, children };
+    }
+    return;
+  }
+  const index = adapter ? node.children.findIndex(({ tag }) => tag === adapter) : -1;
+  const target = !adapter ? node : node.children[index];
+  if (!target && value === null) return node;
+  const previous = target?.attrs[attribute];
+  const next = value === null ? undefined : geometrySourceValue(target?.tag ?? adapter, attribute, value, previous);
+  const attrs = { ...target?.attrs };
+  if (value === null) delete attrs[attribute];
+  else attrs[attribute] = next;
+  if (!adapter) return { ...node, attrs };
+  const children = node.children.slice();
+  if (!target) children.push({ key: key + ":draft", tag: adapter, attrs, children: [] });
+  else if (target.key.endsWith(":draft") && !Object.keys(attrs).length) children.splice(index, 1);
+  else children[index] = { ...target, attrs };
+  return { ...node, children };
+}
+
 function rootWithFields(adapters = true, temporary = [], source = current.root, fields = draft, added = inserts) {
-  const root = structuredClone(source);
+  let root = structuredClone(source);
   for (const { key, node } of nodeInsertions(fields)) findNode(root, key)?.children.push(structuredClone(node));
   for (const { key, rows } of listItemDrafts(fields)) {
     const list = findNode(root, key);
@@ -608,24 +676,7 @@ function rootWithFields(adapters = true, temporary = [], source = current.root, 
     const node = findNode(root, key);
     if (node && Object.keys(attrs).length) node.children.push({ key: childKey, tag, attrs: { ...attrs }, children: [] });
   }
-  for (const { key, attribute, value, adapter } of temporary) {
-    const node = findNode(root, key);
-    if (!node) continue;
-    let target = node;
-    if (adapter) {
-      target = node.children.find(({ tag }) => tag === adapter);
-      if (!target && value !== null) {
-        target = { key: key + ":draft", tag: adapter, attrs: {}, children: [] };
-        node.children.push(target);
-      }
-      if (!target) continue;
-    }
-    if (value === null) delete target.attrs[attribute];
-    else target.attrs[attribute] = geometrySourceValue(target.tag, attribute, value, target.attrs[attribute]);
-    if (adapter && target.key.endsWith(":draft") && !Object.keys(target.attrs).length) {
-      node.children = node.children.filter((entry) => entry !== target);
-    }
-  }
+  root = temporary.reduce(applyPreviewField, root);
   const removed = new Set(removalEdits(fields).map(({ key }) => key));
   if (removed.size) {
     function prune(node) {
@@ -661,8 +712,12 @@ function effectiveRoot(withNumbers = false, transient = []) {
   // Draft entries are replaced on edit. Temporary number and drag samples are mutable.
   if (!temporary.length && draftProjection?.source === current.root &&
       sameDraftEntries(draftProjection.fields, draft) && sameDraftEntries(draftProjection.added, inserts)) return draftProjection.root;
-  const root = rootWithFields(true, temporary);
   const edits = controllerEdits();
+  // Controller rewrites and replacing removed adapters depend on the original operation order.
+  if (temporary.length && !edits.length && (temporary.every(({ adapter }) => !adapter) || !removalEdits().length)) {
+    return temporary.reduce(applyPreviewField, hasDraft() ? effectiveRoot() : current.root);
+  }
+  const root = rootWithFields(true, temporary);
   const projected = edits.length ? controllerPatch(root, edits).root : root;
   if (!temporary.length) {
     draftProjection = { source: current.root, fields: [...draft], added: [...inserts], root: freezeDraftRoot(projected) };
@@ -720,6 +775,40 @@ function prepareSet(key, attribute, value, adapter, update = true) {
     else draft.set(id, { type: "set", key, attribute, value });
   }
   if (before) recordDraft(before);
+  return true;
+}
+
+function stageListLayout(node, attribute, value) {
+  if (!current || busy || opening || !editable() || !isCanvasEdit()) return false;
+  const source = draftSourceNode(node.key);
+  if (!source) return false;
+  const key = listLayoutDraftKey(node.key);
+  const previous = draft.get(key)?.settings ?? readListLayout(node.attrs);
+  const single = previous.layout === "column" || previous.layout === "row";
+  let field, next;
+  if (attribute === "layout") {
+    field = "layout";
+    next = value ?? "column";
+  } else if (attribute === "autoItemSize" || attribute === "autoResizeItem") {
+    field = single ? "singleAutoResize" : "flowAutoResize";
+    next = value == null ? single : groupFlag(value);
+  } else {
+    field = attribute === "lineItemCount2" || previous.layout === "flow_vt" ? "rows" : "columns";
+    next = Number(value ?? 0);
+    if (!Number.isInteger(next)) return false;
+  }
+  if (next === previous[field]) return false;
+  const before = draftState();
+  const settings = { ...previous, [field]: next };
+  const original = readListLayout(source.attrs);
+  const restored = Object.keys(original).every((name) => original[name] === settings[name]);
+  for (const [name, authored] of Object.entries(writeListLayout(settings))) {
+    prepareSet(node.key, name, restored ? source.attrs[name] ?? null : authored, undefined, false);
+  }
+  // FairyGUI retains inactive layout settings until the document is reopened.
+  if (restored) draft.delete(key);
+  else draft.set(key, { type: "listLayout", key: node.key, settings });
+  recordDraft(before);
   return true;
 }
 
@@ -895,6 +984,17 @@ function assetUrl(path, revision = current?.revision ?? workspace.revision) {
   return assetPreviewUrl(workspace.id, path, revision);
 }
 
+const previewAssetAddresses = new WeakMap();
+function previewAssets(source, revision) {
+  const workspaceId = source.workspaceId ?? workspace.id;
+  let cached = previewAssetAddresses.get(source);
+  if (!cached || cached.revision !== revision || cached.workspaceId !== workspaceId) {
+    cached = { revision, workspaceId, assets: { assetUrls: new Map(), assetUrl: path => assetPreviewUrl(workspaceId, path, revision) } };
+    previewAssetAddresses.set(source, cached);
+  }
+  return cached.assets;
+}
+
 async function loadComponent(path, rev = workspace.revision, { direct = false } = {}) {
   const cache = componentCache;
   const cacheKey = rev + ":" + path;
@@ -939,7 +1039,7 @@ function previewComponentLoader(revision, sharedDrafts) {
         cached = { source: component, preview: { ...component, root: edits.length ? controllerPatch(root, edits).root : root } };
         previewDraftRoots.set(view, cached);
       }
-      if (sharedDrafts) sharedDrafts.set(path, cached.shared ??= [path, component.hash, liveXml(cached.preview.root)]);
+      if (sharedDrafts) sharedDrafts.set(path, cached.shared ??= [path, component.hash, snapshotLiveXml(cached.preview.root)]);
       return cached.preview;
     }));
     return projected.get(path);
@@ -1115,12 +1215,8 @@ function canvasLayoutOptions(component, editing) {
 
 const liveCatalogs = new Map();
 const liveLayerMoves = new WeakMap();
-let lastLivePaint, liveGesture, pendingLiveFrame;
+let lastLivePaint, liveGesture, pendingLiveFrame, pendingLivePublish;
 const snapshotLiveScene = createLiveSceneSnapshot();
-
-function liveXml({ tag, key, attrs, children }) {
-  return { tag, key, attrs: { ...attrs }, children: children.map(liveXml) };
-}
 
 function hasLiveChanges() {
   const branch = $("branch").value;
@@ -1146,7 +1242,7 @@ function shareCanvas() {
     root, editing, selection: [...$("scene").querySelectorAll("[data-fairy-selected]")].map(({ dataset }) => dataset.fairyKey),
     panels: livePanels.snapshot(),
     options: { device, orientation, safeArea, showSafeArea, branch, transition, sampleValues, playing, colorSpace,
-      playSession: playToken, templateDrafts,
+      playSession: playToken,
       groupScope: editing ? groupScope : undefined,
       pages: [...layout.pages], hiddenIds: [...hiddenIds ?? []], objectVisibility: [...views],
       visibilityByScope: layout.visibilityByScope && Array.from(layout.visibilityByScope, ([scope, items]) => [scope, [...items]]),
@@ -1154,33 +1250,40 @@ function shareCanvas() {
       interactions: playing ? [...previewInteractions].filter(([key]) => !privatePlayFields.has(key)) : [],
     },
   };
-  const liveScene = snapshotLiveScene(scene);
+  const liveScene = snapshotLiveScene(scene, templateDrafts);
   return [liveScene, hasLiveChanges(), playing ? previewTooltipSnapshot($("scene")) : null];
 }
 
 function publishLiveCanvas() {
   const snapshot = shareCanvas();
   if (!snapshot) return;
+  if (!snapshot[0]) publishedCanvas = undefined;
+  else if (publishedCanvas?.owner !== current) publishedCanvas = { workspaceId: workspace.id, owner: current };
   canvasPresence.publishLive(...snapshot);
   if (snapshot[0] && liveGesture) canvasPresence.publishGesture(liveGesture);
 }
 
 function readLiveMotion() {
-  if (playSession && lastLivePaint?.playToken === playSession.token) return shareCanvas();
+  if (playSession && lastLivePaint?.playToken === playSession.token && publishedCanvas && publishedCanvas.owner === current &&
+      publishedCanvas.workspaceId === workspace?.id) return shareCanvas();
 }
 
 function queueLiveMotion() {
-  if (!pendingLiveFrame) canvasPresence.queueLiveSample(readLiveMotion);
+  if (!pendingLiveFrame && !pendingLivePublish) canvasPresence.queueLiveSample(readLiveMotion);
 }
 
 function queueLiveCanvas() {
-  if (!pendingLiveFrame) pendingLiveFrame = requestAnimationFrame(() => {
-    // Panel snapshots read layout. Let the canvas paint before reading it.
-    setTimeout(() => {
-      pendingLiveFrame = 0;
+  if (pendingLiveFrame || pendingLivePublish) return;
+  function deferPublish() {
+    pendingLiveFrame = 0;
+    pendingLivePublish = setTimeout(() => {
+      pendingLivePublish = 0;
       publishLiveCanvas();
     }, 0);
-  });
+  }
+  // Visible panel snapshots read layout after paint. Hidden tabs have no animation frames.
+  if (document.hidden) deferPublish();
+  else pendingLiveFrame = requestAnimationFrame(deferPublish);
 }
 
 function shareGesture(gesture) {
@@ -1192,13 +1295,19 @@ function shareGesture(gesture) {
 }
 
 const receivedInteractions = [];
-let interactionFrame = 0;
+let interactionFrame = 0, interactionTimer = 0;
+
+function scheduleLiveInteraction() {
+  if (interactionFrame || interactionTimer) return;
+  if (document.hidden) interactionTimer = setTimeout(deliverLiveInteraction, 50);
+  else interactionFrame = requestAnimationFrame(deliverLiveInteraction);
+}
 
 function queueLiveInteraction(action) {
   if (action.playSession !== undefined && action.playSession !== playSession?.token) return;
   const entry = { action, session: playSession, until: performance.now() + 1800 };
   const tail = receivedInteractions.at(-1);
-  if (isLatestPlaySample(action) && tail?.action.kind === action.kind && isLatestPlaySample(tail.action) && tail.session === entry.session &&
+  if (isLatestSharedSample(action) && tail?.action.kind === action.kind && isLatestSharedSample(tail.action) && tail.session === entry.session &&
       tail.action.origin === action.origin && tail.action.path === action.path &&
       tail.action.revision === action.revision && tail.action.key === action.key) {
     receivedInteractions[receivedInteractions.length - 1] = entry;
@@ -1206,15 +1315,15 @@ function queueLiveInteraction(action) {
   }
   if (receivedInteractions.length >= 32) {
     if (action.kind === "play-scroll-drag" && action.value.phase === "move") return;
-    let disposable = receivedInteractions.findIndex(({ action }) => isLatestPlaySample(action));
-    if (disposable < 0 && !isLatestPlaySample(action)) {
+    let disposable = receivedInteractions.findIndex(({ action }) => isLatestSharedSample(action));
+    if (disposable < 0 && !isLatestSharedSample(action)) {
       disposable = receivedInteractions.findIndex(({ action: queued }) => queued.kind === "play-scroll-drag" && queued.value.phase === "move");
     }
     if (disposable < 0) return;
     receivedInteractions.splice(disposable, 1);
   }
   receivedInteractions.push(entry);
-  if (!interactionFrame) interactionFrame = requestAnimationFrame(deliverLiveInteraction);
+  scheduleLiveInteraction();
 }
 
 function livePlayTarget(key) {
@@ -1316,7 +1425,7 @@ function applyLivePlay(action) {
 }
 
 function deliverLiveInteraction() {
-  interactionFrame = 0;
+  interactionFrame = interactionTimer = 0;
   const { action, session, until } = receivedInteractions[0];
   if (until < performance.now() || !editable() || action.path !== current?.path ||
       action.revision !== current?.revision || canvasLiveView.followedCanvas()) receivedInteractions.shift();
@@ -1329,8 +1438,23 @@ function deliverLiveInteraction() {
       if ($("scene").querySelector(`[data-fairy-key="${CSS.escape(action.key)}"]`)) selectCanvasNode(action.key);
     } else livePanels.apply(action, { canEdit: action.role === "editor" });
   }
-  if (receivedInteractions.length) interactionFrame = requestAnimationFrame(deliverLiveInteraction);
+  if (receivedInteractions.length) scheduleLiveInteraction();
 }
+
+function rescheduleHiddenLiveWork() {
+  if (!document.hidden) return;
+  if (pendingLiveFrame) {
+    cancelAnimationFrame(pendingLiveFrame);
+    pendingLiveFrame = 0;
+    queueLiveCanvas();
+  }
+  if (interactionFrame) {
+    cancelAnimationFrame(interactionFrame);
+    interactionFrame = 0;
+    scheduleLiveInteraction();
+  }
+}
+document.addEventListener("visibilitychange", rescheduleHiddenLiveWork);
 
 function clipLivePreview(svg) {
   // The SVG's CSS viewport can be larger than the logical FairyGUI frame.
@@ -1355,24 +1479,27 @@ async function renderLiveCanvas(mount, view, onSharedInput, assetsFrom, prepareA
   const { path, revision, scene } = view;
   const catalogKey = project + ":" + revision;
   let sourceCatalog = catalog;
-  if (catalog.revision !== revision) {
+  if (catalog?.workspaceId !== project || catalog.revision !== revision) {
     if (!liveCatalogs.has(catalogKey)) {
       if (liveCatalogs.size >= 6) liveCatalogs.delete(liveCatalogs.keys().next().value);
-      liveCatalogs.set(catalogKey, json(apiPath("/catalog", { rev: revision })).catch((error) => {
-        liveCatalogs.delete(catalogKey);
+      const reading = json(apiPath("/catalog", { rev: revision })).then((result) => {
+        if (liveCatalogs.get(catalogKey) === reading) liveCatalogs.set(catalogKey, result);
+        return result;
+      }).catch((error) => {
+        if (liveCatalogs.get(catalogKey) === reading) liveCatalogs.delete(catalogKey);
         throw error;
-      }));
+      });
+      liveCatalogs.set(catalogKey, reading);
     }
     sourceCatalog = await liveCatalogs.get(catalogKey);
   }
   if (workspace?.id !== project || !mount.isConnected) return false;
-  const fileUrl = (file) => assetPreviewUrl(project, file, revision);
   const { pages, hiddenIds, objectVisibility, interactions, playing, groupScope: scope, templateDrafts,
     visibilityByScope: scopedVisibility, ...options } = scene.options;
   const templates = new Map(templateDrafts?.map(([path, hash, root]) => [path, { hash, root }]));
   const result = await renderPreview({
     mount, assetsFrom, catalog: sourceCatalog, component: { path, revision, root: scene.root },
-    assetUrl: fileUrl, loadComponent: async (file) => {
+    ...previewAssets(sourceCatalog, revision), loadComponent: async (file) => {
       if (workspace?.id !== project || !mount.isConnected) return;
       const component = await loadComponent(file, revision);
       const draft = templates.get(file);
@@ -1467,10 +1594,7 @@ function reuseDevicePreview() {
   if (!device || !layout?.device || lastLivePaint.owner !== current || !previewResult?.committed ||
       previewRendering || drag || opening || busy || numberEdit || numberCommit || safeArea.mode === "manual" ||
       layout.orientation !== (safeArea.orientation || undefined) || (layout.safeArea === false) !== (safeArea.mode === "off")) return false;
-  const settings = catalog.settings?.Adaptation ?? catalog.settings?.["Adaptation.json"];
-  const viewport = (name) => previewViewport(previewResult.sourceSize, settings, catalog.deviceProfiles,
-    { device: name, orientation: layout.orientation });
-  if (JSON.stringify(viewport(device)) !== JSON.stringify(viewport(layout.device))) return false;
+  if (!equivalentPreviewDevice(lastLivePaint.sourceRoot, catalog, { ...layout, device }, layout.device)) return false;
   layout.device = device;
   queueLiveCanvas();
   return true;
@@ -1481,20 +1605,26 @@ function updateSafeAreaMeasure(result) {
   if (!measure) return;
   const safe = result.safeAreaPixels;
   const label = safeArea.mode === "off" ? t(" px güvenli alan kılavuzu", " px safe area guide") : t(" px güvenli alan", " px safe area");
-  measure.textContent = safe ? [safe.width, safe.height].map(Math.round).join(" × ") + label : t("Tam çerçeve", "Full frame");
+  const text = safe ? [safe.width, safe.height].map(Math.round).join(" × ") + label : t("Tam çerçeve", "Full frame");
+  if (measure.textContent !== text) measure.textContent = text;
+}
+
+function updateCanvasSafeAreaGuide() {
+  if (!lastLivePaint || lastLivePaint.owner !== current ||
+      !refreshPreviewSafeArea($("scene"), safeArea.show)) return false;
+  lastLivePaint.layout.showSafeArea = safeArea.show;
+  queueLiveCanvas();
+  return true;
 }
 
 function refreshSafeAreaPreview(viewCenter) {
-  if (previewRendering || !previewResult?.committed || lastLivePaint?.owner !== current ||
-      !refreshPreviewSafeArea($("scene"), safeArea.show)) return false;
-  lastLivePaint.layout.showSafeArea = safeArea.show;
+  if (previewRendering || !previewResult?.committed || !updateCanvasSafeAreaGuide()) return false;
   updateSafeAreaMeasure(previewResult);
   applyZoom();
   if (viewCenter) {
     const frame = $("scene").firstElementChild.getBoundingClientRect();
     restoreCanvasOrigin([viewCenter[0] - frame.width / 2, viewCenter[1] - frame.height / 2], frame);
   }
-  queueLiveCanvas();
   return true;
 }
 
@@ -1532,7 +1662,7 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
   let publishedRoot = lastPaint?.sourceRoot === root ? lastPaint.root : undefined;
   const reuseResize = paintedResize && paintedResize === previewResult && !previewRendering && !playing && !steps.length &&
     lastPaint && (publishedRoot === lastPaint.root ||
-      JSON.stringify(lastPaint.root) === JSON.stringify(publishedRoot ??= liveXml(root)));
+      JSON.stringify(lastPaint.root) === JSON.stringify(publishedRoot ??= snapshotLiveXml(root)));
   const batch = playing?.events.slice();
   if (!motionFrame && stripMode === "transition") refreshTimeline(component.root);
   const layout = canvasLayoutOptions(component, editing);
@@ -1547,7 +1677,7 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
   const sharedDrafts = workspace?.teamVisible === false ? null : new Map();
   try {
     const result = reuseResize ? paintedResize : await renderPreview({
-      mount: $("scene"), component, catalog, selection: selectedKeys, assetUrl,
+      mount: $("scene"), component, catalog, selection: selectedKeys, ...previewAssets(catalog, owner.revision),
       loadComponent: previewComponentLoader(component.revision, sharedDrafts),
       onSelect: editing ? selectCanvasNode : undefined,
       onOpen: editing ? openCanvasReference : undefined,
@@ -1590,11 +1720,15 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
     });
     if (iteration !== renderId || !result?.committed) return;
     committed = true;
+    if (layout.showSafeArea !== safeArea.show) {
+      layout.showSafeArea = safeArea.show;
+      refreshPreviewSafeArea($("scene"), safeArea.show);
+    }
     const loaderResources = new Map(result.elements?.filter(({ tag }) => tag === "loader")
-      .map(({ key, id, resourcePath }) => [key, { id, path: resourcePath }]));
+      .map(({ key, id, resourcePath, resourceId }) => [key, { id, path: resourcePath, resourceId }]));
     const templateDrafts = reuseResize ? lastPaint.templateDrafts : sharedDrafts?.size ?
       [...sharedDrafts.values()].sort(([left], [right]) => left.localeCompare(right)) : undefined;
-    lastLivePaint = { owner, layout, sourceRoot: root, root: publishedRoot ?? liveXml(root), editing, playing: Boolean(playing),
+    lastLivePaint = { owner, layout, sourceRoot: root, root: publishedRoot ?? snapshotLiveXml(root), editing, playing: Boolean(playing),
       playToken: playing?.token, loaderResources, templateDrafts };
     if (steps.length) controllerChanges.splice(0, steps.length);
     if (playing === playSession && batch?.length) playing.events.splice(0, batch.length);
@@ -2066,17 +2200,25 @@ function updateBackLink() {
 }
 
 function paintComponentTabs() {
+  const disabled = busy || opening;
   for (const tab of $("component-tabs").children) {
     const path = tab.dataset.path;
     const active = current?.path === path;
     const dirty = active ? hasDraft() : tabHasDraft(openComponents.get(path));
     const select = tab.firstElementChild;
     tab.toggleAttribute("data-active", active);
-    if (active) select.setAttribute("aria-current", "page"); else select.removeAttribute("aria-current");
-    select.setAttribute("aria-label", select.dataset.label + (dirty ? " · " + unsavedChanges : ""));
-    select.title = dirty ? path + "\n" + unsavedChanges : path;
-    select.lastElementChild.hidden = !dirty;
-    select.disabled = tab.lastElementChild.disabled = busy || opening;
+    const page = active ? "page" : null;
+    if (select.getAttribute("aria-current") !== page) {
+      if (page) select.setAttribute("aria-current", page);
+      else select.removeAttribute("aria-current");
+    }
+    const label = select.dataset.label + (dirty ? " · " + unsavedChanges : "");
+    if (select.getAttribute("aria-label") !== label) select.setAttribute("aria-label", label);
+    const title = dirty ? path + "\n" + unsavedChanges : path;
+    if (select.title !== title) select.title = title;
+    select.lastElementChild.toggleAttribute("hidden", !dirty);
+    select.toggleAttribute("disabled", disabled);
+    tab.lastElementChild.toggleAttribute("disabled", disabled);
   }
 }
 
@@ -2127,12 +2269,14 @@ async function closeComponentTab(path) {
       pauseTimeline({ clearPreview: true, reset: true });
       stripMode = "";
       current = undefined;
+      publishedCanvas = undefined;
       ++renderId;
       previewResult = undefined;
       clearDraft();
       objectViews = new Map();
       visibilityByScope = undefined;
       matrixInstance = undefined;
+      matrixCardView = undefined;
       parentComponents = [];
       diagnostics = [];
       $("preview-strip").hidden = true;
@@ -2164,7 +2308,7 @@ function referenceResource(root, node) {
   if (node.tag === "loader" && lastLivePaint?.owner === current) {
     const painted = lastLivePaint.loaderResources?.get(node.key);
     if (painted && painted.id === (node.attrs.id ?? "")) {
-      return catalog.resources.find(({ path }) => path === painted.path) ?? null;
+      return catalog.resources.find(({ path, id }) => path === painted.path && (painted.resourceId == null || id === painted.resourceId)) ?? null;
     }
   }
   const parent = node.tag === "item" && findNode(root, node.key.slice(0, node.key.lastIndexOf(":")));
@@ -2428,6 +2572,7 @@ function selectNode(key, extend = false) {
   const root = current && (inserts.has(key) || /:node-/.test(key) || nodeInsertions().length || controllerEdits().length ||
     removalEdits().length || listItemDrafts().length ? effectiveRoot() : current.root);
   if (!root || !findNode(root, key)) return;
+  const previous = selectedKeys;
   const display = (item) => child(root, "displayList")?.children.some((node) => node.key === item);
   if (extend && display(key)) {
     selectedKeys = new Set([...selectedKeys].filter(display));
@@ -2444,13 +2589,18 @@ function selectNode(key, extend = false) {
     objectPane = "hierarchy";
     renderTree();
   }
-  if (!$("node-search").value && !Array.from($("object-tree").querySelectorAll("[data-key]")).some((entry) => entry.dataset.key === key)) {
+  const tree = $("object-tree");
+  const rowFor = (key) => tree.querySelector(`[data-key="${CSS.escape(key)}"]`);
+  if (!$("node-search").value && !rowFor(key)) {
     const { parentKeyOf } = buildObjectHierarchy(root);
     for (let parent = parentKeyOf(key); parent; parent = parentKeyOf(parent)) collapsed.delete(parent);
     renderTree();
   }
-  for (const item of $("object-tree").querySelectorAll("[data-key]")) {
-    const selected = selectedKeys.has(item.dataset.key);
+  for (const key of new Set([...previous, ...selectedKeys])) {
+    const selected = selectedKeys.has(key);
+    if (previous.has(key) === selected) continue;
+    const item = rowFor(key);
+    if (!item) continue;
     if (item.getAttribute("aria-pressed") !== String(selected)) item.setAttribute("aria-pressed", selected);
     item.parentElement.classList.toggle("selected", selected);
   }
@@ -2461,22 +2611,41 @@ function selectNode(key, extend = false) {
 
 function paintSelection() {
   const scene = $("scene");
-  const drawables = new Set((child(canvasGroupRoot(), "displayList")?.children ?? []).map(({ key }) => key));
+  const svg = scene.firstElementChild;
+  let frame = svg && selectionPaints.get(svg);
+  if (svg && !frame) {
+    // A committed Edit render replaces the SVG. Subsequent selection changes reuse its layers.
+    frame = { layers: new Map(Array.from(svg.querySelectorAll("[data-fairy-key]"), (layer) => [layer.dataset.fairyKey, layer])) };
+    selectionPaints.set(svg, frame);
+  }
+  const root = canvasGroupRoot();
+  if (frame && (!frame.drawables || frame.root !== root)) {
+    frame.root = root;
+    frame.drawables = new Set((child(root, "displayList")?.children ?? []).map(({ key }) => key));
+  }
   const selectedObjects = new Set();
-  for (const selected of selectedKeys) {
+  for (const selected of frame ? selectedKeys : []) {
     let key = selected;
-    while (key.includes(":") && !drawables.has(key)) key = key.slice(0, key.lastIndexOf(":"));
-    if (drawables.has(key)) selectedObjects.add(key);
+    while (key.includes(":") && !frame.drawables.has(key)) key = key.slice(0, key.lastIndexOf(":"));
+    if (frame.drawables.has(key)) selectedObjects.add(key);
   }
   scene.toggleAttribute("data-object-selection", selectedObjects.size > 0);
-  const activeObject = [...selectedObjects].at(-1);
-  const entries = scene.querySelectorAll("[data-fairy-key]");
-  for (const entry of entries) {
-    const selected = selectedObjects.has(entry.dataset.fairyKey);
-    entry.toggleAttribute("data-fairy-selected", selected);
-    const tabindex = entry.dataset.fairyKey === activeObject ? "0" : "-1";
-    if (entry.getAttribute("aria-pressed") !== String(selected)) entry.setAttribute("aria-pressed", selected);
-    if (entry.getAttribute("tabindex") !== tabindex) entry.setAttribute("tabindex", tabindex);
+  if (frame) {
+    const active = [...selectedObjects].at(-1);
+    const previous = frame.selected;
+    const keys = previous ? new Set([...previous, ...selectedObjects]) : frame.layers.keys();
+    for (const key of keys) {
+      const selected = selectedObjects.has(key);
+      if (previous && selected === previous.has(key) && (key === active) === (key === frame.active)) continue;
+      const entry = frame.layers.get(key);
+      if (!entry) continue;
+      entry.toggleAttribute("data-fairy-selected", selected);
+      const tabindex = key === active ? "0" : "-1";
+      if (entry.getAttribute("aria-pressed") !== String(selected)) entry.setAttribute("aria-pressed", selected);
+      if (entry.getAttribute("tabindex") !== tabindex) entry.setAttribute("tabindex", tabindex);
+    }
+    frame.selected = selectedObjects;
+    frame.active = active;
   }
   paintGroupScope();
   queueLiveCanvas();
@@ -2485,7 +2654,7 @@ function paintSelection() {
 function field(label, control, reset, focus = control) {
   const node = element("div", "field");
   const caption = element("label", "", label);
-  focus.id = "fairy-field-" + ++fieldSequence;
+  focus.id ||= "fairy-field-" + ++fieldSequence;
   caption.htmlFor = focus.id;
   node.append(caption, control);
   if (reset) node.append(button(t("Değeri kaldır", "Remove value"), reset, "close", "icon"));
@@ -2916,9 +3085,8 @@ function knownFieldDefault(node, attribute) {
   if (attribute === "strokeSize" && text) return "1";
   if (attribute === "maxLength" && text) return "0";
   if (attribute === "keyboardType" && text) return "0";
-  if (attribute === "autoSize" && text) {
-    return node.tag === "inputtext" || groupFlag(node.attrs.input) ? "none" : "both";
-  }
+  if (attribute === "autoSize" && text) return "both";
+  if (attribute === "fill" && loader) return "none";
   if (loader && ["autoSize", "useResize", "clearOnPublish"].includes(attribute)) return "false";
   if (attribute === "loop" && loader) return isSkeletonLoader(node.tag) ? "false" : "true";
   if (attribute === "playing" && isSkeletonLoader(node.tag)) return "true";
@@ -3031,7 +3199,13 @@ function inspectorOptions(title, fields) {
 function scrollInspectorFields(node, updateNode, context, canEdit) {
   const input = (attribute) => propertyInput(node, attribute, updateNode, context);
   const [bounce, touch, ...flags] = scrollMotionFields(node, updateNode, canEdit);
-  return [input("scrollBar"), bounce, touch, input("scrollBarRes"), input("scrollBarMargin"), input("ptrRes"), ...flags];
+  const global = button(t("Genel ayarlar", "Global settings"), () => showSettings("Common"), "settings", "quiet");
+  return [input("scrollBar"), bounce, touch, global, input("scrollBarRes"), input("scrollBarMargin"), input("ptrRes"), ...flags];
+}
+
+function scrollBarResources(branch, asScrollBars = true) {
+  return [...new Map(catalog.resources.filter((resource) => (asScrollBars ? resource.extension === "ScrollBar" : resource.kind === "component") &&
+    (!resource.branch || resource.branch === branch)).map((resource) => [nativeUrl(resource), resource.name + " · " + resource.packageName]))];
 }
 
 function listOverflowField(node, canEdit) {
@@ -3054,7 +3228,15 @@ function listOverflowField(node, canEdit) {
 }
 
 function listInspectorFields(node, fields, updateNode, context, canEdit, editItems) {
-  const input = (attribute) => propertyInput(node, attribute, updateNode, context);
+  const input = (attribute) => {
+    const enabled = listPropertyEnabled(node.attrs, attribute);
+    const source = attribute === "lineItemCount2" ? listRowCountAttribute(node.attrs) : attribute;
+    if (enabled && source === attribute) return propertyInput(node, attribute, updateNode, context);
+    return propertyInput(node, source, updateNode, { ...context, fieldLabel: fieldLabels[attribute],
+      fieldEditable: enabled && context.fieldEditable !== false,
+      fieldValue: !enabled && attribute === "lineItemCount" ? String(context.listLayout?.columns ?? 0) :
+        !enabled && attribute === "lineItemCount2" && context.listLayout ? String(context.listLayout.rows) : undefined });
+  };
   return [...fields.flatMap((attribute) => {
     if (attribute === "layout") {
       return [input(attribute), inspectorOptions(t("Yerleşim ayarları", "Layout settings"), listLayoutFields.map(input))];
@@ -3106,6 +3288,9 @@ function treeLevelOptions(rows, row) {
 
 function propertyInput(node, attribute, change, context) {
   const list = node.tag === "list" || node.tag === "tree";
+  const imageFill = node.tag === "image" || node.tag === "loader";
+  const fillAmount = imageFill && attribute === "fillAmount";
+  const loaderLayoutFlag = node.tag === "loader" && ["autoSize", "shrinkOnly", "useResize"].includes(attribute);
   const skeleton = isSkeletonLoader(node.tag);
   const skeletonName = skeleton && (attribute === "animation" || attribute === "skin");
   const groupSize = node.tag === "group" && attribute === "size";
@@ -3114,7 +3299,7 @@ function propertyInput(node, attribute, change, context) {
   const alias = list && attribute === "colGap" ? "columnGap" : attribute === "autoItemSize" ? "autoResizeItem" :
     attribute === "extention" ? "extension" : undefined;
   const sourceAttribute = alias && node.attrs[attribute] === undefined && node.attrs[alias] !== undefined ? alias : attribute;
-  const value = node.attrs[sourceAttribute] ?? (skeletonName ? node.attrs[attribute + "Name"] :
+  const value = context.fieldValue ?? node.attrs[sourceAttribute] ?? (skeletonName ? node.attrs[attribute + "Name"] :
     isGroupField && attribute === "colGap" ? node.attrs.columnGap : undefined);
   const transitionItem = node.tag === "item" && context.parent?.tag === "transition";
   const treeItem = context.treeItem;
@@ -3129,15 +3314,14 @@ function propertyInput(node, attribute, change, context) {
     advanced: t("Grup kipi", "Group mode"), excludeInvisibles: t("Gizli öğeleri yerleşim dışında tut", "Exclude hidden items"),
     autoSizeDisabled: t("Sabit grup boyutu", "Fixed group bounds"), mainGridIndex: t("Ana öğe dizini (0’dan başlar)", "Main child index (zero-based)"),
   }[attribute];
-  const label = transitionItem && attribute === "time" ? t("Başlangıç karesi", "Start frame") :
+  const label = context.fieldLabel ?? (transitionItem && attribute === "time" ? t("Başlangıç karesi", "Start frame") :
     transitionItem && attribute === "duration" ? t("Süre (kare)", "Duration (frames)") :
       node.tag === "ComboBox" && attribute === "direction" ? fieldLabels.popupDirection :
-        list && attribute === "lineItemCount" ? node.attrs.layout === "flow_vt" ? fieldLabels.lineItemCount2 : t("Sütun sayısı", "Column count") :
-          fieldLabels[attribute] || inspectorLabel || attribute;
+          fieldLabels[attribute] || inspectorLabel || attribute);
   const canEdit = context.fieldEditable !== false && editable() && isCanvasEdit() && attribute !== "id" &&
     !(attribute === "treeView" && node.tag === "tree") && !(groupSize && objectLocked(node.attrs.id));
   const set = (next, baseline, basePreview) => canEdit && change(sourceAttribute,
-    isGroupField && next === groupDefault ? null : next, baseline, basePreview);
+    isGroupField && next === groupDefault || fillAmount && next === "100" ? null : next, baseline, basePreview);
   const preview = (next, baseline, basePreview) => context.numberPreview?.(sourceAttribute, next, baseline, basePreview) ??
     [{ key: node.key, attribute: sourceAttribute, value: next }];
   const reset = !groupSize && value !== undefined && canEdit && !context.extensionOverride
@@ -3160,8 +3344,7 @@ function propertyInput(node, attribute, change, context) {
       : [["header", t("Yenileme üst bileşeni", "Refresh header")], ["footer", t("Yenileme alt bileşeni", "Refresh footer")]];
     const [first = "", second = ""] = value?.split(",") ?? [];
     const branch = $("branch").value || currentResource()?.branch || "";
-    const choices = [...new Map(catalog.resources.filter((resource) => (scrollBars ? resource.extension === "ScrollBar" : resource.kind === "component") &&
-      (!resource.branch || resource.branch === branch)).map((resource) => [nativeUrl(resource), resource.name + " · " + resource.packageName]))];
+    const choices = scrollBarResources(branch, scrollBars);
     const project = scrollBars && catalog.settings?.Common?.scrollBars;
     const fragment = document.createDocumentFragment();
     slots.forEach(([key, title], index) => {
@@ -3233,10 +3416,11 @@ function propertyInput(node, attribute, change, context) {
       });
       return row;
     }
-    const inherited = (groupDefault === "false" || list && [...listLayoutFields, "treeView"].includes(attribute)) && value !== undefined
-      ? String(groupFlag(value)) : value;
-    return choiceInput(label, choices, inherited, (next) => {
-      set(next === "false" && (textSourceFlags.has(attribute) || ["bgColorEnabled", "designImageForTest", "clearOnPublish"].includes(attribute)) ||
+    const inherited = value === undefined ? undefined : loaderLayoutFlag ? String(readXmlBoolean(value))
+      : imageFill && attribute === "fillOrigin" ? String(readXmlInt32(value) ?? 0)
+      : (groupDefault === "false" || list && [...listLayoutFields, "treeView"].includes(attribute)) ? String(groupFlag(value)) : value;
+    const row = choiceInput(label, choices, inherited, (next) => {
+      set(next === "false" && (loaderLayoutFlag || textSourceFlags.has(attribute) || ["bgColorEnabled", "designImageForTest", "clearOnPublish"].includes(attribute)) ||
         next === "" && (attribute === "extention" || list && ["selectionController", "pageController"].includes(attribute)) ? null : next);
       if (isGroupField && ["advanced", "layout"].includes(attribute) ||
           list && ["layout", "renderOrder"].includes(attribute) ||
@@ -3244,6 +3428,11 @@ function propertyInput(node, attribute, change, context) {
           ["controller", "objectId", "fillMethod", "type", "opaque", "overflow", "treeView", "isFolder", "level", "bgColorEnabled", "extention"].includes(attribute) ||
           transitionItem && ["target", "tween", "ease"].includes(attribute)) renderInspector();
     }, reset, canEdit, actualDefault);
+    if (attribute === "keyboardType" && catalog.engine?.toLowerCase() === "unity") {
+      row.title = t("FairyGUI’nin E-posta seçeneği 6 yazar. Yayımlanan Unity projesinde 6 ad ve telefon, 7 e-posta klavyesidir.",
+        "FairyGUI’s Email option writes 6. In the published Unity project, 6 is the name and phone keyboard and 7 is email.");
+    }
+    return row;
   }
   if (Object.hasOwn(tupleFields, attribute)) {
     const tuple = tupleFields[attribute];
@@ -3259,12 +3448,12 @@ function propertyInput(node, attribute, change, context) {
     if (row) return row;
   }
   if (colorFields.has(attribute)) return tintInput(label, value, set, reset, canEdit, actualDefault);
-  const displayedValue = value ?? actualDefault ?? "";
+  const displayedValue = fillAmount ? String(imageFillPercentage(value)) : value ?? actualDefault ?? "";
   const multiline = ["text", "prompt", "tooltips", "customData"].includes(attribute) ||
     (["title", "selectedTitle", "pages"].includes(attribute) && displayedValue.includes("\n"));
   const control = element(multiline ? "textarea" : "input", "field-input");
   const numeric = (numericField(node, attribute, context.parent) || isGroupField && attribute === "mainGridIndex") &&
-    (value === undefined || numericLiteral(value));
+    (fillAmount || value === undefined || numericLiteral(value));
   const limits = isGroupField && ["lineGap", "colGap", "columnGap", "mainGridIndex"].includes(attribute)
     ? attribute === "mainGridIndex" ? { min: -1, max: 32767 } : { min: -2147483648, max: 2147483647 }
     : nativeNumberLimits(node, attribute);
@@ -3273,16 +3462,8 @@ function propertyInput(node, attribute, change, context) {
   if (numeric) {
     control.type = "number";
     control.step = "any";
-    if (attribute === "fillAmount" && ["image", "loader"].includes(node.tag)) {
-      control.min = "0";
-      control.max = "100";
-    }
     if (transitionItem && ["time", "duration"].includes(attribute) || node.tag === "transition" && attribute === "frameRate") {
       control.min = attribute === "frameRate" ? "1" : "0";
-      control.step = "1";
-    }
-    if (attribute === "indent" && isTreeList(node)) {
-      control.min = "0";
       control.step = "1";
     }
     if (limits) {
@@ -3309,6 +3490,7 @@ function propertyInput(node, attribute, change, context) {
       attribute, preview, write: set,
       read: () => {
         const raw = control.value;
+        if (fillAmount) return readXmlInt32(raw) === undefined ? invalidNumber : String(imageFillPercentage(raw));
         const outside = boundedValue && (control.validity.rangeOverflow || control.validity.rangeUnderflow);
         const value = outside && numericLiteral(raw) && Number.isInteger(Number(raw))
           ? raw : readNumber(control);
@@ -3446,6 +3628,15 @@ function openComboBoxItems(key) {
   }, canEdit);
   const siblings = metadata?.children ?? [];
   const rows = siblings.filter(({ tag }) => tag === "item");
+  const startingTitles = [];
+  function updateStartingTitles() {
+    const seen = new Set();
+    // FairyGUI resolves an explicit starting title to the first matching item.
+    for (const [action, attrs] of startingTitles) {
+      action.hidden = !attrs.title || seen.has(attrs.title);
+      if (attrs.title) seen.add(attrs.title);
+    }
+  }
   const panels = rows.map((row, index) => {
     const details = element("details");
     const rowLabel = (title, value) => title || value || t(`Öğe ${index + 1}`, `Item ${index + 1}`);
@@ -3457,6 +3648,7 @@ function openComboBoxItems(key) {
       if (current !== owner || !prepareSet(row.key, name, value)) return;
       captionAttrs[name] = value;
       caption.textContent = rowLabel(captionAttrs.title, captionAttrs.value);
+      if (name === "title") updateStartingTitles();
     }, rowContext)));
     details.append(caption, fields);
     if (!canEdit) return details;
@@ -3477,14 +3669,15 @@ function openComboBoxItems(key) {
       ]);
     }, "delete", "icon");
     actions.append(up, down, remove);
-    if (row.attrs.title && rows.find(({ attrs }) => attrs.title === row.attrs.title) === row) {
-      actions.append(button(t("Başlangıç başlığı yap", "Use as starting title"), () => {
-        if (current === owner && prepareSet(metadata.key, "title", captionAttrs.title)) renderInspector();
-      }, null, "quiet"));
-    }
+    const start = button(t("Başlangıç başlığı yap", "Use as starting title"), () => {
+      if (current === owner && !start.hidden && prepareSet(metadata.key, "title", captionAttrs.title)) renderInspector();
+    }, null, "quiet");
+    startingTitles.push([start, captionAttrs]);
+    actions.append(start);
     details.append(actions);
     return details;
   });
+  updateStartingTitles();
 
   if (!panels.length) panels.push(element("p", "empty-note", t("Bu örnekte kayıtlı öğe yok.", "This instance has no authored items.")));
   if (canEdit) panels.push(button(t("Öğe ekle", "Add item"), () => {
@@ -3923,7 +4116,7 @@ function transitionValueFields(node, root, parent, context) {
     const instance = child(root, "displayList")?.children.find((entry) => entry.attrs.id === node.attrs.target);
     const reference = instance?.tag === "component" && referencedComponent(instance);
     show(null);
-    if (reference?.kind === "component") loadComponent(reference.path, current.revision).then((result) => {
+    if (reference?.kind === "component") context.loadTemplate(reference.path).then((result) => {
       if (selector.isConnected) show(result.root);
     }).catch(() => {});
   }
@@ -3962,7 +4155,7 @@ function customPropertyTypes() {
   return [["0", t("Metin", "Text")], ["1", t("İkon", "Icon")]];
 }
 
-async function customPropertyTarget(root, resource, { target, propertyId }, revision, visited = new Set()) {
+async function customPropertyTarget(root, resource, { target, propertyId }, loadTemplate, visited = new Set()) {
   const names = target.split(".");
   let value, list;
   let objects = child(root, "displayList")?.children ?? [];
@@ -3975,7 +4168,7 @@ async function customPropertyTarget(root, resource, { target, propertyId }, revi
     if (index === names.length - 1) {
       if (value !== undefined) return { value };
       if (reference?.kind === "component") {
-        const { root: definition } = await loadComponent(reference.path, revision);
+        const { root: definition } = await loadTemplate(reference.path);
         const type = definition.attrs.extention ?? definition.attrs.extension;
         const field = propertyId === "1" ? "icon" : "title";
         const overrides = list ? object.attrs : child(object, type)?.attrs;
@@ -3983,7 +4176,7 @@ async function customPropertyTarget(root, resource, { target, propertyId }, revi
         if (explicit !== undefined) return { value: explicit };
         if (!["Button", "Label", "ComboBox"].includes(type) || visited.has(reference.path)) return { value: "" };
         visited.add(reference.path);
-        return await customPropertyTarget(definition, reference, { target: field, propertyId }, revision, visited) ?? { value: "" };
+        return await customPropertyTarget(definition, reference, { target: field, propertyId }, loadTemplate, visited) ?? { value: "" };
       }
       if (propertyId === "0") return { value: object.attrs.text ?? "" };
       const id = object.tag === "image" && object.attrs.src;
@@ -3998,7 +4191,7 @@ async function customPropertyTarget(root, resource, { target, propertyId }, revi
     const descendant = names.slice(index + 1).join(".");
     value ??= object.children.findLast((entry) => entry.tag === "property" &&
       entry.attrs.target === descendant && entry.attrs.propertyId === propertyId)?.attrs.value;
-    ({ root } = await loadComponent(reference.path, revision));
+    ({ root } = await loadTemplate(reference.path));
     resource = reference;
     list = undefined;
     objects = child(root, "displayList")?.children ?? [];
@@ -4030,7 +4223,7 @@ function editCustomProperty(node, definition) {
     }
     accept.disabled = true;
     try {
-      if (!await customPropertyTarget(latest, currentResource(), attrs, owner.revision)) {
+      if (!await customPropertyTarget(latest, currentResource(), attrs, previewComponentLoader(owner.revision))) {
         error.textContent = t("Bileşendeki bir öğenin adını veya noktalı yolunu gir.", "Enter the name or dotted path of an object in this component.");
         return;
       }
@@ -4063,12 +4256,12 @@ function customPropertyDefinitions(root, canEdit) {
   return section(t("Bileşen özel alanları", "Component custom properties"), rows);
 }
 
-function customPropertyInstance(node, resource, canEdit) {
+function customPropertyInstance(node, resource, canEdit, loadTemplate) {
   const stack = element("div", "property-stack");
   const panel = section(t("Bileşen özel alanları", "Component custom properties"), [stack]);
   panel.hidden = true;
   const owner = current;
-  loadComponent(resource.path, owner.revision).then(async ({ root }) => {
+  loadTemplate(resource.path).then(async ({ root }) => {
     if (current !== owner || !stack.isConnected) return;
     const identity = ({ target, propertyId }) => JSON.stringify([target, propertyId]);
     const stored = new Map(node.children.filter(({ tag, attrs }) => tag === "property" && attrs.target)
@@ -4081,7 +4274,7 @@ function customPropertyInstance(node, resource, canEdit) {
       const label = attrs.label || target;
       const entry = stored.get(id);
       const isIcon = propertyId === "1";
-      const inherited = await customPropertyTarget(root, resource, attrs, owner.revision).catch(() => undefined);
+      const inherited = await customPropertyTarget(root, resource, attrs, loadTemplate).catch(() => undefined);
       const value = entry?.attrs.value ?? inherited?.value ?? "";
       const write = (next) => stageComponentProperty(owner, node.key, "property", entry,
         next === null ? null : { ...entry?.attrs, target, propertyId, value: next });
@@ -4114,12 +4307,12 @@ function customPropertyInstance(node, resource, canEdit) {
   return panel;
 }
 
-function exportedControllerSection(node, resource, canEdit) {
+function exportedControllerSection(node, resource, canEdit, loadTemplate) {
   const stack = element("div", "property-stack");
   const panel = section(playSession ? t("Örnek denetimleri", "Instance controls") : t("Özel özellikler", "Custom properties"), [stack]);
   panel.hidden = true;
   const owner = current;
-  loadComponent(resource.path, owner.revision).then(({ root }) => {
+  loadTemplate(resource.path).then(({ root }) => {
     if (!stack.isConnected || current !== owner) return;
     const authored = node.attrs.controller;
     const overrides = new Map(instanceControllerBindings(node, root));
@@ -4196,9 +4389,12 @@ function availableRelationTargets(targets, relations, currentRelation) {
 
 function cancelRelationTargetPick() {
   if (!relationTargetPick) return;
-  relationTargetPick.control.setAttribute("aria-pressed", "false");
+  const { control, pointerId } = relationTargetPick;
+  control.setAttribute("aria-pressed", "false");
   relationTargetPick = undefined;
-  $("canvas-viewport").classList.remove("is-picking-relation");
+  const viewport = $("canvas-viewport");
+  if (pointerId !== undefined && viewport.hasPointerCapture(pointerId)) viewport.releasePointerCapture(pointerId);
+  viewport.classList.remove("is-picking-relation");
 }
 
 function pickRelationTarget(keys) {
@@ -4219,17 +4415,17 @@ function pickRelationTarget(keys) {
     return true;
   }
   const targets = availableRelationTargets(relationTargets(node, root), relations, relation);
-  const targetKey = keys.find((candidate) => targets.some((entry) => entry.key === candidate));
-  const target = targets.find((entry) => entry.key === targetKey);
+  const candidates = keys.map((candidate) => targets.find((entry) => entry.key === candidate)).filter(Boolean);
+  const target = candidates.find(({ id }) => id !== (relation.attrs.target ?? ""));
   if (!target) {
-    status(t("Bu öğe bu ilişki için geçerli bir hedef değil.", "This item is not a valid target for this relation."), true);
+    if (candidates.length) {
+      status(t("Bu öğe zaten hedef. Başka bir öğe seçin veya Esc ile iptal edin.", "This item is already the target. Pick another item or press Esc to cancel."));
+    } else status(t("Bu öğe bu ilişki için geçerli bir hedef değil.", "This item is not a valid target for this relation."), true);
     return true;
   }
   cancelRelationTargetPick();
   status();
-  if (target.id !== (relation.attrs.target ?? "")) {
-    stageComponentProperty(owner, key, "relation", relation, { ...relation.attrs, target: target.id });
-  }
+  stageComponentProperty(owner, key, "relation", relation, { ...relation.attrs, target: target.id });
   return true;
 }
 
@@ -4261,6 +4457,7 @@ function relationsSection(node, root, canEdit) {
             canvasLiveView.followedCanvas()) return;
         finishDrag(null, true, false);
         if (polygonEdit) closePolygonEditor(false);
+        canvasNotes.close();
         placementTool = undefined;
         canvasTool = "select";
         relationTargetPick = { owner, key: node.key, relationKey: relation.key, control };
@@ -4344,7 +4541,7 @@ function syncOriginalSize(control, intrinsic) {
 
 function inspectorSizeEdits(node, value, baseline, basePreview = previewResult) {
   value = geometrySourceValue(node.tag, "size", value);
-  if (node.key === "0") return numericResizeEdits(effectiveRoot(), value, baseline, { elements: previewResult?.elements });
+  if (node.key === "0") return numericResizeEdits(effectiveRoot(), value, baseline, { elements: basePreview?.elements });
   if (node.tag === "group") {
     const locked = (entry) => objectLocked(entry.attrs.id);
     const item = basePreview?.elements.find(({ key }) => key === node.key);
@@ -4387,7 +4584,7 @@ async function fitComponentContent(node) {
   const component = { ...owner, root: effectiveRoot() };
   try {
     const projected = await renderPreview({
-      mount: element("div"), measureFrom: $("scene"), component, catalog, assetUrl,
+      mount: element("div"), measureFrom: $("scene"), component, catalog, ...previewAssets(catalog, owner.revision),
       loadComponent: previewComponentLoader(owner.revision), onSelect: () => {},
       options: { ...canvasLayoutOptions(component, true), device: undefined, safeArea: false, transition: undefined, measureFitSize: true },
     });
@@ -4958,10 +5155,10 @@ function compositeCheck(node, attribute, change, canEdit, fallback = "false") {
   return field(fieldLabels[attribute], check);
 }
 
-async function compositeTemplateDefaults(resource, revision) {
+async function compositeTemplateDefaults(resource, loadTemplate) {
   const common = catalog.settings?.Common ?? {};
-  const { root } = await loadComponent(resource.path, revision);
-  const type = resource.extension;
+  const { root } = await loadTemplate(resource.path);
+  const type = fairyObjectType(root);
   const metadata = child(root, type)?.attrs ?? {};
   const defaults = { sound: type === "Button" ? metadata.sound ?? common.buttonClickSound ?? "" : "",
     volume: type === "Button" ? metadata.volume ?? "100" : "100" };
@@ -4971,9 +5168,12 @@ async function compositeTemplateDefaults(resource, revision) {
   const visited = new Set([resource.path]);
   while (title?.tag === "component") {
     const nested = referencedComponent(title, template);
-    if (nested?.kind !== "component" || !["Label", "Button"].includes(nested.extension) || visited.has(nested.path)) break;
+    if (nested?.kind !== "component" || visited.has(nested.path)) break;
     visited.add(nested.path);
-    const overrides = child(title, nested.extension)?.attrs ?? {};
+    const { root: inner } = await loadTemplate(nested.path);
+    const nestedType = fairyObjectType(inner);
+    if (!["Label", "Button"].includes(nestedType)) break;
+    const overrides = child(title, nestedType)?.attrs ?? {};
     defaults.title ??= overrides.title;
     defaults.titleColor ??= overrides.titleColor;
     const titleSize = overrides.titleFontSize?.trim();
@@ -4983,7 +5183,6 @@ async function compositeTemplateDefaults(resource, revision) {
     if (overrides.restrict !== undefined) defaults.restrict ??= overrides.restrict;
     for (const key of ["maxLength", "keyboardType"]) if (Number(overrides[key])) defaults[key] ??= overrides[key];
     template = nested;
-    const { root: inner } = await loadComponent(nested.path, revision);
     title = namedTitle(inner);
   }
   defaults.title ??= title?.attrs.text;
@@ -5161,8 +5360,9 @@ function renderInspector() {
   const nativeFields = Object.hasOwn(nativeExtensionFields, type) ? nativeExtensionFields[type] : null;
   const extensionPart = nativeFields ? (node.key === "0" || node.tag === type && parent?.key === "0" ? "definition" : "instance") : undefined;
   const canEdit = editable() && isCanvasEdit();
+  const loadTemplate = previewComponentLoader(current.revision);
   const context = {
-    parent, extensionPart, treeItem, treeLevels: treeItem && treeLevelOptions(treeItems, treeItem),
+    parent, extensionPart, loadTemplate, treeItem, treeLevels: treeItem && treeLevelOptions(treeItems, treeItem),
     controllers: root.children.filter(entry => entry.tag === "controller"),
     transitions: root.children.filter(entry => entry.tag === "transition" && entry.attrs.name).map(entry => [entry.attrs.name, entry.attrs.name]),
     targets: (child(root, "displayList")?.children || []).filter(entry => entry.attrs.id && entry !== node &&
@@ -5179,7 +5379,7 @@ function renderInspector() {
   const name = element("div");
   const owned = referencedComponent(node);
   if (owned?.kind === "component" && node.attrs.pivot === undefined) {
-    context.pivotTemplate = loadComponent(owned.path, current.revision).then(({ root }) => {
+    context.pivotTemplate = loadTemplate(owned.path).then(({ root }) => {
       context.pivotAnchor = root.attrs.anchor;
       return root.attrs;
     }).catch(() => null);
@@ -5227,6 +5427,7 @@ function renderInspector() {
     return;
   }
   const ownsItems = node.tag === "list" || node.tag === "tree";
+  if (ownsItems) context.listLayout = draft.get(listLayoutDraftKey(node.key))?.settings;
   const list = ownsItems ? node : node.tag === "item" && (parent?.tag === "list" || parent?.tag === "tree") ? parent : null;
   const editItems = list && button(canEdit
     ? t("Liste öğelerini düzenle", "Edit list items") : t("Liste öğelerini görüntüle", "View list items"),
@@ -5274,6 +5475,9 @@ function renderInspector() {
     });
   };
   const updateNode = (attribute, value, baseline, basePreview) => {
+    if (ownsItems && (attribute === "layout" || context.listLayout && ["lineItemCount", "lineItemCount2", "autoItemSize", "autoResizeItem"].includes(attribute))) {
+      return stageListLayout(node, attribute, value);
+    }
     if (type === "TransitionItem" && attribute === "tween" && transitionSupportsTween(node.attrs.type)) {
       return stageTransitionTween(parent, node, groupFlag(value));
     }
@@ -5368,7 +5572,7 @@ function renderInspector() {
     return [{ key: valueNode.key, attribute, value }];
   } };
   if (type === "Loader3D") metadataContext.skeletonChoices = skeletonInspectorChoices(node);
-  const instanceFields = owned?.kind === "component" ? exportedControllerSection(node, owned, canEdit) : null;
+  const instanceFields = owned?.kind === "component" ? exportedControllerSection(node, owned, canEdit, loadTemplate) : null;
   if (instanceFields && playSession) panels.push(instanceFields);
   const geometry = common.flatMap((attribute) => {
     if (attribute === "rotation" || (node.tag !== "group" && ["grayed", "touchable"].includes(attribute))) return [];
@@ -5405,7 +5609,7 @@ function renderInspector() {
   const repeats = Object.hasOwn(node.attrs, "playTimes") && !Object.hasOwn(node.attrs, "repeat") ? "playTimes" : "repeat";
   const typedCue = type === "TransitionItem" && typedTransitionValues.has(node.attrs.type);
   const contentFrame = type === "TransitionItem" && transitionContentTypes.has(node.attrs.type);
-  const defined = ownsItems ? listPropertyFields(node.attrs) : node.tag === "group" ? groupPropertyFields(node.attrs) : type === "Action" && node.attrs.type === "play_transition"
+  const defined = ownsItems ? listPropertyFields : node.tag === "group" ? groupPropertyFields(node.attrs) : type === "Action" && node.attrs.type === "play_transition"
     ? ["type", "fromPage", "toPage", "transition", repeats, "delay", "stopOnExit"]
     : typedCue || contentFrame ? ["type", "target", "time", "value", "label"]
       : type === "Graph" ? graphInspectorFields(node.attrs.type) : nativeFields?.[extensionPart] ?? propertyFields[type] ?? [];
@@ -5465,7 +5669,7 @@ function renderInspector() {
     };
     display();
     if (compositeTemplate?.kind === "component" && ["Button", "Label", "ComboBox"].includes(type)) {
-      compositeTemplateDefaults(compositeTemplate, owner.revision).then((result) => {
+      compositeTemplateDefaults(compositeTemplate, loadTemplate).then((result) => {
         if (current === owner && stack.isConnected && !stack.contains(document.activeElement)) display(result);
       }).catch(() => {});
     }
@@ -5509,7 +5713,7 @@ function renderInspector() {
   }
   if (instanceFields && !playSession) panels.push(instanceFields);
   const customProperties = node.key === "0" ? customPropertyDefinitions(root, canEdit) :
-    owned?.kind === "component" ? customPropertyInstance(node, owned, canEdit) : null;
+    owned?.kind === "component" ? customPropertyInstance(node, owned, canEdit, loadTemplate) : null;
   if (customProperties) panels.push(customProperties);
   if (designFields.length) panels.push(section(t("Tasarım referansı", "Design reference"),
     designFields.map((attribute) => propertyInput(node, attribute, updateNode, context))));
@@ -5522,9 +5726,9 @@ function renderInspector() {
     const revision = current.revision;
     const path = current.path;
     const projectId = workspace.id;
-    const resolveOwner = reference?.kind === "component" ? async () => ({ definition: (await loadComponent(reference.path, revision)).root }) :
+    const resolveOwner = reference?.kind === "component" ? async () => ({ definition: (await loadTemplate(reference.path)).root }) :
       reference?.kind === "image" && !controlObject.attrs.size ? async () => {
-        const { file } = await json(apiPath("/image-resource", { path: reference.path, rev: revision }));
+        const { file } = await json(apiPath("/image-resource", { path: reference.path, resourceId: reference.id, rev: revision }));
         return { intrinsicSize: file.width > 0 && file.height > 0 ? `${file.width},${file.height}` : undefined };
       } : undefined;
     const gearTarget = (gear, tag) => !gear || gear.key.endsWith(":draft") ?
@@ -5653,10 +5857,11 @@ function editListItems(key, activeKey) {
   const list = findNode(effectiveRoot(), key);
   if (!list || !catalog || busy || opening) return;
   const canEdit = editable() && isCanvasEdit();
+  const loadTemplate = previewComponentLoader(owner.revision);
   const canChange = () => current === owner && editable() && isCanvasEdit() && !busy && !opening;
   openListItemsDialog({ list, activeKey, canEdit,
     element, button, resourceFor: resourceFromUrl, thumbnail: (resource) => imageThumbnail(resource, owner.revision), pickResource,
-    loadTemplate: ({ path }) => loadComponent(path, owner.revision),
+    loadTemplate: ({ path }) => loadTemplate(path),
     library: canEdit ? { panel: $("packages-panel"), render: renderLibrary, resolve(path) {
       if (!canChange() || path === owner.path) return "";
       return nativeUrl(catalog.resources.find((item) => item.path === path && item.kind === "component" &&
@@ -5785,7 +5990,8 @@ function captureComponentView() {
   const viewport = $("canvas-viewport");
   return {
     revision: current.revision, hash: current.hash, draft, inserts, draftUndo, draftRedo,
-    activeKey, selectedKeys, groupScope, collapsed, parentComponents, testValues, previewFit, zoom, objectViews, visibilityByScope, matrixInstance,
+    componentType: draft.has("0:extention") || draft.has("0:extension") ? fairyObjectType(effectiveRoot()) : undefined,
+    activeKey, selectedKeys, groupScope, collapsed, parentComponents, testValues, previewFit, zoom, objectViews, visibilityByScope, matrixInstance, matrixCardView,
     canvasOffset: canvasPan.offset(), canvasScroll: [viewport.scrollLeft, viewport.scrollTop],
     pages: playSession?.pages ?? pages, controllerView, mode: playSession?.mode ?? $("canvas-mode").value,
     controllerChanges: !playSession && controllerChangeOwner === current ? controllerChanges.slice() : [],
@@ -5802,6 +6008,7 @@ function restoreComponentView(view) {
   objectViews = view.objectViews ?? new Map();
   visibilityByScope = view.visibilityByScope;
   matrixInstance = view.matrixInstance;
+  matrixCardView = view.matrixCardView;
   const transition = view.transitionView;
   timeline = transition?.applied ? { name: transition.name, time: transition.time, ...(transition.reverse && { reverse: true }) } : undefined;
   $("node-search").value = view.search;
@@ -5890,6 +6097,7 @@ async function applyMatrixView(value, { internal = false } = {}) {
   groupScope = undefined;
   previewFit = true;
   canvasPan.reset();
+  matrixCardView = JSON.stringify(scene ? { scenario, target, device, branch } : { controller, page, device, branch });
   return true;
 }
 
@@ -5954,6 +6162,7 @@ async function openComponent(path, { revision = historicalRevision ?? workspace?
       objectViews = new Map();
       visibilityByScope = undefined;
       matrixInstance = undefined;
+      matrixCardView = undefined;
       testValues = {};
       parentComponents = [];
       $("node-search").value = "";
@@ -6139,8 +6348,9 @@ async function restoreLanguageView(view) {
 
 function updateWorkspaceLinks() {
   const address = new URL(location.href);
-  if (address.searchParams.has("matrixView")) address.searchParams.delete("matrixView");
-  for (const [key, value] of Object.entries({ workspace: workspace?.id, path: current?.path, rev: workspace && historicalRevision })) {
+  const values = { workspace: workspace?.id, path: current?.path, rev: workspace && historicalRevision,
+    matrixView: current && matrixCardView };
+  for (const [key, value] of Object.entries(values)) {
     if (value == null) {
       if (address.searchParams.has(key)) address.searchParams.delete(key);
     } else if (address.searchParams.get(key) !== String(value)) address.searchParams.set(key, value);
@@ -6167,9 +6377,15 @@ async function openWorkspace(project, requestedPath, requestedRevision, pendingC
   if (!permitLeave()) return;
   setBusy(true);
   try {
+    if (workspace?.id !== project.id) {
+      const sameFamily = workspace && (workspace.branchRootId ?? workspace.id) === (project.branchRootId ?? project.id);
+      canvasLiveView.moveFollowToBranch(sameFamily ? project.id : undefined);
+      publishedCanvas = undefined;
+    }
     if (youTrackSession && project.role) role = project.role === "editor" ? "editor" : "viewer";
     workspace = project;
     current = undefined;
+    matrixCardView = undefined;
     ++openId;
     ++renderId;
     cancelPreviewRender($("scene"));
@@ -6262,7 +6478,10 @@ function syncWorkspaceView(project) {
 
 function workspaceSummary(project) {
   return [t("Revizyon ", "Revision ") + project.revision,
-    project.creatorName, project.teamVisible === false ? t("Ekip görünümü kapalı", "Team View off") : null].filter(Boolean).join(" · ");
+    project.creatorName,
+    project.sourceWorkspaceId ? t("Oluşturulduğu dal ", "Created from ") +
+      (project.sourceWorkspaceName || project.sourceWorkspaceId) + " · R" + project.sourceRevision : null,
+    project.teamVisible === false ? t("Ekip görünümü kapalı", "Team View off") : null].filter(Boolean).join(" · ");
 }
 
 async function showWorkspaceBranches() {
@@ -6273,41 +6492,106 @@ async function showWorkspaceBranches() {
     if (workspace !== owner) return;
     const byId = new Map(workspaces.map((item) => [item.id, item]));
     const family = (project) => {
+      if (project.branchRootId) return project.branchRootId;
       while (byId.has(project.sourceWorkspaceId)) project = byId.get(project.sourceWorkspaceId);
       return project.id;
     };
     const root = family(owner);
-    const list = element("div", "property-stack");
-    for (const branch of workspaces.filter((project) => family(project) === root)) {
-      const item = button([branch.name, workspaceSummary(branch)].join(" · "), () => {
+    const branches = workspaces.filter((project) => family(project) === root);
+    const list = element("div", "workspace-branch-list");
+    for (const branch of branches) {
+      const row = element("div", "workspace-branch-row");
+      row.dataset.branchId = branch.id;
+      const item = button(branch.name, () => {
         if (workspace !== owner || branch.id === owner.id) return;
         $("dialog").close();
         void openWorkspace(branch, current?.path);
       }, "folder", "quiet");
+      item.append(element("small", "muted", workspaceSummary(branch)));
       item.disabled = branch.id === owner.id;
-      list.append(item);
+      if (branch.id === owner.id) item.setAttribute("aria-current", "true");
+      row.append(item);
+      if (role !== "viewer" && branch.canDeleteBranch) {
+        const remove = button(t("Dalı sil", "Delete branch"), () => {
+          if (workspace !== owner) return;
+          const feedback = element("p", "muted");
+          feedback.setAttribute("role", "status");
+          const confirm = button(t("Dalı sil", "Delete branch"), async () => {
+            if (workspace !== owner || confirm.disabled || busy || opening) return;
+            if (branch.id === owner.id && hasOpenDrafts()) {
+              feedback.textContent = t("Bu dalda açık taslaklar var. Önce değişiklikleri kaydedin veya taslakları kapatın.",
+                "This branch has open drafts. Save the changes or close the drafts first.");
+              return;
+            }
+            confirm.disabled = true;
+            try {
+              await json("/api/workspaces/" + encodeURIComponent(branch.id), {}, "DELETE");
+              if (workspace !== owner) return;
+              if (branch.id === owner.id) {
+                const fallback = byId.get(root) ?? branches.find((project) => project.id !== branch.id);
+                $("dialog").close();
+                if (fallback) await openWorkspace(fallback, current?.path);
+                else $("projects").click();
+              } else await showWorkspaceBranches();
+            } catch (error) { feedback.textContent = error.message; }
+            finally { confirm.disabled = false; }
+          }, "delete", "secondary");
+          confirm.dataset.branchConfirmDelete = branch.id;
+          const cancel = button(t("Vazgeç", "Cancel"), showWorkspaceBranches, undefined, "quiet");
+          const actions = element("div", "dialog-actions");
+          actions.append(cancel, confirm);
+          dialog(t("Dalı sil", "Delete branch"), [
+            element("p", "", t(`“${branch.name}” dalını silmek istediğinize emin misiniz?`,
+              `Delete the “${branch.name}” branch?`)),
+            element("p", "muted", t("Bu daldan oluşturulan diğer dallar kullanılmaya devam eder.",
+              "Other branches created from this branch remain available.")), feedback, actions,
+          ]);
+        }, "delete", "quiet");
+        remove.dataset.branchDelete = branch.id;
+        row.append(remove);
+      }
+      list.append(row);
     }
     const content = [list];
     if (role !== "viewer") {
-      const revision = historicalRevision ?? owner.revision;
-      const form = element("form", "property-stack");
+      const form = element("form", "workspace-branch-create");
+      const source = options(branches.map((project) => [project.id, project.name]), owner.id, t("Kaynak dal", "Source branch"));
+      source.id = "workspace-branch-source";
       const name = element("input");
+      name.id = "workspace-branch-name";
       name.required = true;
       name.maxLength = 120;
-      const create = element("button", "button primary", t(`R${revision} kopyasını oluştur`, `Create copy of R${revision}`));
+      name.placeholder = t("Örn. Envanter düzenlemesi", "e.g. Inventory revision");
+      const create = element("button", "button primary", t("Yeni dal oluştur", "Create branch"));
+      create.id = "workspace-branch-create";
       create.type = "submit";
+      const description = element("p", "muted");
+      const sourceRevision = () => source.value === owner.id ? historicalRevision ?? owner.revision : byId.get(source.value)?.revision;
+      const describeSource = () => {
+        const project = byId.get(source.value);
+        description.textContent = t(`“${project.name}” dalının kaydedilmiş R${sourceRevision()} sürümünden oluşturulur.`,
+          `Created from the saved R${sourceRevision()} revision of “${project.name}”.`);
+      };
+      source.addEventListener("change", describeSource);
+      describeSource();
       const feedback = element("p", "muted");
       feedback.setAttribute("role", "status");
-      form.append(field(t("Dal adı", "Branch name"), name), create, feedback);
+      form.append(element("h3", "", t("Yeni çalışma dalı", "New workspace branch")),
+        field(t("Kaynak dal", "Source branch"), source), description, field(t("Yeni dalın adı", "New branch name"), name), create, feedback);
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
-        if (workspace !== owner || create.disabled || !name.value.trim()) return;
+        if (workspace !== owner || create.disabled || busy || opening || !name.value.trim() || !byId.has(source.value)) return;
         create.disabled = true;
+        source.disabled = true;
         try {
-          await json(apiPath("/copy"), { name: name.value.trim(), revision });
-          if (workspace === owner && form.isConnected) await showWorkspaceBranches();
+          const created = await json("/api/workspaces/" + encodeURIComponent(source.value) + "/copy",
+            { name: name.value.trim(), revision: sourceRevision() });
+          if (workspace === owner && form.isConnected) {
+            await showWorkspaceBranches();
+            status(t(`“${created.name}” dalı oluşturuldu.`, `Created branch “${created.name}”.`));
+          }
         } catch (error) { feedback.textContent = error.message; }
-        finally { create.disabled = false; }
+        finally { create.disabled = source.disabled = false; }
       });
       content.push(form);
     }
@@ -6323,6 +6607,30 @@ function rememberYouTrackSession(session) {
   address.searchParams.delete("role");
   address.searchParams.delete("user");
   if (address.href !== location.href) history.replaceState(history.state, "", address);
+}
+
+function repaintYouTrackPermissions() {
+  showWorkspaceControls();
+  renderTree();
+  renderStates();
+  renderInspector();
+  updateActions();
+}
+
+function syncYouTrackRole(nextRole) {
+  if (!youTrackSession || nextRole === role || (nextRole !== "viewer" && nextRole !== "editor")) return;
+  if (nextRole === "viewer") {
+    finishNumberEdit(true);
+    finishDrag(undefined, true);
+    resetLiveInteractions();
+  }
+  role = workspace.role = nextRole;
+  youTrackGeneration++;
+  canvasPresence.refresh({ roleChanged: true });
+  repaintYouTrackPermissions();
+  if (role === "editor") queueLiveCanvas();
+  status(role === "viewer" ? t("YouTrack düzenleme yetkisi kaldırıldı.", "YouTrack edit access was removed.")
+    : t("YouTrack düzenleme yetkisi etkin.", "YouTrack edit access is active."));
 }
 
 const workspacesUrl = (id) => "/api/workspaces" + (id ? "?" + new URLSearchParams({ workspace: id }) : "");
@@ -6369,12 +6677,7 @@ async function reconnectYouTrack() {
     }
     workspace.role = role;
     syncWorkspaceView(project);
-    if (role !== previousRole) {
-      showWorkspaceControls();
-      renderTree();
-      renderStates();
-      renderInspector();
-    }
+    if (role !== previousRole) repaintYouTrackPermissions();
     canvasPresence.refresh();
     canvasLiveView.restoreFollow(followTarget);
     queueLiveCanvas();
@@ -7336,7 +7639,7 @@ async function projectResize(state, geometry, paint = false) {
   const component = { ...owner, root: matrixPreviewRoot(draft.root, matrixInstance) };
   // Measure the resized pivot and relations before aligning the stationary handle.
   const projected = await renderPreview({
-    mount: state.measure, measureFrom: $("scene"), component, catalog, assetUrl,
+    mount: state.measure, measureFrom: $("scene"), component, catalog, ...previewAssets(catalog, owner.revision),
     loadComponent: previewComponentLoader(owner.revision), onSelect: () => {}, options: state.layout,
   });
   return alignResize(state, draft, projected, locked);
@@ -7448,7 +7751,7 @@ function startDrag(event) {
   if (!art?.contains(event.target)) return;
   const root = effectiveRoot();
   const scope = buildCanvasGroups(root, groupScope);
-  let group = canvasGroupLayer(art, event.target.closest?.("[data-fairy-key]"), scope);
+  let group = canvasGroupLayer(art, editCanvasHit(event).closest?.("[data-fairy-key]"), scope);
   if (activeKey !== "0" && !selectedKeys.has(group?.dataset.fairyKey)) {
     group = canvasLayersAt(event, art, scope).find((layer) => selectedKeys.has(layer.dataset.fairyKey)) ?? group;
   }
@@ -7520,10 +7823,17 @@ function nudgeCanvas(event, offset) {
   });
 }
 
+function hasDragMotion(state, event) {
+  return state.moved || state.pendingMove != null || Math.hypot(event.clientX - state.client[0], event.clientY - state.client[1]) >= 4;
+}
+
 function moveDrag(event) {
-  if (drag?.id !== event.pointerId || !drag.resize && !drag.group.isConnected) return;
-  if (!drag.moved && !drag.pendingMove && Math.hypot(event.clientX - drag.client[0], event.clientY - drag.client[1]) < 4) return;
+  if (drag?.id !== event.pointerId || !drag.resize && !drag.group.isConnected || !hasDragMotion(drag, event)) return;
   const state = drag;
+  if (!state.resize && !state.moved && !state.pendingMove) {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    skipCanvasClick = true;
+  }
   state.pendingMove = event;
   if (state.moveFrame) return;
   state.moveFrame = requestAnimationFrame(() => {
@@ -7558,7 +7868,6 @@ function applyDragMove(state, finishing = false) {
     state.moved = true;
     skipCanvasClick = true;
     paintResizeHandles();
-    if (!finishing) $("canvas-viewport").setPointerCapture(event.pointerId);
     state.guideLayer = document.createElementNS(state.group.namespaceURI, "g");
     state.guideLayer.setAttribute("class", "fairy-alignment-guides");
     state.guideLayer.setAttribute("aria-hidden", "true");
@@ -7625,7 +7934,7 @@ async function commitMove(state) {
           const edits = changesFor(deltas);
           const component = { ...owner, root: matrixPreviewRoot(edits.length ? effectiveRoot(false, edits) : root, matrixInstance) };
           const projected = await renderPreview({
-            mount, measureFrom: $("scene"), component, catalog, assetUrl, options, onSelect: () => {},
+            mount, measureFrom: $("scene"), component, catalog, ...previewAssets(catalog, owner.revision), options, onSelect: () => {},
             loadComponent: previewComponentLoader(owner.revision),
           });
           if (!valid()) return null;
@@ -7671,13 +7980,16 @@ function finishDrag(event, cancel = false, redraw = true) {
   if (!drag || event && drag.id !== event.pointerId) return;
   const state = drag;
   if (state.moveFrame) cancelAnimationFrame(state.moveFrame);
-  if (!cancel && state.pendingMove) applyDragMove(state, true);
+  if (!cancel) {
+    if (event?.type === "pointerup" && hasDragMotion(state, event)) state.pendingMove = event;
+    if (state.pendingMove) applyDragMove(state, true);
+  }
   drag = null;
+  const viewport = $("canvas-viewport");
+  if (cancel && viewport.hasPointerCapture(state.id)) viewport.releasePointerCapture(state.id);
   if (state.resize) {
     cancelAnimationFrame(state.frame);
-    const viewport = $("canvas-viewport");
     viewport.classList.remove("is-resizing-object");
-    if (cancel && viewport.hasPointerCapture(state.id)) viewport.releasePointerCapture(state.id);
     paintResizeHandles();
     if (state.moved && !cancel && resizeIsCurrent(state)) void commitResize(state);
     else if (state.owner === current && (state.painted || state.running)) {
@@ -7689,8 +8001,6 @@ function finishDrag(event, cancel = false, redraw = true) {
   state.guideLayer?.remove();
   if (!state.moved) return;
   if (cancel) {
-    const viewport = $("canvas-viewport");
-    if (viewport.hasPointerCapture(state.id)) viewport.releasePointerCapture(state.id);
     restoreMovedLayers(state);
     shareGesture(null);
     return;
@@ -8032,8 +8342,13 @@ async function openControllerPanel(key, proposedName) {
 
 function renderStates(root = current && effectiveRoot()) {
   const strip = $("states-strip");
-  strip.hidden = !root;
-  if (!root) { statesSignature = undefined; strip.replaceChildren(); return; }
+  const hidden = !root;
+  if (strip.hidden !== hidden) strip.hidden = hidden;
+  if (!root) {
+    statesSignature = undefined;
+    if (strip.children.length) strip.replaceChildren();
+    return;
+  }
   const rendered = new Map(previewResult?.controllers.map((controller) => [controller.name, controller]));
   const canEdit = editable() && isCanvasEdit();
   const controls = root.children.filter((node) => node.tag === "controller").map((node) => {
@@ -8130,10 +8445,10 @@ function showStrip(kind, { refresh = false, transitionName, viewCenter, reuseArt
     const redraw = () => drawPreview({ viewCenter: preserveCanvasZoom() });
     const mode = options([["device", t("Cihazın güvenli alanı", "Device safe area")], ["off", t("Tam çerçeve", "Full frame")], ["manual", t("Özel kenar payı", "Custom insets")]], safeArea.mode, t("Güvenli alan kaynağı", "Safe area source"));
     const device = $("device").value;
-    const supported = catalog.deviceProfiles?.find(({ name }) => name === device)?.orientations?.map(({ orientation }) => orientation) ?? [];
+    const profile = previewDeviceProfile(device, catalog.deviceProfiles);
+    const supported = profile?.orientations?.map(({ orientation }) => orientation) ?? [];
     const requested = Number(safeArea.orientation);
-    const shownOrientation = requested && supported.length && !supported.includes(requested)
-      ? supported.find((value) => (value >= 3) === (requested >= 3)) ?? "" : safeArea.orientation;
+    const shownOrientation = requested ? previewProfileOrientation(profile, requested)?.orientation ?? requested : "";
     const orientation = options([["", t("Cihaz yönü", "Device orientation")], ["3", t("Yatay sol", "Landscape left")], ["4", t("Yatay sağ", "Landscape right")], ["1", t("Dikey", "Portrait")], ["2", t("Ters dikey", "Portrait upside down")]], String(shownOrientation), t("Cihaz yönü", "Device orientation"));
     orientation.disabled = !device;
     for (const item of orientation.options) if (item.value && supported.length) item.disabled = !supported.includes(Number(item.value));
@@ -8168,8 +8483,7 @@ function showStrip(kind, { refresh = false, transitionName, viewCenter, reuseArt
     });
     show.addEventListener("change", () => {
       safeArea.show = show.checked;
-      const viewCenter = preserveCanvasZoom();
-      if (!refreshSafeAreaPreview(viewCenter)) drawPreview({ viewCenter });
+      updateCanvasSafeAreaGuide();
     });
     strip.append(mode, orientation, overlay, bounds, measure);
     strip.hidden = false;
@@ -8223,7 +8537,7 @@ async function viewRevision(revision = null) {
   finally { setBusy(false); }
 }
 
-async function showSettings() {
+async function showSettings(initial) {
   if (!workspace || busy || opening) return;
   const defaultSpace = nativeColorSpace === "linear" ? "Linear" : "Gamma";
   const colorSpace = options([["", t("Otomatik", "Automatic") + " · " + defaultSpace], ["gamma", "Gamma"], ["linear", "Linear"]], previewColorSpace ?? "");
@@ -8234,8 +8548,9 @@ async function showSettings() {
   });
   const previewField = field(t("Önizleme renk uzayı", "Preview color space"), colorSpace);
   const settings = Object.keys(catalog.settings || {}).filter((name) => catalog.settings[name] && /^[-\w]+$/.test(name));
+  if (initial === "Common" && !settings.includes(initial)) settings.unshift(initial);
   if (!settings.length) { dialog(t("Proje ayarları", "Project settings"), [previewField]); return; }
-  const select = options(settings.map((name) => [name, name + ".json"]), settings[0], t("Ayar dosyası", "Settings file"));
+  const select = options(settings.map((name) => [name, name + ".json"]), settings.includes(initial) ? initial : settings[0], t("Ayar dosyası", "Settings file"));
   const code = element("textarea", "code-input");
   code.spellcheck = false;
   code.setAttribute("aria-label", t("Ayar dosyası içeriği", "Settings file contents"));
@@ -8244,17 +8559,34 @@ async function showSettings() {
   const fontField = field(t("Proje yazı tipi", "Project font"), font);
   const fontChoices = [["", t("Arial · Sistem", "Arial · System")], ...catalog.resources.filter(({ kind, branch }) => kind === "font" && !branch)
     .map((resource) => [nativeUrl(resource), resource.name + " · " + resource.packageName])];
+  const bars = [["", t("Yok", "None")], ...scrollBarResources("")];
+  const scrollFields = [
+    ["defaultDisplay", t("Varsayılan çubuk görünürlüğü", "Default bar visibility"), fieldChoices({ tag: "list" }, "scrollBar").slice(1), "visible"],
+    ["vertical", t("Varsayılan dikey çubuk", "Default vertical bar"), bars, ""],
+    ["horizontal", t("Varsayılan yatay çubuk", "Default horizontal bar"), bars, ""],
+  ].map(([key, label, choices, fallback]) => {
+    const control = options([], "", label);
+    control.addEventListener("change", () => {
+      if (control.disabled) return;
+      const settings = JSON.parse(code.value);
+      settings.scrollBars = { ...settings.scrollBars, [key]: control.value };
+      code.value = JSON.stringify(settings, null, 2) + "\n";
+      syncFields();
+    });
+    return { key, choices, fallback, control, row: field(label, control) };
+  });
+  const scrollSection = section(t("Kaydırma çubukları", "Scroll bars"), scrollFields.map(({ row }) => row));
   const errorText = element("p", "error");
   let path, hash, revision, original = "";
   let requestId = 0;
 
-  function syncFont() {
-    fontField.hidden = select.value !== "Common";
+  function syncFields() {
+    fontField.hidden = scrollSection.hidden = select.value !== "Common";
     if (fontField.hidden) return;
     let settings;
     try { settings = JSON.parse(code.value); } catch {}
     const valid = settings && typeof settings === "object" && !Array.isArray(settings);
-    font.disabled = !valid || !hash || !editable();
+    font.disabled = !valid || hash === undefined || !editable();
     const value = valid && typeof settings.font === "string" ? settings.font : "";
     const resource = resourceFromUrl(value, "");
     const key = resource?.kind === "font" ? nativeUrl(resource) : value === "Arial" ? "" : value;
@@ -8263,6 +8595,16 @@ async function showSettings() {
     ];
     font.replaceChildren(...options(choices).children);
     font.value = key;
+    const scrollBars = valid && settings.scrollBars;
+    const validBars = valid && (scrollBars == null || typeof scrollBars === "object" && !Array.isArray(scrollBars));
+    for (const { key, choices, fallback, control } of scrollFields) {
+      const raw = scrollBars?.[key];
+      const value = typeof raw === "string" ? raw || fallback : fallback;
+      const selected = key === "defaultDisplay" ? value : nativeUrl(resourceFromUrl(value, "")) || value;
+      control.replaceChildren(...options(sourceChoices(choices, selected)).children);
+      control.value = selected;
+      control.disabled = !validBars || hash === undefined || !editable();
+    }
   }
   font.addEventListener("change", () => {
     if (font.disabled) return;
@@ -8270,9 +8612,9 @@ async function showSettings() {
     if (font.value) settings.font = font.value;
     else delete settings.font;
     code.value = JSON.stringify(settings, null, 2) + "\n";
-    syncFont();
+    syncFields();
   });
-  code.addEventListener("input", syncFont);
+  code.addEventListener("input", syncFields);
   const commit = button(t("Ayarları kaydet", "Save settings"), async () => {
     try {
       const parsed = JSON.parse(code.value);
@@ -8288,26 +8630,29 @@ async function showSettings() {
     code.readOnly = true;
     const nextRevision = historicalRevision ?? workspace.revision;
     const nextPath = "settings/" + select.value + ".json";
-    syncFont();
+    syncFields();
     try {
-      const response = await api(apiPath("/file", { path: nextPath, rev: nextRevision }));
-      const content = await response.text();
+      const response = await api(apiPath("/file", { path: nextPath, rev: nextRevision })).catch((error) => {
+        if (error.status === 404 && nextPath === "settings/Common.json") return null;
+        throw error;
+      });
+      const content = response ? await response.text() : '{\n  "fileName": "Common"\n}\n';
       if (request !== requestId) return;
       revision = nextRevision;
       path = nextPath;
-      hash = response.headers.get("ETag")?.replaceAll('"', "");
+      hash = response ? response.headers.get("ETag")?.replaceAll('"', "") : null;
       code.value = original = content;
       code.readOnly = !editable();
-      commit.disabled = !hash;
+      commit.disabled = hash === undefined || !editable();
       errorText.textContent = "";
-      syncFont();
+      syncFields();
     } catch (error) { if (request === requestId) errorText.textContent = error.message; }
   };
   select.addEventListener("change", read);
   select.addEventListener("pointerdown", (event) => {
     if (code.value !== original && !window.confirm(t("Bu dosyada kaydedilmemiş değişiklik var. Başka bir ayar dosyasına geçilsin mi?", "This file has unsaved changes. Switch to another settings file?"))) event.preventDefault();
   });
-  dialog(t("FairyGUI proje ayarları", "FairyGUI project settings"), [previewField, select, fontField, code, errorText, commit]);
+  dialog(t("FairyGUI proje ayarları", "FairyGUI project settings"), [previewField, select, fontField, scrollSection, code, errorText, commit]);
   await read();
 }
 
@@ -8388,19 +8733,30 @@ $("workspace-branches").addEventListener("click", showWorkspaceBranches);
 $("workspace-view").addEventListener("click", async () => {
   const owner = workspace;
   const control = $("workspace-view");
-  if (!owner?.canManageView || control.disabled) return;
+  if (!owner?.canManageView || control.disabled || teamViewWriting()) return;
+  const generation = youTrackGeneration;
+  const write = teamViewWrite = { owner, generation };
+  teamStatusRead?.controller.abort();
   control.disabled = true;
   try {
     const project = await json(apiPath("/view"), { teamVisible: owner.teamVisible === false });
-    if (workspace === owner) syncWorkspaceView(project);
-  } catch (error) { if (workspace === owner) status(error.message, true); }
-  finally { updateActions(); }
+    if (workspace === owner && youTrackGeneration === generation) {
+      syncWorkspaceView(project);
+      syncYouTrackRole(project.role);
+    }
+  } catch (error) { if (workspace === owner && youTrackGeneration === generation) status(error.message, true); }
+  finally {
+    if (teamViewWrite === write) teamViewWrite = undefined;
+    updateActions();
+  }
 });
 $("projects").addEventListener("click", () => {
   if (!permitLeave()) return;
   stopPlay();
   pauseTimeline({ clearPreview: true, reset: true });
   workspace = undefined; current = undefined; clearDraft(); openComponents.clear(); ++openId; ++renderId;
+  publishedCanvas = undefined;
+  matrixCardView = undefined;
   cancelPreviewRender($("scene"));
   updateWorkspaceLinks();
   renderComponentTabs();
@@ -8451,7 +8807,7 @@ $("device").addEventListener("change", () => {
 });
 $("device-prev").addEventListener("click", () => stepDevice(-1));
 $("device-next").addEventListener("click", () => stepDevice(1));
-$("branch").addEventListener("change", () => { updateWorkspaceLinks(); renderLibrary(); drawPreview(); });
+$("branch").addEventListener("change", () => { updateWorkspaceLinks(); renderLibrary(); renderTree(); renderInspector(); drawPreview(); });
 $("save").addEventListener("click", save);
 $("settings").addEventListener("click", showSettings);
 $("versions").addEventListener("click", showHistory);
@@ -8508,9 +8864,9 @@ $("canvas-viewport").addEventListener("click", (event) => {
     if (canvasTool !== "select" || !art?.contains(event.target)) return;
     const groups = buildCanvasGroups(canvasGroupRoot(), groupScope);
     if (!event.altKey) {
-      const top = event.target.closest("[data-fairy-key]");
-      if (event.detail === 1 && !event.shiftKey && activeKey !== "0" && selectedKeys.size === 1 &&
-          top && groups.pick(top.dataset.fairyKey)?.key !== activeKey) {
+      if (event.detail !== 1 || event.shiftKey || activeKey === "0" || selectedKeys.size !== 1) return;
+      const top = editCanvasHit(event).closest("[data-fairy-key]");
+      if (top && groups.pick(top.dataset.fairyKey)?.key !== activeKey) {
         const selected = canvasLayersAt(event, art, groups).find((layer) => layer.dataset.fairyKey === activeKey);
         if (selected) doubleClickSelection = { top, selected };
       }
@@ -8543,7 +8899,7 @@ $("canvas-viewport").addEventListener("dblclick", (event) => {
       event.target.closest(".canvas-note-marker, [data-fairy-resize-handle], .fairy-live-stage")) return;
   const root = canvasGroupRoot();
   const groups = buildCanvasGroups(root, groupScope);
-  const top = event.target.closest("[data-fairy-key]");
+  const top = editCanvasHit(event).closest("[data-fairy-key]");
   if (polygonEdit || top && openPolygonEditor(findNode(root, top.dataset.fairyKey))) {
     if (polygonEdit && !top && !event.target.closest("[data-polygon-vertex]")) closePolygonEditor();
     event.preventDefault();
@@ -8739,33 +9095,48 @@ $("alignment-guides").addEventListener("click", (event) => {
   const control = event.currentTarget;
   control.setAttribute("aria-pressed", control.getAttribute("aria-pressed") !== "true");
 });
-for (const [type, action] of [["pointerdown", startDrag], ["pointermove", moveDrag], ["pointerup", finishDrag], ["pointercancel", (event) => finishDrag(event, true)], ["lostpointercapture", (event) => finishDrag(event, true)]]) {
+for (const [type, action] of [["pointerdown", startDrag], ["pointermove", moveDrag], ["pointerup", finishDrag]]) {
   $("canvas-viewport").addEventListener(type, action);
 }
+for (const type of ["pointercancel", "lostpointercapture"]) {
+  $("canvas-viewport").addEventListener(type, (event) => {
+    // Transfer from an SVG child to the viewport also fires lostpointercapture.
+    if (type === "lostpointercapture" && event.target !== event.currentTarget) return;
+    if (relationTargetPick && relationTargetPick.pointerId === event.pointerId) relationTargetPick.pointerId = undefined;
+    finishPolygonDrag(event, true);
+    finishDrag(event, true);
+  }, true);
+}
 $("canvas-viewport").addEventListener("pointerdown", (event) => {
-  if (!relationTargetPick || handToolActive() || event.button !== 0) return;
+  if (!relationTargetPick || handToolActive() || event.button !== 0 || event.isPrimary === false) return;
   skipCanvasClick = true;
+  event.stopImmediatePropagation();
   const art = $("scene").querySelector(":scope > svg");
   // A redraw can replace the pressed SVG node before the browser dispatches click.
-  if (art?.contains(event.target)) event.currentTarget.setPointerCapture(event.pointerId);
-  event.stopImmediatePropagation();
+  if (!art?.contains(event.target) || relationTargetPick.pointerId !== undefined) return;
+  event.currentTarget.setPointerCapture(event.pointerId);
+  relationTargetPick.pointerId = event.pointerId;
 }, true);
 $("canvas-viewport").addEventListener("pointerup", (event) => {
-  if (!relationTargetPick || event.button !== 0 || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+  const picking = relationTargetPick;
+  if (picking?.pointerId === undefined || picking.pointerId !== event.pointerId || event.button !== 0 ||
+      !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+  picking.pointerId = undefined;
   event.stopImmediatePropagation();
+  if (handToolActive()) return;
   const art = $("scene").querySelector(":scope > svg");
   const hits = document.elementsFromPoint(event.clientX, event.clientY);
   if (!art || !hits.some((hit) => art.contains(hit))) return;
-  const keys = canvasLayersAt(event, art, undefined, hits).filter((layer) => !layer.hasAttribute("data-fairy-alpha-zero"))
-    .map((layer) => layer.dataset.fairyKey);
+  const layers = canvasLayersAt(event, art, undefined, hits).filter((layer) => !layer.hasAttribute("data-fairy-alpha-zero"));
+  // Follow Edit's hit priority and keep decorations available with Alt or in the hierarchy.
+  if (!event.altKey) layers.sort((left, right) =>
+    Number(left.hasAttribute("data-fairy-untouchable")) - Number(right.hasAttribute("data-fairy-untouchable")));
+  const keys = layers.map((layer) => layer.dataset.fairyKey);
   pickRelationTarget(keys.length ? keys : ["0"]);
 }, true);
 $("canvas-viewport").addEventListener("pointerdown", startPolygonDrag, true);
 $("canvas-viewport").addEventListener("pointermove", movePolygonDrag, true);
 $("canvas-viewport").addEventListener("pointerup", finishPolygonDrag, true);
-for (const event of ["pointercancel", "lostpointercapture"]) {
-  $("canvas-viewport").addEventListener(event, (pointer) => finishPolygonDrag(pointer, true), true);
-}
 $("canvas-viewport").addEventListener("contextmenu", polygonContextMenu, true);
 $("canvas-viewport").addEventListener("click", (event) => {
   if (polygonEdit && !placementTool && !handToolActive() && !event.target.closest(".canvas-note-marker")) {
@@ -8898,6 +9269,8 @@ window.addEventListener("atolye:open-component", (event) => {
   if (!workspace || request?.workspace !== workspace.id || request.revision !== historicalRevision || busy || opening ||
       youTrackProblem || youTrackSession && request.subject !== youTrackSubject) return;
   const { path, matrixView } = request;
+  if (matrixView && request.sourceRevision !== undefined && (!Number.isSafeInteger(request.sourceRevision) ||
+      request.sourceRevision !== (path === current?.path ? current.revision : historicalRevision ?? workspace.revision))) return;
   if (path && !catalog.resources.some((resource) => resource.kind === "component" && resource.path === path)) return;
   event.preventDefault();
   if (path && path !== current?.path) void openComponent(path, { matrixView });
@@ -8975,22 +9348,34 @@ async function refreshTeamRevision(revision) {
   } finally { refreshingTeamRevision = false; }
 }
 
-window.setInterval(async () => {
-  if (!canRefreshTeam()) return;
-  const id = workspace.id;
+async function refreshTeamStatus() {
+  if (!canRefreshTeam() || teamViewWriting()) return;
+  const owner = workspace, generation = youTrackGeneration;
+  if (teamStatusRead?.owner === owner && teamStatusRead.generation === generation && !teamStatusRead.controller.signal.aborted) return;
+  teamStatusRead?.controller.abort();
+  const controller = new AbortController();
+  const request = teamStatusRead = { owner, generation, controller };
+  const current = () => teamStatusRead === request && workspace === owner && youTrackGeneration === generation &&
+    !youTrackProblem && !controller.signal.aborted && !document.hidden;
   if (!document.querySelector("dialog[open]")) {
     void canvasNotes.refresh();
     if (canvasLiveView.followedCanvas()) void canvasLiveView.refreshNotes();
   }
   try {
-    const { workspaces } = await json(workspacesUrl(id));
-    if (workspace?.id === id) {
-      const project = workspaces.find((item) => item.id === id);
-      syncWorkspaceView(project);
-      void refreshTeamRevision(project?.revision);
-    }
-  } catch { if (!youTrackProblem && workspace?.id === id) status(t("Ortak servis şu anda yanıt vermiyor.", "The shared service is not responding."), true); }
-}, 4500);
+    const response = await api(apiPath("/view"), { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
+    const project = await response.json();
+    if (!current() || project?.id !== owner.id) return;
+    syncWorkspaceView(project);
+    syncYouTrackRole(project.role);
+    void refreshTeamRevision(project.revision);
+  } catch {
+    if (current()) status(t("Ortak servis şu anda yanıt vermiyor.", "The shared service is not responding."), true);
+  } finally {
+    if (teamStatusRead === request) teamStatusRead = undefined;
+  }
+}
+
+window.setInterval(refreshTeamStatus, 4500);
 
 $("youtrack-reconnect").addEventListener("click", reconnectYouTrack);
 window.addEventListener("focus", reconnectYouTrack);

@@ -106,9 +106,19 @@ test("image-resource HTTP commits SVG dimensions without changing source bytes o
   };
   const files = Object.entries(contents).map(([path, bytes]) => ({ path, ...store.put(Buffer.from(bytes)) }));
   const workspace = store.create({ entry: "Vector.fairy", name: "Vector", author: "Test", files });
+  const rasterHash = files.find(({ path }) => path === raster).hash;
+  const blobPath = store.blobPath;
+  let rasterReads = 0;
+  store.blobPath = (hash, size) => {
+    if (hash === rasterHash) rasterReads++;
+    return blobPath(hash, size);
+  };
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   const base = `http://127.0.0.1:${server.address().port}/api/workspaces/${workspace.id}`;
   const endpoint = path => base + "/image-resource?path=" + encodeURIComponent(path);
+  const catalog = await (await fetch(base + "/catalog")).json();
+  assert.deepEqual(catalog.resources.find(({ path }) => path === raster).pixelSize, [3, 5]);
+  assert.equal(rasterReads, 1);
   const before = await (await fetch(endpoint(vector))).json();
   const rasterBefore = await (await fetch(endpoint(raster))).json();
   assert.deepEqual([before.file.width, before.file.height], [120, 60]);
@@ -142,6 +152,7 @@ test("image-resource HTTP commits SVG dimensions without changing source bytes o
   const rasterAfter = await (await fetch(endpoint(raster))).json();
   assert.deepEqual(rasterAfter.file, { ...rasterBefore.file });
   assert.deepEqual(rasterAfter.attrs, rasterBefore.attrs);
+  assert.equal(rasterReads, 1, "reopening unchanged PNG settings reuses the catalog measurements");
   const exported = await fetch(base + "/export?rev=" + saved.revision);
   assert.equal(exported.status, 200);
   const archive = Buffer.from(await exported.arrayBuffer());
@@ -295,4 +306,91 @@ test("opaque PNG rejects malformed or oversized inputs, including excess decompr
     png(1, 1, 8, 3, Buffer.from([0, 0])),
     png(1, 1, 4, 6, Buffer.from([0, 1, 2])),
   ]) assert.equal(await opaquePng(invalid), null);
+});
+
+test("image aliases edit their own metadata and protect every active Slice on shared-source replacement", () => {
+  const registry = "assets/Test/package.xml", path = "assets/Test/Icon.png";
+  const xml = '<packageDescription><resources>' +
+    '<image id="first" name="Icon.png" scale="9grid" scale9grid="3,1,7,5" width="12" future="keep"/>' +
+    '<image id="second" name="Icon.png" scale="9grid" scale9grid="2,1,2,3" smoothing="false" height="8"/>' +
+    '</resources></packageDescription>';
+  const read = (text, id) => readImageResource(text, registry, path, undefined, id);
+  assert.throws(() => read(xml), /benzersiz/);
+  assert.throws(() => read(xml, "missing"), /benzersiz/);
+  const second = read(xml, "second");
+  assert.equal(updateImageResource(xml, second, second.settings, [12, 8]), xml);
+  const changed = updateImageResource(xml, second, { ...second.settings, smoothing: true, gridTile: 17 }, [12, 8]);
+  assert.deepEqual(read(changed, "first").attrs, read(xml, "first").attrs);
+  assert.equal(read(changed, "second").settings.smoothing, true);
+  assert.equal(read(changed, "second").settings.gridTile, 17);
+  assert.throws(() => updateImageResource(xml, second, second.settings, [5, 4], { replacing: true }),
+    /first.*dilim alanını kapsamıyor/);
+  const grown = updateImageResource(xml, second, second.settings, [16, 10], { replacing: true });
+  assert.deepEqual(read(grown, "first").attrs, read(xml, "first").attrs);
+  assert.equal(read(grown, "second").attrs.height, "10");
+});
+
+test("image-resource HTTP scopes duplicate file paths by resource ID through retries and export", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "fairy-image-aliases-"));
+  const store = openFairyStore(directory, { inMemory: true });
+  const server = createServer({ store });
+  t.after(async () => {
+    server.closeAllConnections();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    assert.equal(dirname(resolve(directory)), resolve(tmpdir()));
+    assert.ok(basename(directory).startsWith("fairy-image-aliases-"));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const registry = "assets/Test/package.xml", path = "assets/Test/Icon.png";
+  const registryText = '<packageDescription id="alias001"><resources>' +
+    '<image id="first" name="Icon.png" scale="9grid" scale9grid="3,1,7,5" exported="true"/>' +
+    '<image id="second" name="Icon.png" scale="9grid" scale9grid="2,1,2,3" smoothing="false"/>' +
+    '</resources></packageDescription>';
+  const contents = {
+    "Test.fairy": '<projectDescription id="aliases" type="Unity" version="5.0"/>',
+    [registry]: registryText,
+    [path]: png(12, 8, 8, 6, Buffer.alloc(8 * (1 + 12 * 4))),
+  };
+  const files = Object.entries(contents).map(([path, bytes]) => ({ path, ...store.put(Buffer.from(bytes)) }));
+  const workspace = store.create({ entry: "Test.fairy", name: "Test", author: "Test", files });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = `http://127.0.0.1:${server.address().port}/api/workspaces/${workspace.id}`;
+  const endpoint = id => base + "/image-resource?" + new URLSearchParams({ path, ...(id !== undefined && { resourceId: id }) });
+  assert.equal((await fetch(endpoint())).status, 422);
+  assert.equal((await fetch(endpoint("missing"))).status, 422);
+  const before = await (await fetch(endpoint("second"))).json();
+  assert.equal(before.attrs.id, "second");
+  assert.equal(before.settings.smoothing, false);
+  const post = (id, revision, mutationId, metadata, settings, bytes = Buffer.alloc(0)) =>
+    fetch(endpoint(id), { method: "POST", body: bytes, headers: {
+      "Content-Type": "application/octet-stream",
+      "x-atolye-image-edit": encodeURIComponent(JSON.stringify({ baseRevision: revision, mutationId,
+        registryHash: metadata.registry.hash, imageHash: metadata.file.hash, settings })),
+    } });
+  const settings = { ...before.settings, smoothing: true, qualityOption: "custom", quality: 91,
+    atlas: "alone", duplicatePadding: true, disableTrim: true };
+  const response = await post("second", 1, "metadata", before, settings);
+  assert.equal(response.status, 200);
+  const saved = await response.json();
+  assert.equal(saved.revision, 2);
+  assert.equal(saved.image.attrs.id, "second");
+  assert.equal(saved.image.settings.quality, 91);
+  assert.equal(saved.image.settings.atlas, "alone");
+  assert.equal((await post("second", 1, "metadata", before, settings)).status, 200);
+  assert.equal((await post("first", 1, "metadata", before, settings)).status, 409);
+  const first = await (await fetch(endpoint("first"))).json();
+  assert.deepEqual(first.attrs, readImageResource(registryText, registry, path, undefined, "first").attrs);
+  const tooSmall = png(5, 4, 8, 6, Buffer.alloc(4 * (1 + 5 * 4)));
+  const rejected = await post("second", 2, "shrink", saved.image, saved.image.settings, tooSmall);
+  assert.equal(rejected.status, 422);
+  assert.match((await rejected.json()).message, /first.*dilim alanını kapsamıyor/);
+  assert.equal(store.workspace(workspace.id).revision, 2);
+  const exported = await fetch(base + "/export?rev=2");
+  assert.equal(exported.status, 200);
+  const archive = Buffer.from(await exported.arrayBuffer());
+  const packagedXml = readZipMember(archive, registry, 4096).toString("utf8");
+  const packaged = readImageResource(packagedXml, registry, path, undefined, "second");
+  assert.deepEqual(packaged.attrs, saved.image.attrs);
+  assert.deepEqual(readImageResource(packagedXml, registry, path, undefined, "first").attrs, first.attrs);
 });

@@ -484,6 +484,7 @@ test('YouTrack login and write access are scoped to the verified workspace', asy
   const layouts = [['root', [['0:0:0', [-533.932, 167, 1947.24, 57]], ['0', [0, 0, 650, 459]]]]];
   const safeLayouts = [['root', [['0:0:0', [62, 25, 14, 61]]]]];
   const loaderSizes = [['root', [['0:0:2', [130, 81]]]]];
+  const fontSizes = [['root', [['0:0:1', 29]]], ['root/0:0:4', [['0:0:0', 2147483647]]]];
   const scroll = [['root/0:0:0', [-23.5, 84.25]], ['root:component', [12, -7]]];
   const textKey = JSON.stringify(['root', 'assets/Example/Page.xml', 'text', 'caption']);
   const textAlpha = [[textKey, true]];
@@ -492,7 +493,7 @@ test('YouTrack login and write access are scoped to the verified workspace', asy
     children: [
       { tag: 'graph', key: '0:0:0', attrs: { id: 'badge' }, children: [] },
       { tag: 'text', key: '0:0:1', attrs: { id: 'caption', text: 'FairyGUI caption\n'.repeat(300) }, children: [] },
-    ] }] }, editing: true, selection: [], options: { colorSpace: 'linear', observation: { scroll, positions, layouts, safeLayouts, loaderSizes, textAlpha, buttonProperties } } };
+    ] }] }, editing: true, selection: [], options: { colorSpace: 'linear', observation: { scroll, positions, layouts, safeLayouts, loaderSizes, fontSizes, textAlpha, buttonProperties } } };
   const publication = { session: randomUUID(), sequence: 1, point: null, live: { version: 1, dirty: false, scene, gesture: null } };
   const publishCompressed = (Cookie, rawBody) => send(server, presencePath, { rawBody, headers: { Cookie, 'Content-Encoding': 'gzip' } });
   const compressed = gzipSync(JSON.stringify(publication));
@@ -513,6 +514,7 @@ test('YouTrack login and write access are scoped to the verified workspace', asy
   assert.equal(followed.headers['cache-control'], 'no-store');
   assert.ok(Number(followed.headers['content-length']) < Number(identity.headers['content-length']));
   assert.deepEqual(followed.body.liveView.scene, identity.body.liveView.scene);
+  assert.equal(followed.body.participants.find(({ self }) => self).canvasId, publisher.liveId);
   const currentView = await presence(cookie, { watch: { ...watch, version: 1 } }, { 'Accept-Encoding': 'gzip' });
   assert.equal(currentView.headers['content-encoding'], undefined);
   assert.equal(currentView.body.liveView, undefined);
@@ -522,6 +524,7 @@ test('YouTrack login and write access are scoped to the verified workspace', asy
   assert.deepEqual(followed.body.liveView.scene.options.observation.layouts, layouts);
   assert.deepEqual(followed.body.liveView.scene.options.observation.safeLayouts, safeLayouts);
   assert.deepEqual(followed.body.liveView.scene.options.observation.loaderSizes, loaderSizes);
+  assert.deepEqual(followed.body.liveView.scene.options.observation.fontSizes, fontSizes);
   assert.deepEqual(followed.body.liveView.scene.options.observation.textAlpha, textAlpha);
   assert.deepEqual(followed.body.liveView.scene.options.observation.buttonProperties, buttonProperties);
   const invalidButton = { ...scene, options: { observation: { buttonProperties: [['root/0:0:0', {
@@ -533,6 +536,11 @@ test('YouTrack login and write access are scoped to the verified workspace', asy
   for (const invalidMode of [false, 'typed text', { signature: 'typed text' }]) {
     const invalidTextAlpha = { ...scene, options: { observation: { textAlpha: [[textKey, invalidMode]] } } };
     assert.equal((await presence(teammateCookie, { live: { version: 1, dirty: false, scene: invalidTextAlpha, gesture: null } })).status, 400);
+  }
+  for (const [scope, key, fontSize] of [['invalid scope', '0:0:1', 29], ['root', '0/1', 29],
+    ['root', '0:0:1', 0], ['root', '0:0:1', 24.5], ['root', '0:0:1', 2147483648]]) {
+    const invalidFontSize = { ...scene, options: { observation: { fontSizes: [[scope, [[key, fontSize]]]] } } };
+    assert.equal((await presence(teammateCookie, { live: { version: 1, dirty: false, scene: invalidFontSize, gesture: null } })).status, 400);
   }
   const invalidScene = { ...scene, options: { observation: { positions: [['root', [['0:0:0', [1e8, 0]]]]] } } };
   assert.equal((await presence(teammateCookie, { live: { version: 1, dirty: false, scene: invalidScene, gesture: null } })).status, 400);
@@ -1275,13 +1283,15 @@ test('hosted Play counts unacknowledged actions against capacity and expires the
   assert.equal((await presenter.publish(1, true)).status, 200);
   const [target] = (await viewer(1)).body.livePeers;
   const watch = { id: target.id, version: target.version };
-  async function click(sequence) {
+  async function click(sequence, status = 200) {
     const interaction = { kind: 'play', key: 'root/Tap' + sequence, path, revision: 1 };
-    assert.equal((await viewer(sequence, { watch, interaction, interactionSequence: sequence })).body.interactionSequence, sequence);
+    const result = await viewer(sequence, { watch, interaction, interactionSequence: sequence });
+    assert.equal(result.status, status);
+    assert.equal(result.body.interactionSequence, status === 200 ? sequence : undefined);
   }
   for (let sequence = 2; sequence <= 31; sequence++) await click(sequence);
   assert.equal((await presenter.poll(2, { interactionAck: 0 })).body.interactions.length, 30);
-  for (let sequence = 32; sequence <= 35; sequence++) await click(sequence);
+  for (let sequence = 32; sequence <= 35; sequence++) await click(sequence, sequence <= 33 ? 200 : 429);
   const next = (await presenter.poll(3, { interactionAck: 2 })).body;
   assert.equal(next.interactionVersion, 3);
   assert.deepEqual(next.interactions.map(({ key }) => key), ['root/Tap32', 'root/Tap33']);
@@ -2009,7 +2019,7 @@ test('YouTrack reconnect checks once per burst and restores following after veri
   };
   runInNewContext([
     section('const workspacesUrl =', 'async function listWorkspaces('),
-    section('let refreshingTeamRevision = false;', 'window.setInterval(async () => {'),
+    section('let refreshingTeamRevision = false;', 'async function refreshTeamStatus('),
     `teamRevisionNotice = '${first}:2';`,
     section('$("youtrack-reconnect").addEventListener(', 'initLanguage(switchLanguage);'),
   ].join('\n'), context);
@@ -2057,6 +2067,80 @@ test('YouTrack reconnect checks once per burst and restores following after veri
   assert.equal(controls.get('youtrack-reconnect').disabled, false);
   assert.deepEqual(restored, ['account', 'presence', 'follow', 'publish', 'notes']);
   assert.deepEqual(status, ['YouTrack session reconnected.', 'New team revision · R2']);
+});
+
+test('team status reads coalesce per session and cannot undo a newer visibility change', async () => {
+  const source = await readFile(new URL('../widgets/studio/fairy-editor.mjs', import.meta.url), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const reads = [], applied = [], permissionUpdates = [], notices = [];
+  const draft = new Map([['xy', '31,27']]);
+  const writeResponse = Promise.withResolvers();
+  const control = { addEventListener(_type, listener) { this.click = listener; } };
+  const project = (teamVisible, revision) => ({ id: first, teamVisible, revision });
+  const state = {
+    AbortController, AbortSignal, document: { hidden: false, querySelector: () => null },
+    workspace: { ...project(true, 1), canManageView: true, role: 'editor' },
+    youTrackGeneration: 1, youTrackProblem: undefined, youTrackSession: true, role: 'editor',
+    canRefreshTeam: () => true, canvasNotes: { refresh() {} }, canvasLiveView: { followedCanvas: () => false },
+    apiPath: (path) => '/api/workspaces/' + first + path,
+    api(url, { signal }) {
+      assert.equal(url, '/api/workspaces/' + first + '/view');
+      const deferred = Promise.withResolvers();
+      reads.push({ signal, respond: (body) => deferred.resolve({ json: async () => body }) });
+      return deferred.promise;
+    },
+    json: () => writeResponse.promise, $: () => control, updateActions() {},
+    syncWorkspaceView: (response) => applied.push(['view', response.teamVisible]),
+    refreshTeamRevision: (revision) => applied.push(['revision', revision]),
+    canvasPresence: { refresh: ({ roleChanged }) => permissionUpdates.push(['presence', roleChanged]) },
+    finishNumberEdit() {}, finishDrag() {}, resetLiveInteractions: () => permissionUpdates.push(['reset']),
+    showWorkspaceControls: () => permissionUpdates.push(['role', state.role]),
+    renderTree() {}, renderStates() {}, renderInspector() {}, queueLiveCanvas: () => permissionUpdates.push(['publish']),
+    draft, t: (_tr, en) => en, status: (message) => notices.push(message),
+  };
+  runInNewContext([
+    section('let teamStatusRead, teamViewWrite;', 'const unsavedChanges ='),
+    section('function repaintYouTrackPermissions(', 'const workspacesUrl ='),
+    section('async function refreshTeamStatus(', 'window.setInterval(refreshTeamStatus,'),
+    section('$("workspace-view").addEventListener(', '$("projects").addEventListener('),
+  ].join('\n'), state);
+
+  const old = state.refreshTeamStatus();
+  await state.refreshTeamStatus();
+  assert.equal(reads.length, 1, 'a slow response does not create overlapping reads');
+  state.workspace = { ...state.workspace };
+  state.youTrackGeneration++;
+  const active = state.refreshTeamStatus();
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0].signal.aborted, true);
+  reads[0].respond(project(false, 2));
+  await old;
+  assert.deepEqual(applied, []);
+
+  const toggle = control.click();
+  assert.equal(reads[1].signal.aborted, true);
+  await state.refreshTeamStatus();
+  assert.equal(reads.length, 2, 'status polling waits for the visibility write');
+  writeResponse.resolve(project(false, 3));
+  await toggle;
+  reads[1].respond(project(true, 2));
+  await active;
+  assert.deepEqual(applied, [['view', false]]);
+  const next = state.refreshTeamStatus();
+  reads[2].respond({ ...project(false, 3), role: 'viewer' });
+  await next;
+  assert.deepEqual(applied.slice(1), [['view', false], ['revision', 3]]);
+  assert.equal(state.workspace.role, 'viewer');
+  assert.deepEqual(permissionUpdates, [['reset'], ['presence', true], ['role', 'viewer']]);
+  assert.deepEqual(notices, ['YouTrack edit access was removed.']);
+  assert.equal(draft.get('xy'), '31,27');
+
+  const restored = state.refreshTeamStatus();
+  reads[3].respond({ ...project(false, 3), role: 'editor' });
+  await restored;
+  assert.equal(state.role, 'editor');
+  assert.deepEqual(permissionUpdates.slice(3), [['presence', true], ['role', 'editor'], ['publish']]);
+  assert.equal(draft.get('xy'), '31,27');
 });
 
 test('the YouTrack handler forwards only the project and user supplied by its Host API context', async () => {
@@ -2148,6 +2232,7 @@ test('a late YouTrack issue lookup only changes the board while its dialog is op
   };
   const context = {
     URL, model, ui: { dialog }, showDialog, t: (_tr, english) => english,
+    setTimeout, clearTimeout,
     el(tag) {
       return { tag, children: [], append(...nodes) { this.children.push(...nodes); },
         setAttribute() {}, addEventListener(_event, listener) { this.submit = listener; } };
@@ -2158,7 +2243,7 @@ test('a late YouTrack issue lookup only changes the board while its dialog is op
       return (await send(mock, '/' + path, { body: options.body })).body;
     } },
   };
-  runInNewContext(section('function normalizeIssue(', 'function normalizeComment(') +
+  runInNewContext(section('async function waitForYouTrack(', 'var widget =') + section('function normalizeIssue(', 'function normalizeComment(') +
     section('function issueDialog(', 'function shortcutDialog('), context);
 
   for (const action of ['dismiss', 'replace', 'keep open']) {
@@ -2197,9 +2282,12 @@ test('the project widget uses Host storage for the account preference and keeps 
   const writes = [];
   const statuses = [];
   const listeners = new Map();
+  const deadlines = new Map();
+  const mutations = [];
   const nameKey = 'atolye-v1:display-name:verified-id';
   let storageAccesses = 0;
   let blockWrites = false;
+  let holdAcknowledgement = false;
   let nextId = 0;
   const host = {
     storage: {
@@ -2220,6 +2308,10 @@ test('the project widget uses Host storage for the account preference and keeps 
       const endpoint = endpoints.find((entry) => entry.method === method);
       let received;
       endpoint.handle({ project, request: { json: () => body }, response: { json: (value) => { received = value; } } });
+      if (method === 'POST') {
+        mutations.push(body.mutation);
+        if (holdAcknowledgement) return new Promise(() => {});
+      }
       return received;
     },
   };
@@ -2227,6 +2319,13 @@ test('the project widget uses Host storage for the account preference and keeps 
     t: (_tr, english) => english, location: { pathname: '/widget', protocol: 'https:' },
     document: { hidden: false }, makeId: () => 'local-' + ++nextId, normalizeDocument: value => value,
     applyPatch: (document, patch) => ({ ...document, ...patch }),
+    setTimeout(callback, delay) {
+      assert.equal(delay, 10000);
+      const key = Symbol();
+      deadlines.set(key, callback);
+      return key;
+    },
+    clearTimeout(key) { deadlines.delete(key); },
     window: {
       get localStorage() { storageAccesses++; throw Error('The sandbox denies localStorage'); },
       get sessionStorage() { storageAccesses++; throw Error('The sandbox denies sessionStorage'); },
@@ -2239,7 +2338,8 @@ test('the project widget uses Host storage for the account preference and keeps 
   const start = html.indexOf('function storageGet(');
   const end = html.indexOf('// public/editor/icons.mjs', start);
   assert.ok(start >= 0 && end > start);
-  runInNewContext(html.slice(start, end), context);
+  const deadline = html.slice(html.indexOf('async function waitForYouTrack('), html.indexOf('var widget ='));
+  runInNewContext(deadline + html.slice(start, end), context);
   const widget = new context.DesignSync({
     room: 'ALARGA', sample: { name: 'Canvas', layers: [], comments: [] }, host,
     youTrackUser: { id: 'verified-id', name: 'Team Designer' }, onStatus: (state) => statuses.push(state),
@@ -2276,6 +2376,21 @@ test('the project widget uses Host storage for the account preference and keeps 
   assert.equal(widget.state, 'youtrack');
   assert.equal(storageAccesses, 0);
   assert.deepEqual(writes, ['First label', 'Latest label']);
+
+  holdAcknowledgement = true;
+  widget.enqueue({ name: 'Saved while connection stalled' });
+  const revision = JSON.parse(project.extensionProperties.atolyeDocument).revision;
+  assert.equal(deadlines.size, 1);
+  [...deadlines.values()][0]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(widget.state, 'unsaved');
+  assert.equal(widget.pending.length, 1);
+  holdAcknowledgement = false;
+  await widget.tick();
+  assert.equal(widget.state, 'youtrack');
+  assert.equal(widget.pending.length, 0);
+  assert.equal(JSON.parse(project.extensionProperties.atolyeDocument).revision, revision);
+  assert.equal(mutations.at(-1), mutations.at(-2));
 });
 
 test('hosted ordered interaction batches validate, deduplicate lost acknowledgements and reject overflow atomically', async (t) => {
@@ -2314,4 +2429,30 @@ test('hosted ordered interaction batches validate, deduplicate lost acknowledgem
   assert.equal((await viewer(sequence++, { watch, interactionBatch: overflow, interactionSequence: overflowId })).body.interactionSequence, overflowId);
   assert.deepEqual((await presenter.poll(6, { interactionAck: queued.interactionVersion })).body.interactions.map(action => action.key),
     overflow.map(action => action.key));
+});
+
+test('hosted reliable single Play commands retry after queue overflow without acknowledging a lost command', async (t) => {
+  const { path, viewer, startPresenter } = await playPresenceFixture(t);
+  const presenter = startPresenter();
+  await presenter.publish(1, true);
+  const [target] = (await viewer(1, { interactionAck: 0 })).body.livePeers;
+  const watch = { id: target.id, version: target.version };
+  const action = key => ({ kind: 'play', key: 'root/' + key, path, revision: 1 });
+  const first = Array.from({ length: 20 }, (_, index) => action('first' + index));
+  const second = Array.from({ length: 12 }, (_, index) => action('second' + index));
+  assert.equal((await viewer(2, { watch, interactionBatch: first, interactionSequence: 2 })).status, 200);
+  assert.equal((await viewer(3, { watch, interactionBatch: second, interactionSequence: 3 })).status, 200);
+  const retry = { watch, interaction: action('retry'), interactionSequence: 4 };
+  assert.equal((await viewer(4, retry)).status, 429);
+  const delivery = (await presenter.poll(2, { interactionAck: 0 })).body;
+  assert.deepEqual(delivery.interactions.map(({ key }) => key), [...first, ...second].map(({ key }) => key));
+  assert.equal((await viewer(5, retry)).status, 429, 'unacknowledged delivery remains in the capacity budget');
+  await presenter.poll(3, { interactionAck: delivery.interactionVersion });
+  const accepted = await viewer(6, retry);
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.body.interactionSequence, 4);
+  assert.equal((await viewer(7, retry)).body.interactionSequence, 4);
+  const retried = (await presenter.poll(4, { interactionAck: delivery.interactionVersion })).body;
+  assert.deepEqual(retried.interactions.map(({ key }) => key), ['root/retry']);
+  assert.equal((await presenter.poll(5, { interactionAck: retried.interactionVersion })).body.interactions, undefined);
 });

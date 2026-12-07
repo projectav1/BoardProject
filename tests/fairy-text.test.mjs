@@ -66,6 +66,21 @@ test("Editor external TrueType preserves fractional metrics, a scaled raster siz
   assert.deepEqual(externalGlyphQuad(font, "A", 23), [.8, -9.6, 8, .8].map(Math.fround));
 });
 
+test("large authored font sizes reach glyph measurement and Auto Size without a 512 px ceiling", () => {
+  for (const [fontSize, expected] of [[512, [260, 644]], [513, [260, 645]], [600, [304, 754]]]) {
+    const measured = [];
+    const attrs = { fontSize, autoSize: "both" };
+    const layout = fairyTextLayout([{ text: "A", style: {} }], attrs, {
+      width: 100, height: 20, measure: (_, size) => { measured.push(size); return size / 2; },
+    });
+    assert.deepEqual(measured, [fontSize]);
+    assert.deepEqual(layout.suggestedSize, expected);
+    const [line] = fairyTextLines(layout, attrs, ...expected);
+    assert.equal(line.y, fontSize + 2);
+    assert.equal(line.runs[0].size, fontSize);
+  }
+});
+
 test("Editor external glyph atlas bounds round outwards without changing the fractional mesh", () => {
   const measured = [.2625, -17.9125, 24.925, .2375].map(Math.fround);
   assert.deepEqual(externalGlyphRasterBounds(measured), [0, -23, 32, 24]);
@@ -136,6 +151,64 @@ test("paragraph alignment follows wrapped lines and inline images", () => {
   assert.deepEqual(lines[3].runs[1].positions, [48, 58]);
 });
 
+test("inline image clipping uses the text pen and ellipsis retains the image slot", () => {
+  const image = { width: 18, height: 13 };
+  const style = {};
+  const advances = { A: 16, Z: 16, " ": 6, Q: 18, "…": 12 };
+  function project(prefix, width, autoSize, letterSpacing) {
+    const attrs = { fontSize: 24, autoSize, letterSpacing, singleLine: autoSize !== "height" };
+    const layout = fairyTextLayout([{ text: prefix, style }, { image, style }, { text: "Z Q", style }], attrs, {
+      width, height: 80, measure: (char) => advances[char],
+    });
+    return fairyTextLines(layout, attrs, width, 80)[0].runs;
+  }
+
+  const fixed = project("A", 48, "none", -18);
+  assert.equal(fixed.some((run) => run.image), false);
+  assert.equal(fixed[0].text, "AZ Q", "the hidden image still advances the pen");
+  assert.equal(fixed[0].positions[1], 2);
+  assert.equal(project("A", 48, "height", -18).find((run) => run.image).x, 1);
+  assert.equal(project("", 10, "none", 0)[0].x, 3, "an image starting at the left gutter may extend past the right edge");
+
+  const ellipsis = project("", 20, "ellipsis", 3);
+  assert.equal(ellipsis.length, 1);
+  assert.equal(ellipsis[0].text, "…");
+  assert.deepEqual(ellipsis[0].positions, [25]);
+});
+
+test("inline icons use native float baselines at fractional bottom alignment", () => {
+  const style = {};
+  const width = 173.8, height = 47.8;
+  const attrs = { fontSize: 17, leading: -8, letterSpacing: 1, autoSize: "none", vAlign: "bottom" };
+  const layout = fairyTextLayout([
+    { image: { width: 17, height: 13 }, style }, { text: "\n", style }, { image: { width: 11, height: 23 }, style },
+  ], attrs, { width, height, measure: () => 0 });
+  assert.deepEqual([layout.textWidth, layout.textHeight], [23, 31]);
+  assert.deepEqual(layout.lines.map(({ y, height, baseline }) => [y, height, baseline]), [
+    [2, 13, 10.40000057220459], [6, 23, 18.399999618530273],
+  ]);
+  const projected = fairyTextLines(layout, attrs, width, height);
+  assert.deepEqual(projected.map(({ y, runs: [icon] }) => [icon.x, Math.fround(y - icon.ascent)]), [
+    [3, 18.799999237060547], [3, 22.799997329711914],
+  ]);
+});
+
+test("vertical alignment clips a taller middle line at its settled position", () => {
+  const width = 173.8, height = 95.6000061;
+  const runs = [
+    { text: "A\n", style: { size: 10 } }, { text: "B\n", style: { size: 44 } }, { text: "C", style: { size: 10 } },
+  ];
+  const attrs = { autoSize: "none", fontSize: 17, leading: -65, letterSpacing: 1, vAlign: "bottom" };
+  const advances = { A: 8.125, B: 30.65625, C: 8.515625 };
+  const layout = fairyTextLayout(runs, attrs, { width, height, externalFontFor: () => ({
+    advance: code => advances[String.fromCodePoint(code)],
+  }) });
+  assert.deepEqual([layout.textWidth, layout.textHeight], [29, 16]);
+  assert.deepEqual(layout.lines.map(({ height }) => height), [12, 55.20000076293945, 12]);
+  assert.deepEqual(fairyTextLines(layout, attrs, width, height).map(({ runs: [run] }) => run.text), ["A", "C"]);
+  assert.deepEqual(fairyTextLines(layout, { ...attrs, vAlign: "top" }, width, height).map(({ runs: [run] }) => run.text), ["A", "B", "C"]);
+});
+
 test("subscript and superscript reserve native line metrics and shift the glyph pen at device scale", () => {
   const sub = { script: "sub" }, sup = { script: "sup" };
   const attrs = { fontSize: 24 };
@@ -161,6 +234,24 @@ test("subscript and superscript reserve native line metrics and shift the glyph 
   const advances = { A: 14, " ": 4, B: 12, ".": 4, "-": 5, 1: 5, 2: 6 };
   const wrapped = fairyTextLayout(text, { ...attrs, autoSize: "height" }, { width: 43, height: 100, measure: (char) => advances[char] });
   assert.deepEqual(wrapped.lines.map(({ chars, trailing }) => chars.length + Number(Boolean(trailing))), [2, 5]);
+});
+
+test("superscript wrap preserves character counts and tracking with combining marks and inline entities", () => {
+  // Recorded advances and line sizes from FairyGUI Editor 6.1.4 with Urbanist Regular.
+  const advances = { A: 20.296875, " ": 7.203125, B: 9.484375, "\u0301": 0, C: 12.046875, D: 11.421875 };
+  const font = { advance: (code) => advances[String.fromCodePoint(code)] };
+  const layout = (width, autoSize, scriptText) => fairyTextLayout([
+    { text: "A ", style: {} }, { text: scriptText, style: { script: "sup" } },
+  ], { fontSize: 24, autoSize, letterSpacing: 5 }, { width, height: 73, externalFontFor: () => font });
+  const metrics = ({ textWidth, textHeight, lines }) => [textWidth, textHeight,
+    lines.map(({ chars, trailing }) => chars.length + Number(Boolean(trailing)))];
+
+  const marked = "B\u0301CD";
+  assert.deepEqual(metrics(layout(20, "height", marked)), [28, 170, [1, 1, 0, 2, 2]]);
+  assert.deepEqual(metrics(layout(44, "height", marked)), [28, 106, [2, 2, 2]]);
+  assert.deepEqual(metrics(layout(46, "height", marked)), [40, 70, [2, 4]]);
+  assert.deepEqual(layout(44, "ellipsis", marked).marker, [1, 0]);
+  assert.deepEqual(metrics(layout(31, "height", "B\0CD")), [28, 102, [2, 1, 3]]);
 });
 
 test("FairyGUI uses its XML defaults for fractional or invalid spacing", () => {
@@ -197,6 +288,65 @@ test("native Unicode whitespace keeps word wrapping, Shrink and Ellipsis consist
   assert.equal(layout("\u00a0", "shrink").fontSize, 13);
   const newline = layout("\n", "height");
   assert.equal(newline.lines.length, 3);
+});
+
+test("Ellipsis checks fractional font advances before rounding the reported text size", () => {
+  const attrs = { autoSize: "ellipsis", fontSize: 20, singleLine: true };
+  const width = 36.25, height = 40;
+  const layout = fairyTextLayout([{ text: "ABCD", style: {} }], attrs, {
+    width, height, externalFontFor: () => ({ advance: () => 10.125 }),
+  });
+  assert.equal(layout.textWidth, 36);
+  assert.deepEqual(layout.marker, [0, 1]);
+  assert.equal(fairyTextLines(layout, attrs, width, height)[0].runs[0].text, "A…");
+});
+
+test("R35 Grenze text accumulates glyph advances with FairyGUI Editor float precision", () => {
+  // Metrics from the authored Grenze-Medium face in compSkillFeedback and compProfessionResult.
+  const layout = (text, attrs, width, height, advances) => fairyTextLayout([{ text, style: {} }], attrs, {
+    width, height, externalFontFor: () => ({ advance: (code) => advances[String.fromCodePoint(code)] ?? 20 }),
+  });
+  const toast = layout("NO TARGET", { fontSize: 40, autoSize: "none", singleLine: true }, 600, 80,
+    { N: 30.546875, O: 28, " ": 8.046875, T: 25.046875, A: 29.65625, R: 27.34375, G: 27.34375, E: 24.59375 });
+  assert.equal(toast.textWidth, 185);
+  const sardine = { fontSize: 34, autoSize: "ellipsis", singleLine: true };
+  const advances = { S: 18.6875, A: 24.90625, R: 22.96875, D: 24.4375, I: 13.3125, N: 25.65625, E: 20.65625 };
+  const cropped = layout("SARDINE", sardine, 124.5, 50, advances);
+  assert.equal(cropped.textWidth, 125);
+  assert.deepEqual(cropped.marker, [0, 4]);
+  assert.equal(fairyTextLines(cropped, sardine, 124.5, 50)[0].runs[0].text, "SARD…");
+  assert.equal(layout("SARDINE", sardine, 125, 50, advances).marker, undefined);
+});
+
+test("R35 Mail currency positions and glyph clipping match the native float pen", () => {
+  const attrs = { fontSize: 36, letterSpacing: -1, autoSize: "none", singleLine: true, vAlign: "middle" };
+  const height = 52;
+  const render = (width) => {
+    const layout = fairyTextLayout([{ text: "999.999.999", style: {} }], attrs, {
+      width, height, externalFontFor: () => ({ advance: (code) => code === 57 ? 20.921875 : 9.71875 }),
+    });
+    return fairyTextLines(layout, attrs, width, height)[0].runs[0];
+  };
+  const positions = [2, 17.737499237060547, 33.474998474121094, 49.21249771118164, 55.98749923706055,
+    71.7249984741211, 87.46249389648438, 103.19999694824219, 109.9749984741211, 125.71249389648438, 141.4499969482422];
+  assert.deepEqual(render(183).positions, positions);
+  assert.equal(render(89.96248626708984).text, "999.9");
+  const edge = render(89.96249389648438);
+  assert.equal(edge.text, "999.99");
+  assert.deepEqual(edge.positions, positions.slice(0, 6));
+});
+
+test("repeated glyphs reuse metrics within each styled run and retain their own placement", () => {
+  const attrs = { fontSize: 20, letterSpacing: 1 };
+  const calls = [];
+  const width = 200, height = 40;
+  const runs = [{ text: "AA", style: {} }, { text: "AAA", style: { size: 30 } }];
+  const layout = fairyTextLayout(runs, attrs, { width, height, measure(char, size) {
+    calls.push([char, size]);
+    return size / 2;
+  } });
+  assert.deepEqual(calls, [["A", 20], ["A", 30]]);
+  assert.deepEqual(fairyTextLines(layout, attrs, width, height)[0].runs.map(({ positions }) => positions), [[2, 13], [24, 40, 56]]);
 });
 
 test("Shrink uses the native size search for height and retry for width", () => {
@@ -289,6 +439,11 @@ test("text mesh tracking includes a retained line break and a bitmap inline imag
   const lines = fairyTextLayout([{ text: "A\nA", style }], underlined, { width, height, measure: () => 3 });
   assert.equal(projectFairyText(lines, underlined, width, height).vertices, 12);
   assert.equal(projectFairyText(lines, { ...underlined, strike: true }, width, height).vertices, 16);
+
+  const singleLine = { ...underlined, letterSpacing: 2, singleLine: true };
+  const single = fairyTextLayout([{ text: "A\r\nA", style }], singleLine, { width, height, measure: () => 3 });
+  assert.equal(single.textWidth, 12);
+  assert.deepEqual(fairyTextLines(single, singleLine, width, height)[0].runs[0].positions, [2, 9]);
 
   const bitmapAttrs = { fontSize: 24, letterSpacing: 3 };
   const glyph = { advance: 9, lineHeight: 24, picture: {} };

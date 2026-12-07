@@ -110,7 +110,7 @@ export async function openImageResource({ resource, assetUrl, workspaceId, revis
   if (resource?.kind !== "image" || !workspaceId) return;
   const vector = /\.svg$/i.test(resource.path);
   const endpoint = "/api/workspaces/" + encodeURIComponent(workspaceId) + "/image-resource?" +
-    new URLSearchParams({ path: resource.path });
+    new URLSearchParams({ path: resource.path, ...(resource.id && { resourceId: resource.id }) });
   let info;
   let image;
   let previewUrl;

@@ -14,11 +14,28 @@ export function fairyTextOutline(attrs) {
   return attrs.strokeColor === undefined ? 0 : Math.max(0, number(String(attrs.strokeSize ?? "").trim(), 1));
 }
 
-function spacingFromXml(value, fallback, published) {
-  // The FairyGUI Editor reads authored spacing with Int32.TryParse.
+function integerFromXml(value, fallback) {
+  // FairyGUI reads authored text format integers with Int32.TryParse.
   if (!/^[\t-\r ]*[+-]?[0-9]+[\t-\r ]*$/.test(value)) return fallback;
-  const spacing = Number(value);
-  if (spacing < -2147483648 || spacing > 2147483647) return fallback;
+  const integer = Number(value);
+  return integer < -2147483648 || integer > 2147483647 ? fallback : integer;
+}
+
+export function fairyFontSize(value, fallback) {
+  const size = integerFromXml(value);
+  return size > 0 ? size : fallback;
+}
+
+export function inlineImageExtent(value, intrinsic, empty) {
+  const percent = value?.endsWith("%");
+  const authored = integerFromXml(percent ? value.slice(0, -1) : value);
+  const extent = authored === undefined ? intrinsic
+    : percent ? Math.ceil(Math.fround(Math.fround(authored / 100) * intrinsic)) : authored;
+  return Math.min(1e6, Math.max(0, extent || empty));
+}
+
+function spacingFromXml(value, fallback, published) {
+  const spacing = integerFromXml(value, fallback);
   // Published packages store spacing in signed 16-bit fields.
   return published ? (spacing << 16) >> 16 : spacing;
 }
@@ -164,10 +181,16 @@ export function expandTextTemplate(text) {
   });
 }
 
+function addGlyphAdvance(pen, advance, spacing) {
+  // FairyGUI stores spacing and glyph advances as separate float additions.
+  if (pen !== 0) pen = Math.fround(pen + spacing);
+  return Math.fround(pen + advance);
+}
+
 function constrainWidth(glyphs, spacing) {
   let width = 0;
   for (const glyph of glyphs) {
-    if (glyph.advance > 0) width += glyph.advance + (width !== 0 ? spacing : 0);
+    if (glyph.advance > 0) width = addGlyphAdvance(width, glyph.advance, spacing);
   }
   return width;
 }
@@ -180,7 +203,7 @@ function projectedRuns(glyphs) {
       continue;
     }
     if (glyph.image) {
-      runs.push({ image: glyph.image, x: glyph.x + 1, ascent: glyph.size });
+      runs.push({ image: glyph.image, x: Math.fround(glyph.x + 1), ascent: glyph.size });
       continue;
     }
     if (glyph.char === "\0") continue;
@@ -198,7 +221,7 @@ function projectedRuns(glyphs) {
 
 export function fairyTextLayout(runs, attrs, { width, height, input = false, measure, bitmapFor, externalFontFor, hasGlyph,
   editorSystemFont = false, contentScale = 1, published = false, allowFontFallback = false }) {
-  const size = Math.max(1, Math.min(512, Math.trunc(number(attrs.fontSize, 12))));
+  const size = Math.max(1, integerFromXml(attrs.fontSize, 12));
   const baseStyle = {};
   const bitmap = bitmapFor?.(baseStyle);
   const external = externalFontFor?.(baseStyle);
@@ -211,12 +234,15 @@ export function fairyTextLayout(runs, attrs, { width, height, input = false, mea
   const mode = attrs.autoSize || "both";
   const maxWidth = number(String(attrs.restrictSize ?? "").split(",")[1]);
   const wrap = maxWidth > 0 || mode !== "both" && !single;
-  const wrapWidth = (maxWidth > 0 ? maxWidth : width) - 2 * gutter;
+  const fieldWidth = f32(width), fieldHeight = f32(height);
+  const wrapWidth = f32((maxWidth > 0 ? f32(maxWidth) : fieldWidth) - 2 * gutter);
+  const displayHeight = fieldHeight > 0 ? Math.max(fieldHeight, f32(nominalLineHeight)) : 0;
+  const ellipsis = mode === "ellipsis";
   const toLogical = (pixels) => Math.fround(pixels / contentScale);
 
   function layout(factor) {
-    const spacing = tracking * factor;
-    const betweenLines = (leading - 1) * factor;
+    const spacing = f32(tracking * factor);
+    const betweenLines = f32((leading - 1) * factor);
     const formats = new Map();
     function formatFor(style) {
       let format = formats.get(style);
@@ -248,8 +274,7 @@ export function fairyTextLayout(runs, attrs, { width, height, input = false, mea
       }
       return format;
     }
-    const glyph = (char, style) => {
-      const format = formatFor(style);
+    const measureGlyph = (char, style, format) => {
       if (format.face) {
         const { face, scale } = format;
         const space = char === " " || char === "\t";
@@ -279,25 +304,48 @@ export function fairyTextLayout(runs, attrs, { width, height, input = false, mea
       return { char, advance: char === "\t" ? advance * 4 : advance, size: format.size, descent: format.descent,
         ascent: format.ascent, offsetY: format.offsetY, style, ...(platformFallback && { platformFallback: true }) };
     };
+    function glyph(char, style, format = formatFor(style)) {
+      const glyphs = format.glyphs ??= new Map();
+      let item = glyphs.get(char);
+      if (!item) {
+        item = measureGlyph(char, style, format);
+        glyphs.set(char, item);
+      }
+      return item;
+    }
     const base = bitmap ? glyph(" ", baseStyle) : formatFor(baseStyle);
     const lines = [];
     let chars = [], advance = 0, wordLength = 0, canMoveWord = false;
     let hasText = false;
+    let widest = 0, marker;
 
     function finish(count, next, trailing) {
-      const picked = chars.slice(0, count);
+      // A superscript wrap can carry the entire line, leaving an empty native line.
+      const picked = count === chars.length ? chars : chars.slice(0, Math.max(0, count));
       const previous = lines.at(-1);
-      let baseline = 0, descent = 0;
+      let baseline = 0, lineHeight = 0;
+      // The native line grows as each glyph can extend its ascent or descent.
       for (const char of picked) {
-        baseline = Math.max(baseline, char.ascent ?? char.size);
-        descent = Math.max(descent, char.descent);
+        const ascent = char.ascent ?? char.size;
+        if (ascent > baseline) {
+          lineHeight = f32(lineHeight + f32(ascent - baseline));
+          baseline = ascent;
+        }
+        const descent = f32(lineHeight - baseline);
+        if (char.descent > descent) lineHeight = f32(lineHeight + f32(char.descent - descent));
       }
-      const lineHeight = baseline + descent || previous?.height || (hasText ? size : nominalLineHeight);
-      const y = previous ? Math.max(gutter, previous.y + previous.height + betweenLines) : gutter;
-      lines.push({ chars: picked, width: constrainWidth(picked, spacing), height: lineHeight, baseline, y, trailing });
+      lineHeight ||= previous?.height || (hasText ? size : nominalLineHeight);
+      const y = previous ? Math.max(gutter, f32(previous.y + f32(previous.height + betweenLines))) : gutter;
+      const lineWidth = constrainWidth(picked, spacing);
+      widest = Math.max(widest, lineWidth);
+      if (ellipsis && next && f32(y + lineHeight) < displayHeight) {
+        marker = [lines.length, Math.max(0, count + Number(Boolean(trailing)) - ellipsisReserve)];
+      }
+      lines.push({ chars: picked, width: lineWidth, height: lineHeight, baseline, y, trailing });
+      if (!next) return;
       chars = next;
-      advance = bitmap ? next.reduce((offset, char) => offset + (offset ? spacing : 0) + char.advance, 0)
-        : constrainWidth(next, spacing);
+      // Rebuild the wrap pen with tracking even for carried glyphs of zero advance.
+      advance = next.reduce((offset, char) => addGlyphAdvance(offset, char.advance, spacing), 0);
       wordLength = 0;
       canMoveWord = false;
     }
@@ -305,94 +353,84 @@ export function fairyTextLayout(runs, attrs, { width, height, input = false, mea
     for (const { text, style, image } of runs) {
       // The SDK keeps one space for a surrogate pair unless it has an inline image.
       const parsed = image ? "\0" : text.replace(/\r\n?/g, "\n").replace(/[\u{10000}-\u{10ffff}]/gu, " ");
+      const format = image || !parsed.length ? undefined : formatFor(style);
       for (const char of parsed) {
         hasText = true;
-        if (char === "\n") {
-          if (!single) finish(chars.length, [], { char, style, advance: 0, missing: true });
-          else canMoveWord = false;
+        if (char === "\n" && !single) {
+          finish(chars.length, [], { char, style, advance: 0, missing: true });
           continue;
         }
-        const ascent = image ? image.height * .8 : 0;
-        const item = image ? { char, style, image, advance: image.width + 2, size: ascent, descent: image.height - ascent }
-          : char === "\0" ? { char, style, advance: 0, size: 0, descent: 0 } : glyph(char, style);
+        const ascent = image ? f32(image.height * f32(.8)) : 0;
+        const item = image ? { char, style, image, advance: f32(image.width + 2), size: ascent, descent: f32(image.height - ascent) }
+          : char === "\0" || char === "\n" ? { char, style, advance: 0, size: 0, descent: 0, missing: char === "\n" }
+            : glyph(char, style, format);
         chars.push(item);
-        if (item.advance !== 0) advance += item.advance + (advance !== 0 ? spacing : 0);
-        if (item.missing || item.bitmap === null && !item.size) canMoveWord = false;
+        if (item.advance !== 0) advance = addGlyphAdvance(advance, item.advance, spacing);
+        if (char === "\0" || item.missing || item.bitmap === null && !item.size) canMoveWord = false;
         else if (/^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$/.test(char)) { canMoveWord = true; wordLength = 0; }
         else if (canMoveWord && (style.script || /^[A-Za-z0-9."']$/.test(char))) wordLength++;
         else if (style.script && chars.length > 1) { canMoveWord = true; wordLength = 2; }
         else canMoveWord = false;
-        if (wrap && advance > wrapWidth) {
-          const moveWord = canMoveWord && wordLength < 20 && chars.length > 2;
-          const carry = moveWord ? wordLength : Number(chars.length > 1);
-          const count = chars.length - carry - Number(moveWord);
-          finish(count, carry ? chars.slice(-carry) : [], moveWord ? chars[count] : undefined);
+        if (advance > wrapWidth) {
+          if (wrap) {
+            const moveWord = canMoveWord && wordLength < 20 && chars.length > 2;
+            const carry = moveWord ? wordLength : Number(chars.length > 1);
+            const count = chars.length - carry - Number(moveWord);
+            finish(count, carry ? chars.slice(-carry) : [], moveWord ? chars[count] : undefined);
+          } else if (ellipsis && !marker) marker = [lines.length, Math.max(0, chars.length - ellipsisReserve - 1)];
         }
       }
     }
-    finish(chars.length, []);
-    const widest = lines.reduce((max, line) => Math.max(max, line.width), 0);
+    finish(chars.length);
     const last = lines.at(-1);
+    const textWidth = widest > 0 ? f32(widest + 2 * gutter) : 0;
+    const textHeight = hasText ? f32(f32(last.y + last.height) + gutter) : 0;
     return { lines, wrap, spacing, fontSize: base.size, fontHeight: base.size + base.descent,
       lineHeight: base.size + base.descent + betweenLines, glyph,
-      textWidth: round(widest > 0 ? widest + 2 * gutter : 0),
-      textHeight: hasText ? round(last.y + last.height + gutter) : 0 };
+      marker: textWidth > fieldWidth || textHeight > f32(fieldHeight + gutter) ? marker : undefined,
+      textWidth: round(textWidth), textHeight: round(textHeight) };
   }
 
   let result = layout(1);
-  if (mode === "shrink" && width > 0 && height > 0) {
+  if (mode === "shrink" && fieldWidth > 0 && fieldHeight > 0) {
     // Unity stores the shrink scale as a float before choosing the next glyph size.
-    if (result.lines.length > 1 && result.textHeight > height) {
+    if (result.lines.length > 1 && result.textHeight > fieldHeight) {
       let low = 0, high = size;
-      let factor = f32(Math.sqrt(f32(height / result.textHeight)));
+      let factor = f32(Math.sqrt(f32(fieldHeight / result.textHeight)));
       let current = Math.floor(f32(size * factor));
       while (true) {
         result = layout(factor);
-        if (result.textWidth > width || result.textHeight > height) high = current;
+        if (result.textWidth > fieldWidth || result.textHeight > fieldHeight) high = current;
         else low = current;
         if (high - low <= 1 && (high === low || current !== high)) break;
         current = low + Math.floor((high - low) / 2);
         factor = f32(current / size);
       }
-    } else if (result.textWidth > width) {
-      const factor = f32(width / result.textWidth);
+    } else if (result.textWidth > fieldWidth) {
+      const factor = f32(fieldWidth / result.textWidth);
       result = layout(factor);
-      if (result.textWidth > width) {
+      if (result.textWidth > fieldWidth) {
         const smaller = Math.max(0, Math.floor(f32(size * factor)) - 1);
         result = layout(f32(smaller / size));
       }
     }
   }
 
-  const displayHeight = height > 0 ? Math.max(height, nominalLineHeight) : 0;
-  let marker;
-  if (mode === "ellipsis" && (result.textWidth > width || result.textHeight > height + gutter)) {
-    for (const [index, line] of result.lines.entries()) {
-      if (!wrap && !marker && line.width > width - 2 * gutter) {
-        let edge = 0;
-        const firstOverflow = line.chars.findIndex((char) => {
-          if (char.advance > 0) edge += char.advance + (edge !== 0 ? result.spacing : 0);
-          return edge > width - 2 * gutter;
-        });
-        if (firstOverflow >= 0) marker = [index, Math.max(0, firstOverflow - ellipsisReserve)];
-      }
-      if (index < result.lines.length - 1 && line.y + line.height < displayHeight) {
-        marker = [index, Math.max(0, line.chars.length + Number(Boolean(line.trailing)) - ellipsisReserve)];
-      }
-    }
-  }
   const autoWidth = mode === "both" ? Math.max(input ? size : 0, result.textWidth) : width;
-  const autoHeight = mode === "both" || mode === "height" ? Math.max(input ? nominalLineHeight + 2 * gutter : 0, result.textHeight) : height;
-  return { ...result, mode, displayHeight, marker, bitmap: Boolean(bitmap), suggestedSize: [autoWidth, autoHeight],
+  const autoHeight = mode === "both" || mode === "height" ? Math.max(input ? round(nominalLineHeight + 2 * gutter) : 0, result.textHeight) : height;
+  return { ...result, mode, displayHeight, bitmap: Boolean(bitmap), suggestedSize: [autoWidth, autoHeight],
     canDecorate: (style) => hasGlyph?.("_", style) !== false };
 }
 
 export function projectFairyText(layout, attrs, width, height, input = false, softwareBoldFor) {
+  const f32 = Math.fround;
+  width = f32(width);
   // Empty text has zero measured height but still reserves one font line for alignment.
   const alignedHeight = layout.textHeight || layout.lines[0].height;
-  const margin = layout.mode === "both" || layout.mode === "height" ? 0 : Math.max(0, height - alignedHeight);
+  const margin = layout.mode === "both" || layout.mode === "height" ? 0 : Math.max(0, f32(f32(height) - alignedHeight));
   const top = attrs.vAlign === "bottom" ? margin : attrs.vAlign === "middle" ? Math.floor(margin / 2) : 0;
-  const bounds = width - 2 * gutter;
+  const bounds = f32(width - 2 * gutter);
+  const clipEdge = f32(width - gutter + .5);
   const clipping = !input && (layout.mode === "none" || layout.mode === "ellipsis");
   const emptyLine = !layout.textWidth && layout.lines.length === 1;
   const underline = enabled(attrs.underline);
@@ -400,7 +438,7 @@ export function projectFairyText(layout, attrs, width, height, input = false, so
   const bold = enabled(attrs.bold);
   const quadLimit = textMeshVertexLimit / 4;
   const fontQuads = (style) => (bold || style.bold) && softwareBoldFor?.(style) ? 5 : 1;
-  const formatSize = (style) => Math.max(1, Math.trunc(number(style.size, number(attrs.fontSize, 12))));
+  const formatSize = (style) => fairyFontSize(style.size, Math.max(1, integerFromXml(attrs.fontSize, 12)));
   const activeDecorations = (style) => layout.canDecorate(style)
     ? [underline || style.underline, strike || style.strike] : [false, false];
   let quads = 0;
@@ -409,13 +447,15 @@ export function projectFairyText(layout, attrs, width, height, input = false, so
   const inputLines = input && (attrs.blend === "none" || attrs.filter || attrs.colorFilter) ? [] : undefined;
   for (const [index, line] of layout.lines.entries()) {
     if (layout.marker && index > layout.marker[0]) break;
-    if (clipping && index > 0 && line.y + line.height > layout.displayHeight) continue;
+    const y = f32(line.y + top);
+    if (clipping && index > 0 && f32(y + line.height) > layout.displayHeight) continue;
     const align = line.chars[0]?.style.align ?? attrs.align;
-    const indent = align === "right" ? bounds - line.width : align === "center" ? Math.trunc((bounds - line.width) / 2) : 0;
-    const x = gutter + Math.max(0, indent);
+    const available = f32(bounds - line.width);
+    const indent = align === "right" ? available : align === "center" ? Math.trunc(available / 2) : 0;
+    const x = f32(gutter + Math.max(0, indent));
     const glyphs = [];
     const positions = inputLines && [];
-    let offset = 0;
+    let pen = x;
     let endedAtEllipsis = false;
     const decorations = activeDecorations(format).map((active) => active ? x : undefined);
     const decorationRuns = !input && !layout.bitmap ? [] : undefined;
@@ -443,11 +483,13 @@ export function projectFairyText(layout, attrs, width, height, input = false, so
     const drawCount = emptyLine ? 0 : nativeCount;
     for (let column = 0; column < drawCount; column++) {
       const char = line.chars[column] ?? line.trailing;
-      positions?.push(x + offset);
+      positions?.push(pen);
       const ending = layout.marker?.[0] === index && layout.marker[1] === column;
       const draw = ending ? layout.glyph("…", char.style) : char;
+      // FairyGUI hides a replaced inline image but advances past its slot before drawing the ellipsis.
+      const drawX = ending && char.image ? f32(pen + f32(char.advance + layout.spacing)) : pen;
       if (!layout.bitmap && !draw.image && draw.style !== format) {
-        setDecorations(activeDecorations(draw.style), x + offset);
+        setDecorations(activeDecorations(draw.style), drawX);
         format = draw.style;
         if (decorationRuns) {
           const size = formatSize(format);
@@ -455,10 +497,10 @@ export function projectFairyText(layout, attrs, width, height, input = false, so
           sizes[1] = Math.min(sizes[1], size);
         }
       }
-      const fits = draw.image ? x + offset === gutter || x + offset + draw.image.width <= width - gutter
-        : (offset === 0 && bounds >= 7) || x + offset + draw.advance <= width - gutter + .5;
+      const fits = draw.image ? pen === gutter || pen > gutter && f32(pen + draw.image.width) <= f32(width - gutter)
+        : (pen === x && bounds >= 7) || f32(pen + draw.advance) <= clipEdge;
       if (!draw.missing && (ending || !clipping || fits)) {
-        if (draw.image || quads < quadLimit) glyphs.push({ ...draw, x: x + offset });
+        if (draw.image || quads < quadLimit) glyphs.push({ ...draw, x: drawX });
         if (!draw.image && draw.char !== "\0") {
           const added = draw.bitmap !== undefined ? Number(draw.bitmapQuad) : fontQuads(draw.style);
           quads = Math.min(quadLimit, quads + added);
@@ -468,15 +510,15 @@ export function projectFairyText(layout, attrs, width, height, input = false, so
         endedAtEllipsis = true;
         break;
       }
-      // The mesh pen applies tracking even when the selected face has no glyph.
-      offset += char.advance + (char.char !== "\0" || char.image ? layout.spacing : 0);
+      // The mesh accumulates absolute float positions and tracks missing glyphs too.
+      if (char.char !== "\0" || char.image) pen = f32(pen + f32(char.advance + layout.spacing));
     }
-    if (!layout.bitmap && !endedAtEllipsis) setDecorations([], x + offset);
+    if (!layout.bitmap && !endedAtEllipsis) setDecorations([], pen);
     if (inputLines) {
-      const end = drawCount > 0 ? x + offset : align === "center" ? Math.trunc(width / 2) : gutter;
-      inputLines.push({ positions, end, y: top + line.y, height: line.height, width: line.width });
+      const end = drawCount > 0 ? pen : align === "center" ? Math.trunc(width / 2) : gutter;
+      inputLines.push({ positions, end, y, height: line.height, width: line.width });
     }
-    lines.push({ x, y: top + line.y + line.baseline, runs: projectedRuns(glyphs),
+    lines.push({ x, y: f32(y + line.baseline), runs: projectedRuns(glyphs),
       ...(decorationRuns?.length && { decorations: decorationRuns }) });
   }
   if (inputLines?.length) {

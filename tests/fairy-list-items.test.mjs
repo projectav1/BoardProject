@@ -311,6 +311,59 @@ test("Edit Items writes exported Controller pages to the FairyGUI list item attr
   }
 });
 
+test("Edit Items uses draft template types for selected fields, even when a stale row finishes loading", async () => {
+  const source = `<list defaultItem="ui://fixture00draft">
+    <item/><item url="ui://fixture00plain"/><item url="ui://fixture00missing"/>
+  </list>`;
+  const list = parseXml(source);
+  const before = globalThis.document;
+  globalThis.document = { body: element("body") };
+  try {
+    const pending = [];
+    let written;
+    const modal = openListItemsDialog({ list, canEdit: true, element,
+      button: (label, click) => Object.assign(element("button", "", label), { click }),
+      resourceFor: (url) => url && { kind: "component", name: url, extension: url === list.attrs.defaultItem ? "Component" : "Button" },
+      loadTemplate: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+      submit({ rows }) { written = applyXmlOperations(source, listItemOperations(list, rows, xmlTag)); },
+    });
+    const controls = () => [...descendants(modal)];
+    const select = (index) => controls().find(({ dataset }) => dataset.listItemKey === list.children[index].key).fire("click");
+    const field = (...labels) => controls().find((node) => node.tag === "label" && labels.includes(node.children[0]?.textContent));
+    const selectedTitle = () => field("Selected title", "Seçili başlık");
+    const selectedIcon = () => field("Selected icon", "Seçili ikon");
+    const button = parseXml('<component extention="Button"/>');
+    const plain = parseXml('<component/>');
+
+    select(1);
+    pending.shift().resolve({ root: button });
+    await new Promise(setImmediate);
+    assert.equal(selectedTitle().hidden, true);
+    pending.shift().resolve({ root: plain });
+    await new Promise(setImmediate);
+    assert.equal(selectedIcon().hidden, true);
+
+    select(2);
+    pending.shift().reject(new Error("Template unavailable"));
+    await new Promise(setImmediate);
+    assert.equal(selectedTitle().hidden, false);
+
+    select(0);
+    pending.shift().resolve({ root: button });
+    await new Promise(setImmediate);
+    assert.equal(selectedIcon().hidden, false);
+    assert.equal(selectedTitle().hidden, false);
+    const input = selectedTitle().children[1];
+    input.value = "Draft button state";
+    input.fire("input");
+    await controls().find(({ textContent }) => ["Apply", "Uygula"].includes(textContent)).click();
+    assert.equal(parseXml(written).children[0].attrs.selectedTitle, "Draft button state");
+  } finally {
+    if (before === undefined) delete globalThis.document;
+    else globalThis.document = before;
+  }
+});
+
 test("Edit Items resets Party list text and icon overrides to their template while preserving explicit blanks", async () => {
   const source = `<list name="listPartyMembers" defaultItem="ui://dvek2qrmcrew45" overflow="hidden">
     <relation target="n13_crew" sidePair="top-bottom"/>

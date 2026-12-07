@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { gunzipSync } from "node:zlib";
-import { diffLiveScene, patchLiveScene } from "../widgets/studio/fairy-live-scene.mjs";
-import { toolbarCursorArea } from "../widgets/studio/fairy-cursor-controls.mjs";
+import { diffLiveScene, isLatestSharedSample, patchLiveScene } from "../widgets/studio/fairy-live-scene.mjs";
+import { toolbarCursorArea, toolbarCursorSelector, validPanelPopupCursorKey } from "../widgets/studio/fairy-cursor-controls.mjs";
+import { panelCursorControl, panelPopupCursorAt, panelPopupCursorControl, validPanelCursorKey } from "../widgets/studio/fairy-live-panels.mjs";
 import { browserUUID } from "../widgets/studio/fairy-uuid.mjs";
 
 const moduleSource = readFileSync(new URL("../widgets/studio/fairy-presence.mjs", import.meta.url), "utf8")
@@ -15,17 +16,18 @@ function session(respond, rejectCompressed = false, openStream, timeOrigin) {
   let clock = 0, timer, appReads = 0;
   let context = "/api/workspaces/example/presence";
   const sent = [], received = [], encoding = [], views = [], liveUpdates = [], noteChanges = [], listeners = new Map();
-  const install = runInNewContext(moduleSource + "\ninstallCanvasPresence", {
-    document: {
+  const document = {
       createElement: () => ({ setAttribute() {}, remove() {} }),
       querySelector() {}, getElementById() {}, elementFromPoint() {},
       addEventListener: (name, callback) => listeners.set(name, callback),
       documentElement: { get clientWidth() { appReads++; return 1000; }, clientHeight: 800, addEventListener() {} },
-    },
+  };
+  const install = runInNewContext(moduleSource + "\ninstallCanvasPresence", {
+    document,
     window: { addEventListener: (name, callback) => listeners.set(name, callback) },
     crypto, browserUUID: () => browserUUID({ getRandomValues: bytes => crypto.getRandomValues(bytes) }),
     AbortController, AbortSignal, Blob, CompressionStream, Response, URLSearchParams, TextEncoder, TextDecoderStream, toolbarCursorArea,
-    diffLiveScene, patchLiveScene,
+    diffLiveScene, isLatestSharedSample, patchLiveScene, panelPopupCursorAt, panelPopupCursorControl, validPanelCursorKey, validPanelPopupCursorKey,
     performance: { now: () => clock, timeOrigin },
     setTimeout: (callback, delay) => { timer = { callback, delay }; },
     clearTimeout: () => { timer = undefined; },
@@ -55,6 +57,7 @@ function session(respond, rejectCompressed = false, openStream, timeOrigin) {
     advance: (elapsed) => { clock += elapsed; },
     get delay() { return timer?.delay; },
     move: (x) => listeners.get("pointermove")({ clientX: x, clientY: 40, pointerId: 1 }),
+    setHidden(hidden) { document.hidden = hidden; listeners.get("visibilitychange")(); },
     hide: () => listeners.get("pagehide")(),
     show: () => listeners.get("pageshow")(),
     changeContext(value) { context = value; presence.refresh(); },
@@ -65,6 +68,39 @@ function session(respond, rejectCompressed = false, openStream, timeOrigin) {
     await callback();
   } };
 }
+
+test("a background presenter keeps its draft available and withdraws it on workspace departure", async () => {
+  const client = session((input, call) => ({ presenceVersion: call, presenceSceneDelta: true, publishedVersion: input.live?.version ?? 1 }));
+  const { presence, sent, poll } = client;
+  const scene = { root: { tag: "component" }, options: {}, panels: { tabs: "branch tabs" } };
+  presence.publishLive(scene, true);
+  await poll();
+  const base = sent.at(-1).live.version;
+
+  client.setHidden(true);
+  await poll();
+  assert.equal(sent.at(-1).active, undefined, "hiding the tab does not retire the presentation");
+  assert.equal(sent.at(-1).live, undefined);
+  assert.equal(sent.at(-1).point, null);
+  presence.publishLive({ ...scene, panels: { tabs: "latest branch tabs" } }, true);
+  await poll();
+  assert.equal(sent.at(-1).live.delta.base, base);
+  assert.equal(sent.at(-1).live.delta.changes.tabs, "latest branch tabs");
+
+  client.changeContext("/api/workspaces/example/presence?path=other.xml");
+  presence.publishLive({ ...scene, panels: { tabs: "other tab active" } }, true);
+  await poll();
+  assert.equal(sent.at(-1).live.scene.panels.tabs, "other tab active");
+  assert.equal(sent.at(-1).live.dirty, true);
+
+  client.changeContext("/api/workspaces/other/presence");
+  assert.equal(sent.at(-1).active, false);
+  assert.equal(sent.at(-1).live, null);
+  assert.equal(client.delay, undefined);
+  client.setHidden(false);
+  await poll();
+  assert.equal(sent.at(-1).live, undefined, "a new branch never republishes the previous draft");
+});
 
 test("a streamed Play batch applies once, shares its POST acknowledgement, and stops on pagehide", async () => {
   const encoder = new TextEncoder();
@@ -112,25 +148,51 @@ test("a tree double-click is relayed as a single release and stays compatible wi
   }
 });
 
+test("a role change discards an old publication and lets the editor publish again in the same room", async () => {
+  let canPublish = false;
+  const { presence, poll, sent } = session((input) => {
+    if (input.live && !canPublish) throw Object.assign(new Error("Read only"), { status: 403 });
+    return { publishedVersion: input.live?.version };
+  });
+  const oldScene = { root: { tag: "component", attrs: { name: "Old" } }, options: {} };
+  presence.publishLive(oldScene);
+  await poll();
+  assert.equal(sent.at(-1).live.scene.root.attrs.name, "Old");
+  presence.refresh({ roleChanged: true });
+  await poll();
+  assert.equal(sent.at(-1).live, undefined, "the viewer cannot send the former editor's scene");
+
+  canPublish = true;
+  const newScene = { root: { tag: "component", attrs: { name: "New" } }, options: {} };
+  presence.refresh({ roleChanged: true });
+  presence.publishLive(newScene);
+  await poll();
+  assert.equal(sent.at(-1).live.scene.root.attrs.name, "New");
+});
+
 test("cursor packets and layout changes share one placement using the latest geometry", async () => {
   const frames = [], requests = [];
-  let left = 80, measurements = 0, point = [0.25, 0.5];
+  const listeners = new Map();
+  let left = 80, measurements = 0, labelReads = 0, point = [0.25, 0.5], name = "Presenter";
   const box = (left, width, height) => ({ left, top: 0, width, height });
   const element = () => ({ children: [], style: { setProperty() {} }, setAttribute() {}, toggleAttribute() {},
-    append(...nodes) { this.children.push(...nodes); }, remove() {}, namespaceURI: "svg", scrollWidth: 70, offsetHeight: 18 });
+    append(...nodes) { this.children.push(...nodes); }, remove() {}, namespaceURI: "svg",
+    get scrollWidth() { labelReads++; return 70; }, get offsetHeight() { labelReads++; return 18; } });
   const viewport = { clientLeft: 0, clientTop: 0, clientWidth: 800, clientHeight: 600,
     getBoundingClientRect() { measurements++; return box(0, 800, 600); } };
   const body = element();
   const install = runInNewContext(moduleSource + "\ninstallCanvasPresence", {
     document: { body, createElement: element, createElementNS: element, querySelector() {}, getElementById() {}, addEventListener() {},
+      fonts: { addEventListener(event, callback) { listeners.set(event, callback); } },
       documentElement: { clientWidth: 800, clientHeight: 600, addEventListener() {} } },
-    window: { requestAnimationFrame(callback) { return frames.push(callback); }, addEventListener() {} },
+    window: { requestAnimationFrame(callback) { return frames.push(callback); },
+      addEventListener(event, callback) { listeners.set(event, callback); } },
     crypto, browserUUID, AbortController, AbortSignal, URLSearchParams, toolbarCursorArea, performance,
     setTimeout(callback) { return requests.push(callback); }, clearTimeout() {},
   });
   const presence = install({ viewport, context: () => "/presence", scene: { querySelector: () => ({
     getScreenCTM: () => ({ a: 1, d: 1, e: left, f: 0 }), viewBox: { baseVal: { x: 0, y: 0, width: 200, height: 100 } },
-  }) }, request: async () => ({ json: async () => ({ peers: [{ id: "presenter", name: "Presenter", color: "#112233", point }] }) }) });
+  }) }, request: async () => ({ json: async () => ({ peers: [{ id: "presenter", name, color: "#112233", point }] }) }) });
   presence.refresh();
   await requests.shift()();
   point = [0.5, 0.5];
@@ -142,18 +204,30 @@ test("cursor packets and layout changes share one placement using the latest geo
   assert.equal(measurements, 0);
   frames.shift()();
   assert.equal(measurements, 1);
+  assert.equal(labelReads, 2);
   assert.equal(body.children[0].children[0].style.transform, "translate(240px, 50px)");
   presence.position();
   frames.shift()();
   assert.equal(measurements, 2, "a later layout change can schedule a fresh placement");
+  assert.equal(labelReads, 2, "repositioning a cursor should reuse its label size");
+  name = "Renamed presenter";
+  await requests.shift()();
+  frames.shift()();
+  assert.equal(labelReads, 4);
+  listeners.get("resize")();
+  frames.shift()();
+  assert.equal(labelReads, 6);
+  listeners.get("loadingdone")();
+  frames.shift()();
+  assert.equal(labelReads, 8);
 });
 
 test("followed scenes retain independent delta chains and ignore delayed absence or a switched stream", async () => {
   const id = "1".repeat(24);
-  const peer = { id };
+  const peer = { id, followKey: "a".repeat(24) };
   const scene = { root: { tag: "component" }, options: {}, panels: { states: "Map" } };
-  const initial = { id, version: 1, sceneVersion: 1, scene };
-  const delta = (version, base, changes) => ({ id, version, sceneVersion: version, delta: { base, changes } });
+  const initial = { ...peer, version: 1, sceneVersion: 1, scene };
+  const delta = (version, base, changes) => ({ ...peer, version, sceneVersion: version, delta: { base, changes } });
   const oldAbsent = Promise.withResolvers();
   const newerSnapshot = Promise.withResolvers();
   const encoder = new TextEncoder();
@@ -182,6 +256,7 @@ test("followed scenes retain independent delta chains and ignore delayed absence
   await poll();
   const absent = poll();
   await frame(3, delta(2, 1, { states: "Party" }));
+  assert.equal(liveUpdates.at(-1).peers[0].followKey, peer.followKey, "a streamed frame retains the key used to resume following on branch switch");
   await frame(4, delta(3, 2, { options: { playing: true } }));
   oldAbsent.resolve({ presenceVersion: 3, livePeers: [], liveView: null });
   await absent;
@@ -206,6 +281,64 @@ test("followed scenes retain independent delta chains and ignore delayed absence
   await frame(9, delta(8, 7, { states: "Stale" }));
   stream.close();
   assert.equal(views.at(-1).version, 7);
+});
+
+test("a decoded scene burst applies every delta and presents only the newest complete frame", async () => {
+  const id = "1".repeat(24);
+  const scene = { root: { tag: "component", key: "0", attrs: { size: "200,100" }, children: [] },
+    options: { observation: { scroll: [] } }, panels: { states: "Map" } };
+  const scroll = [["root:list", [0, 20]]];
+  const initial = { id, version: 1, sceneVersion: 1, scene };
+  let stream;
+  const encoder = new TextEncoder();
+  const { presence, views, sent, poll } = session((_input, call) => ({ presenceVersion: call, presenceSceneStream: true,
+    presenceSceneDelta: true, presenceObservationDelta: true,
+    livePeers: [{ id }], liveView: call === 1 ? initial : undefined }), false, () => new Response(
+    new ReadableStream({ start(controller) { stream = controller; } }), { headers: { "Content-Type": "application/x-ndjson" } },
+  ));
+  presence.watchLive(id);
+  await poll();
+  const record = (version, changes) => JSON.stringify({ presenceVersion: version, liveView: {
+    id, version, sceneVersion: version, delta: { base: version - 1, changes },
+  } }) + "\n";
+  const tail = record(4, { options: { playing: true } });
+  stream.enqueue(encoder.encode(record(2, { rootAttrs: [["0", "size", "220,100"]] }) +
+    record(3, { states: "Quest", observationDelta: { scroll } }) + tail.slice(0, 13)));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(views.map(({ version }) => version), [1, 3]);
+  assert.equal(views.at(-1).scene.root.attrs.size, "220,100");
+  assert.equal(views.at(-1).scene.panels.states, "Quest");
+  assert.equal(JSON.stringify(views.at(-1).scene.options.observation.scroll), JSON.stringify(scroll));
+  stream.enqueue(encoder.encode(tail.slice(13) + "invalid JSON\n"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(views.map(({ version }) => version), [1, 3, 4]);
+  assert.equal(views.at(-1).scene.options.playing, true);
+  await poll();
+  assert.equal(sent.at(-1).watch.sceneVersion, 4);
+  stream.close();
+});
+
+test("a streamed disappearance clears the old presenter before a restarted scene in the same chunk", async () => {
+  const id = "2".repeat(24);
+  const scene = { root: { tag: "component" }, options: {} };
+  let stream;
+  const { presence, liveUpdates, poll } = session(() => ({ presenceVersion: 10, presenceSceneStream: true,
+    livePeers: [{ id }], liveView: { id, version: 10, sceneVersion: 10, scene } }), false, () => new Response(
+    new ReadableStream({ start(controller) { stream = controller; } }), { headers: { "Content-Type": "application/x-ndjson" } },
+  ));
+  presence.watchLive(id);
+  await poll();
+  const lines = [
+    { presenceVersion: 11, liveView: { id, version: 11, sceneVersion: 10 } },
+    { presenceVersion: 12, liveView: null },
+    { presenceVersion: 13, liveView: { id, version: 1, sceneVersion: 1, scene: { ...scene, options: { playing: true } } } },
+  ];
+  stream.enqueue(new TextEncoder().encode(lines.map(line => JSON.stringify(line) + "\n").join("")));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(liveUpdates.slice(-3).map(({ view }) => view?.version ?? null), [10, null, 1]);
+  assert.deepEqual(liveUpdates.at(-2).peers.map(({ id }) => id), []);
+  assert.equal(liveUpdates.at(-1).view.scene.options.playing, true);
+  stream.close();
 });
 
 test("presence does not force document geometry until a pointer is available", async () => {
@@ -327,29 +460,76 @@ test("the publisher sends compact root attributes only after the server advertis
   }
 });
 
-test("the follower negotiates compact root attributes on both paths and recovers a lost base", async () => {
+test("the publisher sends transition samples without resending static options on a capable server", async () => {
+  const root = { tag: "component", key: "0", attrs: { size: "200,100" }, children: [] };
+  const sceneAt = time => ({ root, options: { device: "phone", observation: { scroll: [], frames: [["root", [{ name: "slide", time }]]] } } });
+  for (const presenceObservationDelta of [undefined, true]) {
+    const { presence, sent, poll } = session(input => ({ presenceSceneDelta: true, presenceObservationDelta,
+      publishedVersion: input.live?.version ?? 1 }));
+    const initial = sceneAt(1), next = sceneAt(2);
+    presence.publishLive(initial);
+    await poll();
+    presence.publishLive(next);
+    await poll();
+    assert.deepEqual(sent[0].live.scene, initial);
+    assert.deepEqual(sent[1].live.delta, { base: sent[0].live.version, changes: presenceObservationDelta
+      ? { observationDelta: { frames: next.options.observation.frames } } : { options: next.options } });
+  }
+});
+
+test("the publisher negotiates nested draft attribute deltas and uses full options on older servers", async () => {
+  const root = { tag: "component", key: "0", attrs: { size: "200,100" }, children: [] };
+  const path = "assets/Test/Child.xml", hash = "a".repeat(64);
+  const snapshot = (size) => ({ root, options: { templateDrafts: [[path, hash, { ...root, attrs: { size } }]] } });
+  const first = snapshot("201,100"), next = snapshot("210,100");
+  for (const presenceTemplateAttrs of [undefined, true]) {
+    const { presence, sent, poll } = session(input => ({ presenceSceneDelta: true, presenceTemplateAttrs,
+      publishedVersion: input.live?.version ?? 1 }));
+    presence.publishLive(first);
+    await poll();
+    presence.publishLive(next);
+    await poll();
+    assert.deepEqual(sent[0].live.scene, first);
+    assert.deepEqual(sent[1].live.delta, { base: sent[0].live.version, changes: presenceTemplateAttrs
+      ? { templateAttrs: [[0, [["0", "size", "210,100"]]]] } : { options: next.options } });
+  }
+});
+
+test("the follower negotiates compact root and draft attributes on both paths and recovers a lost base", async () => {
   const id = "presenter";
-  const scene = { root: { tag: "component", key: "0", attrs: { size: "200,100" }, children: [] }, options: {} };
+  const root = { tag: "component", key: "0", attrs: { size: "200,100" }, children: [] };
+  const scene = { root, options: { observation: { scroll: [] }, templateDrafts: [["assets/Test/Child.xml", "a".repeat(64), root]] } };
+  const scroll = [["root:list", [0, 20]]];
   const updates = [
     { id, version: 1, sceneVersion: 1, scene },
-    { id, version: 2, sceneVersion: 2, delta: { base: 1, changes: { rootAttrs: [["0", "size", "210,100"]] } } },
+    { id, version: 2, sceneVersion: 2, delta: { base: 1, changes: { rootAttrs: [["0", "size", "210,100"]],
+      observationDelta: { scroll }, templateAttrs: [[0, [["0", "size", "310,100"]]]] } } },
     { id, version: 4, sceneVersion: 4, delta: { base: 3, changes: { rootAttrs: [["0", "size", "230,100"]] } } },
   ];
   let opened;
   const { presence, sent, views, poll } = session((_body, call) => ({ presenceVersion: call, presenceSceneStream: true,
-    presenceSceneDelta: true, presenceRootAttrs: true, livePeers: [{ id }], liveView: updates[call - 1] }), false,
+    presenceSceneDelta: true, presenceRootAttrs: true, presenceObservationDelta: true, presenceTemplateAttrs: true,
+    livePeers: [{ id }], liveView: updates[call - 1] }), false,
   url => { opened = new URL(url, "http://fixture.invalid"); return new Response(null, { status: 204 }); });
   presence.watchLive(id);
   await poll();
   assert.equal(opened.searchParams.get("rootAttrs"), "1");
+  assert.equal(opened.searchParams.get("observationDelta"), "1");
+  assert.equal(opened.searchParams.get("templateAttrs"), "1");
   await poll();
   assert.equal(sent[1].watch.rootAttrs, true);
+  assert.equal(sent[1].watch.observationDelta, true);
+  assert.equal(sent[1].watch.templateAttrs, true);
   assert.equal(views.at(-1).scene.root.attrs.size, "210,100");
+  assert.equal(views.at(-1).scene.options.templateDrafts[0][2].attrs.size, "310,100");
+  assert.deepEqual(views.at(-1).scene.options.observation.scroll, scroll);
   await poll();
   assert.equal(views.at(-1).version, 2);
   await poll();
   assert.equal(sent[3].watch.sceneVersion, undefined);
   assert.equal(sent[3].watch.rootAttrs, undefined);
+  assert.equal(sent[3].watch.observationDelta, undefined);
+  assert.equal(sent[3].watch.templateAttrs, undefined);
 });
 
 test("the follower merges cumulative panel changes while retaining the prior canvas", async () => {
@@ -669,6 +849,33 @@ test("a Play scene publishes its session after the server advertises support", a
   assert.ok(sent[1].live.version > sent[0].live.version);
 });
 
+test("popup scroll negotiates with the server and sends only the latest menu position", async () => {
+  const key = "edit-options";
+  const scene = { options: {}, panels: { popup: key, popupScroll: [3, .5], inspector: "<aside>Menu</aside>" } };
+  for (const supported of [false, true]) {
+    const client = session(({ live, interactionSequence }) => ({
+      presencePopupScroll: supported, presenceSceneDelta: true, publishedVersion: live?.version,
+      interactionReliable: true, interactionSequence,
+    }));
+    client.presence.publishLive(scene);
+    await client.poll();
+    assert.equal(client.sent[0].live.scene.panels.popupScroll, undefined);
+    if (supported) {
+      await client.poll();
+      assert.deepEqual(client.sent[1].live.scene.panels.popupScroll, [3, .5]);
+      client.presence.publishLive({ ...scene, panels: { ...scene.panels, popupScroll: [4, .2] } });
+      await client.poll();
+      assert.deepEqual(client.sent[2].live.delta.changes, { popupScroll: [4, .2] });
+    }
+    client.presence.watchLive("presenter");
+    for (const index of [6, 7, 8]) {
+      assert.equal(client.presence.interact("presenter", { ...click(key), kind: "popup-scroll", value: [index, .1] }), supported);
+    }
+    await client.poll();
+    assert.deepEqual(client.sent.at(-1).interaction?.value, supported ? [8, .1] : undefined);
+  }
+});
+
 test("MovieClip sync negotiates before sending a checkpoint and keeps the fallback for older servers", async () => {
   const movies = [["root/0:0:0", { path: "assets/Test/Film.jta", frame: 2, elapsed: 16, reversed: false, repeated: false }]];
   const scene = { options: { playing: true, observation: { movies, frames: [] } } };
@@ -843,4 +1050,160 @@ test("an expired unconfirmed Play batch yields to newer queued commands without 
   assert.equal(c.sent[2].interaction.key, "newer");
   assert.equal(c.sent[2].interactionBatch, undefined);
   assert.ok(c.sent[2].interactionSequence > c.sent[1].interactionSequence);
+});
+
+test("closed follower side panels hide their cursors while central and toolbar screen fallbacks remain visible", () => {
+  const workspace = { dataset: {} };
+  const frame = { left: 0, top: 0, width: 1000, height: 800 };
+  const cursors = new Map(["library", "hierarchy", "inspector", "tabs", "topbar", "canvas"].map(area => [area, {
+    area, point: [.25, .25], screen: [.7, .6],
+    marker: { style: {}, toggleAttribute() {} },
+    label: { style: {}, scrollWidth: 80, offsetHeight: 18 },
+  }]));
+  const source = moduleSource.slice(moduleSource.indexOf("  function paintPositions()"), moduleSource.indexOf("  function paint(peers)"));
+  const paint = runInNewContext(source + "\npaintPositions", {
+    layer: { isConnected: true }, cursors, regions: new Map([["workspace", workspace]]),
+    appFrame: () => frame, canvasFrame: () => frame, followedCanvas: () => undefined,
+    regionFrame: area => area === "canvas" ? frame : null,
+    toolbarCursorArea, panelCursorControl() {}, regionElement() {}, frameOf() {},
+    within: ([x, y], box) => x >= box.left && x < box.left + box.width && y >= box.top && y < box.top + box.height,
+    clamp: (value, min, max) => Math.max(min, Math.min(max, value)),
+  });
+  paint();
+  assert.ok([...cursors.values()].every(({ marker }) => !marker.hidden));
+  workspace.dataset.fairyLayoutLibrary = "closed";
+  workspace.dataset.fairyLayoutInspector = "closed";
+  paint();
+  for (const area of ["library", "hierarchy", "inspector"]) assert.equal(cursors.get(area).marker.hidden, true, area);
+  for (const area of ["tabs", "topbar", "canvas"]) assert.equal(cursors.get(area).marker.hidden, false, area);
+  workspace.dataset.fairyLayoutLibrary = "open";
+  paint();
+  assert.equal(cursors.get("library").marker.hidden, false);
+  assert.equal(cursors.get("hierarchy").marker.hidden, false);
+  assert.equal(cursors.get("inspector").marker.hidden, true);
+});
+
+test("mirrored panel pointers keep their target on a resized pane and disappear when that row is scrolled out", () => {
+  const view = { left: 0, top: 0, width: 1000, height: 800 };
+  const panel = { box: { left: 30, top: 80, width: 220, height: 490 }, contains: () => true,
+    matches: selector => selector === "[data-fairy-live-panel]" };
+  const scroller = { box: { left: 30, top: 150, width: 220, height: 390 } };
+  const control = { box: { left: 50, top: 178, width: 160, height: 20 },
+    closest: selector => selector.includes(".component-list") ? scroller : undefined };
+  panel.querySelector = () => control;
+  const followed = { id: "presenter", path: "assets/Test/Shown.xml", revision: 4,
+    viewport: { contains: () => false, getBoundingClientRect: () => view } };
+  const key = "view-presenter-1";
+  const source = (start, end) => moduleSource.slice(moduleSource.indexOf(start), moduleSource.indexOf(end));
+  const cursors = new Map();
+  let reads = 0;
+  const region = new Map([["library", panel]]);
+  const state = {
+    url: "/presence?path=assets%2FTest%2FGuest.xml", pointer: { position: [90, 188], target: control },
+    document: { elementFromPoint: () => control }, artwork: {}, layer: { isConnected: true },
+    followedCanvas: () => followed, watched: { id: followed.id }, sharesFollowedPanelCursors: true, appFrame: () => view, canvasFrame: () => view,
+    mirroredAreas: new Set(["library"]), regions: region, regionElement: (name) => region.get(name),
+    regionFrame: (name) => region.get(name)?.box, frameOf(node) { reads++; return node?.box; },
+    toolbarCursorArea, toolbarCursorSelector, panelCursorAt: () => ({ key, control }),
+    panelCursorControl, panelPopupCursorAt: () => null, validPanelPopupCursorKey, cursors,
+    clamp: (value, min, max) => Math.max(min, Math.min(max, value)),
+    within: ([x, y], box) => x >= box.left && x < box.left + box.width && y >= box.top && y < box.top + box.height,
+  };
+  runInNewContext(source("  function coordinates()", "  function schedule(") +
+    source("  function paintPositions()", "  function paint(peers)"), state);
+  const packet = JSON.parse(JSON.stringify(state.coordinates()));
+  assert.deepEqual(packet.target, { key, point: [.25, .5] });
+  assert.deepEqual(packet.watchedCanvas, [followed.path, followed.revision]);
+  state.sharesFollowedPanelCursors = false;
+  assert.equal(state.coordinates().watchedCanvas, undefined, "an older server still accepts the cursor packet");
+
+  scroller.box.width = panel.box.width = 330;
+  control.box = { left: 70, top: 195, width: 280, height: 32 };
+  for (let index = 0; index < 8; index++) cursors.set(index, { ...packet, canvasId: followed.id, followedOnly: true,
+    marker: { style: {}, toggleAttribute() {} }, label: { style: {}, scrollWidth: 60, offsetHeight: 18 } });
+  reads = 0;
+  state.paintPositions();
+  assert.equal(reads, 2, "both rectangles are read once for all viewers on the same control");
+  assert.equal(cursors.get(0).marker.style.transform, "translate(140px, 211px)");
+  control.box.top = 105;
+  state.paintPositions();
+  assert.ok([...cursors.values()].every(({ marker }) => marker.hidden), "the panel header is outside the row's scroller");
+});
+
+test("moving over a followed canvas publishes its position and hides stale positions on a new tab", () => {
+  const target = {};
+  const clip = { left: 100, top: 30, width: 900, height: 700 };
+  const svg = (scale, left, top) => ({
+    viewBox: { baseVal: { x: 0, y: 0, width: 400, height: 240 } },
+    getScreenCTM: () => ({ a: scale, d: scale, e: left, f: top }),
+  });
+  const followed = { id: "presenter", path: "assets/Test/Current.xml", revision: 7, svg: svg(2, 160, 75),
+    viewport: { contains: (hit) => hit === target, getBoundingClientRect: () => clip } };
+  const slice = (from, to) => moduleSource.slice(moduleSource.indexOf(from), moduleSource.indexOf(to));
+  const pointer = { position: [360, 195], target };
+  const app = { left: 0, top: 0, width: 1000, height: 800 };
+  const ownSvg = svg(1, 50, 50);
+  const area = new Map();
+  const marker = { style: {}, toggleAttribute() {} };
+  const canvasState = {
+    document: { elementFromPoint: () => target }, followedCanvas: () => followed, panelPopupCursorAt, toolbarCursorArea,
+    pointer, watched: { id: "presenter" }, sharesFollowedCursors: true, appFrame: () => app,
+    art: () => ownSvg, regionFrame: () => app, canvasFrame: () => app, regions: new Map(), regionElement: () => null,
+    layer: { isConnected: true }, cursors: area,
+    clamp: (value, min, max) => Math.max(min, Math.min(max, value)),
+    within: ([x, y], box) => x >= box.left && x < box.left + box.width && y >= box.top && y < box.top + box.height,
+  };
+  runInNewContext(slice("function artFrame(", "function installCanvasPresence(") +
+    slice("  function coordinates()", "  function schedule(") + slice("  function paintPositions()", "  function paint(peers)"), canvasState);
+  const location = JSON.parse(JSON.stringify(canvasState.coordinates()));
+  assert.deepEqual(location, { area: "canvas", point: [.25, .25], watchedCanvas: [followed.path, followed.revision] });
+  canvasState.sharesFollowedCursors = false;
+  assert.equal(canvasState.coordinates(), null, "older servers do not get misprojected followed points");
+
+  area.set("viewer", { ...location, canvasId: followed.id, liveId: "viewer", followedOnly: true,
+    marker, label: { style: {}, scrollWidth: 70, offsetHeight: 18 } });
+  followed.svg = svg(1, 180, 150);
+  canvasState.paintPositions();
+  assert.equal(marker.style.transform, "translate(280px, 210px)");
+  assert.equal(marker.hidden, false);
+  followed.path = "assets/Test/Other.xml";
+  canvasState.paintPositions();
+  assert.equal(marker.hidden, true);
+
+  const optionKey = "popup:edit-token:2";
+  const popupBox = { left: 290, top: 145, width: 110, height: 100 };
+  const optionBox = { left: 300, top: 170, width: 100, height: 40 };
+  const menu = {
+    area: "inspector", key: optionKey, mirrored: true,
+    viewport: { box: popupBox }, control: { box: optionBox },
+  };
+  canvasState.sharesPopupCursors = true;
+  canvasState.panelPopupCursorAt = () => menu;
+  canvasState.frameOf = (node) => node?.box;
+  const popupLocation = JSON.parse(JSON.stringify(canvasState.coordinates()));
+  assert.deepEqual(popupLocation, {
+    area: "inspector", point: [.6, .625], target: { key: optionKey, point: [.6, .625] },
+    watchedCanvas: [followed.path, followed.revision],
+  });
+  const workspace = { dataset: {} };
+  canvasState.regions.set("workspace", workspace);
+  canvasState.validPanelPopupCursorKey = validPanelPopupCursorKey;
+  let popupVisible = true;
+  canvasState.panelPopupCursorControl = () => popupVisible ? menu : undefined;
+  area.set("viewer", { ...area.get("viewer"), ...popupLocation, screen: [.8, .8] });
+  optionBox.left = 620;
+  popupBox.left = 610;
+  canvasState.paintPositions();
+  assert.equal(marker.style.transform, "translate(680px, 195px)");
+  workspace.dataset.fairyLayoutInspector = "closed";
+  canvasState.paintPositions();
+  assert.equal(marker.hidden, true);
+  workspace.dataset.fairyLayoutInspector = "open";
+  popupVisible = false;
+  canvasState.paintPositions();
+  assert.equal(marker.hidden, true, "a closed popup cannot place its cursor through the screen fallback");
+  popupVisible = true;
+  optionBox.top = 280;
+  canvasState.paintPositions();
+  assert.equal(marker.hidden, true, "a row outside the visible list cannot place its cursor");
 });

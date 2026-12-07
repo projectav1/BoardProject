@@ -4,7 +4,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { parseXml } from "../lib/fairy-project.mjs";
 import { installFairyLiveView } from "../widgets/studio/fairy-live-view.mjs";
-import { previewObservation, previewViewport, refreshPreviewClips, refreshPreviewSafeArea, renderPreview } from "../widgets/studio/fairy-preview.mjs";
+import { equivalentPreviewDevice, previewDeviceProfile, previewObservation, previewProfileOrientation, previewViewport, refreshPreviewClips, refreshPreviewSafeArea, renderPreview } from "../widgets/studio/fairy-preview.mjs";
 import { sizeCanvasArtwork } from "../widgets/studio/fairy-viewport.mjs";
 
 const source = [1920, 1080];
@@ -137,10 +137,10 @@ test("the Safe Area guide toggles in place from hidden Full frame without changi
 const editor = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8");
 const section = (start, end) => editor.slice(editor.indexOf(start), editor.indexOf(end, editor.indexOf(start)));
 
-function canvasFixture({ orientation = "3", initialDevice = 0 } = {}) {
+function canvasFixture({ orientation = "3", initialDevice = 0, phoneName = name, profiles = [profile] } = {}) {
   const devices = [{ name: "Apple iPhone 8", resolutionX: 1334, resolutionY: 750 },
     { name: "Apple iPhone 8 Plus", resolutionX: 1920, resolutionY: 1080 },
-    { name, resolutionX: 2436, resolutionY: 1125 }];
+    { name: phoneName, resolutionX: 2436, resolutionY: 1125 }];
   const adaptation = { ...settings, devices };
   const select = (entries, value) => {
     const control = element();
@@ -194,14 +194,16 @@ function canvasFixture({ orientation = "3", initialDevice = 0 } = {}) {
     queueLiveCanvas() { state.shares++; },
     updateWorkspaceLinks: noop,
     refreshPreviewSafeArea() { state.guideUpdates++; return true; },
-    catalog: { deviceProfiles: [profile] }, element, options: select, t: (_tr, en) => en,
+    catalog: { deviceProfiles: profiles }, element, options: select, t: (_tr, en) => en,
+    previewDeviceProfile, previewProfileOrientation,
     isCanvasEdit: () => true, previewFit: true, zoom: 1, editorOverflow: [0, 0, 0, 0],
     canvasPan: { reset: noop, apply: noop }, canvasNotes: { insets: () => [], paint: noop },
     canvasPresence: { refresh: noop }, canvasLiveView: { refresh: noop }, paintResizeHandles: noop,
     zoomPercent: { format: String }, sizeCanvasArtwork,
     drawPreview(view) {
       state.draws++;
-      state.dimensions = previewViewport(source, adaptation, [profile], { device: device.value, orientation: safeArea.orientation }).size;
+      state.viewport = previewViewport(source, adaptation, profiles, { device: device.value, orientation: safeArea.orientation });
+      state.dimensions = state.viewport.size;
       state.previewResult = { committed: true, safeAreaPixels: { width: 100, height: 80 } };
       state.lastLivePaint = { owner: state.current, layout: { showSafeArea: state.safeArea.show } };
       state.commitFrame(view);
@@ -285,6 +287,27 @@ test("changing the device or orientation from the Safe Area strip keeps the disp
   assert.deepEqual(centerOf(svg), initialCenter);
 });
 
+test("changing to an aliased portrait-only device keeps the guide and menu on its supported orientation", () => {
+  const { state, device, strip } = canvasFixture({
+    phoneName: "Apple iPhone X (2436 x 1125)", profiles: [{ ...profile, orientations: profile.orientations.slice(0, 1) }],
+  });
+  state.showStrip("safe");
+  device.selectedIndex = 2;
+  device.dispatchEvent(new Event("change"));
+
+  const orientation = strip.children[1];
+  assert.equal(orientation.value, "1");
+  assert.deepEqual(Array.from(orientation.options).filter(({ disabled }) => disabled).map(({ value }) => value), ["3", "4", "2"]);
+  assert.equal(state.viewport.orientation, 1);
+  assert.deepEqual(state.viewport.physicalSize, [1125, 2436]);
+  assert.deepEqual(state.viewport.safeAreaPixels, profile.orientations[0].safeArea);
+
+  device.selectedIndex = 0;
+  device.dispatchEvent(new Event("change"));
+  assert.equal(strip.children[1].value, "3");
+  assert.equal(state.viewport.orientation, 3);
+});
+
 test("device changes reuse the canvas only when the resolution and Safe Area are identical", () => {
   const { state, device, strip, svg } = canvasFixture();
   const presets = ["Apple iPhone 8", "Equivalent preset", "Notched preset"].map(name => ({ name, resolutionX: 1334, resolutionY: 750 }));
@@ -292,9 +315,9 @@ test("device changes reuse the canvas only when the resolution and Safe Area are
   state.catalog.deviceProfiles.push({ ...presets.at(-1), orientations: [
     { orientation: 3, safeArea: { x: 30, y: 0, width: 1304, height: 750 } },
   ] });
-  Object.assign(state, { busy: false, opening: false, drag: undefined, numberEdit: undefined, numberCommit: undefined, previewViewport });
+  Object.assign(state, { busy: false, opening: false, drag: undefined, numberEdit: undefined, numberCommit: undefined, equivalentPreviewDevice });
   Object.assign(state.lastLivePaint.layout, { device: device.value, orientation: "3" });
-  state.previewResult.sourceSize = source;
+  state.lastLivePaint.sourceRoot = { attrs: { size: source.join(",") } };
   state.showStrip("safe");
   strip.children.at(-1).textContent = "1334 × 750 px safe area";
   const before = { draws: state.draws, shares: state.shares, center: centerOf(svg) };
@@ -376,10 +399,12 @@ test("opening Safe Area and toggling its guide keep the scene and share the new 
   assert.equal(state.lastLivePaint.layout.showSafeArea, false);
   assert.equal(state.shares, 2);
   assert.deepEqual(centerOf(svg), center);
+  state.fitCanvas();
   state.previewRendering = true;
   checkbox.checked = true;
   checkbox.dispatchEvent(new Event("change"));
-  assert.equal(state.draws, draws + 1);
+  assert.equal(state.draws, draws);
+  assert.equal(state.previewFit, true);
   assert.equal(state.lastLivePaint.layout.showSafeArea, true);
 });
 

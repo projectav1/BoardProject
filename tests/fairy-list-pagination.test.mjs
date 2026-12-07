@@ -12,7 +12,10 @@ function element(tag) {
     get firstElementChild() { return this.children[0]; },
     get childElementCount() { return this.children.length; },
     get isConnected() { return this.parentNode?.isConnected ?? false; },
-    setAttribute(name, value) { attributes.set(name, String(value)); },
+    setAttribute(name, value) {
+      attributes.set(name, String(value));
+      if (name === "data-fairy-list-item") this.dataset.fairyListItem = String(value);
+    },
     getAttribute(name) { return attributes.get(name) ?? null; },
     hasAttribute(name) { return attributes.has(name); },
     removeAttribute(name) { attributes.delete(name); },
@@ -187,7 +190,7 @@ test("Play relayouts the refresh header during a bounded pull and removes it aft
 });
 
 async function fixture({
-  sizes = regular, columns = 2, rows = 1, fit = false, overflow = "", options = {}, mount = createMount(), nested = false,
+  sizes = regular, columns = 2, rows, fit = false, overflow = "", options = {}, mount = createMount(), nested = false,
   outerScroll = false, layout = "pagination", engine, view = [118, 68], gaps = [5, 6], paintRows = false,
 } = {}) {
   const resources = sizes.map((_, index) => ({
@@ -202,7 +205,8 @@ async function fixture({
   const listComponent = { path: "assets/Test/Pagination.xml", root: parseXml(`<component size="400,240">
     <controller name="page" pages="0,One,1,Two,2,Three" selected="1" homePageType="specific" homePage="1"/>
     <displayList>
-      <list id="list" size="${view}" layout="${layout}" lineItemCount="${columns}" lineItemCount2="${rows}"
+      <list id="list" size="${view}" layout="${layout}" lineItemCount="${columns}"
+        ${layout === "flow_vt" && rows === undefined ? "" : `lineItemCount2="${rows ?? 1}"`}
         margin="3,5,7,11" colGap="${gaps[0]}" lineGap="${gaps[1]}" align="center" vAlign="bottom"
         autoItemSize="${fit}" pageController="page" ${overflow}>
         ${resources.map(({ packageId, id }) => `<item url="ui://${packageId}${id}"/>`).join("")}
@@ -235,11 +239,72 @@ function rowBoxes(artwork) {
   ].map((value) => Number(value.toFixed(4))));
 }
 
+function paintedListRows(artwork) {
+  return artwork.filter((node) => node.getAttribute("fill") === "rgba(152,122,188,1)").map((paint) => {
+    let x = 0, y = 0;
+    for (let node = paint; node; node = node.parentNode) {
+      if (!node.getAttribute("transform")?.startsWith("translate(")) continue;
+      const [tx, ty] = position(node);
+      x += tx;
+      y += ty;
+    }
+    return [x, y, Number(paint.getAttribute("width")), Number(paint.getAttribute("height"))];
+  });
+}
+
 function scrollContent(artwork) {
   const pane = artwork.find((node) => node.getAttribute("data-fairy-scroll") === "horizontal");
   assert.ok(pane);
   return pane.children.at(-1);
 }
+
+test("Safe Area applies to list rows and real component children while preserving Loader content", async () => {
+  const children = `customData='{"safeArea":0,"applyToChildren":true}'`;
+  const template = { path: "assets/Test/Row.xml", root: parseXml(`<component size="30,20"><displayList>
+    <graph id="ink" type="rect" xy="4,5" size="8,10" lineSize="0" fillColor="#119922"/>
+  </displayList></component>`) };
+  const catalog = { engine: "Unity", resources: [{ path: template.path, packageId: "listtest", packageName: "Test",
+    id: "row", name: "Row.xml", kind: "component" }] };
+  const component = { path: "assets/Test/SafeArea.xml", root: parseXml(`<component size="100,100"><displayList>
+    <list id="list" xy="0,0" size="60,30" layout="column" overflow="scroll" scrollBar="visible" margin="2,0,3,0" align="center"
+      defaultItem="ui://listtestrow" autoItemSize="false" ${children}><item/><item/></list>
+    <loader id="loader" xy="0,60" size="30,20" url="ui://listtestrow" ${children}/>
+    <component id="instance" xy="60,60" src="row" ${children}/>
+  </displayList></component>`) };
+  for (const playing of [false, true]) {
+    const mount = createMount();
+    async function draw(safeArea) {
+      const result = await renderPreview({ mount, component, catalog, loadComponent: () => template, onSelect() {}, onOpen() {},
+        options: { safeArea, ...(playing && { onInteraction() {} }) } });
+      assert.equal(result.committed, true);
+      assert.deepEqual(result.diagnostics, []);
+      const artwork = [...descendants(mount)];
+      if (playing) {
+        const pane = artwork.find((node) => node.getAttribute("data-fairy-scroll") === "vertical");
+        pane.parentNode.listeners.get("wheel")({ deltaX: 0, deltaY: 100000, deltaMode: 0, preventDefault() {}, stopPropagation() {} });
+        assert.deepEqual(position(pane.children.at(-1)), [0, -12]);
+      }
+      return artwork.filter((node) => node.getAttribute("fill") === "rgba(17,153,34,1)").map((ink) => {
+        const transforms = [];
+        for (let node = ink; node && node !== mount; node = node.parentNode) {
+          const transform = node.getAttribute("transform");
+          if (transform) transforms.push(transform);
+        }
+        return transforms;
+      });
+    }
+    const normal = await draw(false);
+    const inset = await draw([10, 20, 80, 60]);
+    assert.equal(inset.length, 4);
+    const normalized = (value) => value.replace(/-?\d+(?:\.\d+)?/g, (part) => String(Number(Number(part).toFixed(4))));
+    assert.deepEqual(inset.slice(0, 2).map((row) => normalized(row.find((transform) => transform.startsWith("matrix(")) ?? "")),
+      ["matrix(0.6 0 0 0.6 26 22)", "matrix(0.6 0 0 0.6 26 34)"]);
+    assert.equal(inset[0][0], normal[0][0]);
+    assert.equal(inset[1][0], normal[1][0]);
+    assert.deepEqual(inset[2], normal[2]);
+    assert.match(normalized(inset[3][0]), playing ? /translate\(13\.2 23\)/ : /translate\(13 23\)/);
+  }
+});
 
 test("hard list clips exclude partial device pixels before first paint and as the canvas moves", async () => {
   const clock = frameClock();
@@ -501,14 +566,19 @@ test("Play list range selection keeps FairyGUI's last clicked index through redr
   const template = { path: "assets/Test/Slot.xml", root: parseXml(`<component size="20,20" extention="Button">
     <controller name="button" pages="0,up,1,down"/><displayList/><Button mode="Check"/>
   </component>`) };
+  const common = { path: "assets/Test/Action.xml", root: parseXml(`<component size="20,20" extention="Button">
+    <displayList/><Button mode="Common"/>
+  </component>`) };
   const catalog = { resources: [{ id: "slot", kind: "component", name: "Slot.xml", path: template.path,
-    packageId: "listtest", packageName: "Test" }] };
+    packageId: "listtest", packageName: "Test" },
+  { id: "action", kind: "component", name: "Action.xml", path: common.path, packageId: "listtest", packageName: "Test" }] };
   const shift = { shiftKey: true };
-  async function run(mode) {
+  async function run(mode, mixed = false) {
     const mount = createMount();
+    const items = mixed ? '<item/><item/><item url="ui://listtestaction"/><item/><item/><item/>' : "<item/>".repeat(6);
     const component = { path: "assets/Test/Inventory.xml", root: parseXml(`<component size="180,100"><displayList>
       <list id="inventory" size="180,100" defaultItem="ui://listtestslot" selectionMode="${mode}" renderOrder="descent">
-        ${"<item/>".repeat(6)}
+        ${items}
       </list></displayList></component>`) };
     const interactions = new Map();
     const options = { interactions, playSession: Symbol(), onInteraction: ({ key, value }) => interactions.set(key, value) };
@@ -525,9 +595,9 @@ test("Play list range selection keeps FairyGUI's last clicked index through redr
       fire(button === 0 ? "click" : "auxclick");
     }
     async function redraw() {
-      const result = await renderPreview({ mount, component, catalog, loadComponent: () => template, options });
+      const result = await renderPreview({ mount, component, catalog, loadComponent: (path) => path === common.path ? common : template, options });
       assert.equal(result.committed, true);
-      rows = new Map([...descendants(mount)].filter((row) => row.hasAttribute("aria-pressed"))
+      rows = new Map([...descendants(mount)].filter((row) => row.getAttribute("role") === "button")
         .map((row) => [Number(row.getAttribute("data-fairy-play-key").split("/").at(-1)), row]));
       return Array.from(rows).filter(([, row]) => row.getAttribute("aria-pressed") === "true")
         .map(([index]) => index).sort((a, b) => a - b);
@@ -539,6 +609,26 @@ test("Play list range selection keeps FairyGUI's last clicked index through redr
   const fresh = await run("multipleSingleClick");
   fresh.activate(4, shift);
   assert.deepEqual(await fresh.redraw(), [4]);
+
+  const singleMixed = await run("single", true);
+  singleMixed.activate(0);
+  assert.deepEqual(await singleMixed.redraw(), [0]);
+  singleMixed.activate(2);
+  assert.deepEqual(await singleMixed.redraw(), [], "a Common button clears the single selection without selecting itself");
+
+  const rangeMixed = await run("multiple", true);
+  rangeMixed.activate(0);
+  rangeMixed.activate(2, {}, 2);
+  assert.deepEqual(await rangeMixed.redraw(), [], "right-clicking a Common button clears other selected rows");
+  rangeMixed.activate(4, shift);
+  assert.deepEqual(await rangeMixed.redraw(), [3, 4], "the last clicked Common row starts the range but stays unselected");
+
+  const toggleMixed = await run("multipleSingleClick", true);
+  toggleMixed.activate(0);
+  toggleMixed.activate(2);
+  assert.deepEqual(await toggleMixed.redraw(), [0], "toggle mode keeps the previous selection");
+  toggleMixed.activate(4, shift);
+  assert.deepEqual(await toggleMixed.redraw(), [0, 3, 4]);
 
   const inventory = await run("multipleSingleClick");
   inventory.activate(0);
@@ -574,6 +664,31 @@ test("Play list range selection keeps FairyGUI's last clicked index through redr
   assert.deepEqual(await multiple.redraw(), [5]);
 });
 
+test("Edit opens the exact list or tree row for both inherited and explicit templates", async () => {
+  const resources = ["standard", "alternate"].map((id) => ({
+    id, path: id + ".xml", packageId: "listtest", kind: "component",
+  }));
+  const template = parseXml('<component size="55,20"><displayList/></component>');
+  for (const tag of ["list", "tree"]) {
+    const mount = createMount(), opened = [];
+    const component = { path: "page.xml", root: parseXml(`<component size="100,80"><displayList>
+      <${tag} id="rows" size="100,80" defaultItem="ui://listteststandard">
+        <item name="inherited"/><item name="explicit" url="ui://listtestalternate"/>
+      </${tag}></displayList></component>`) };
+    const list = component.root.children[0].children[0];
+    const result = await renderPreview({ mount, component, catalog: { resources },
+      loadComponent: (path) => ({ path, root: template }), onSelect() {}, onOpen: (key) => opened.push(key) });
+    assert.equal(result.committed, true, tag);
+    const group = [...descendants(mount)].find((node) => node.getAttribute("data-fairy-key") === list.key);
+    const rows = [...descendants(group)].filter((node) => node.hasAttribute("data-fairy-list-item"));
+    for (const row of rows) {
+      assert.equal(row.firstElementChild.getAttribute("pointer-events"), "all");
+      group.listeners.get("dblclick")({ target: { closest: () => row } });
+    }
+    assert.deepEqual(opened, list.children.map(({ key }) => key), tag);
+  }
+});
+
 test("pagination lays out every page with default, visible, and hidden overflow", async () => {
   const expected = [[7, 3, 36, 20], [48, 3, 31, 17], [107, 3, 40, 21], [152, 3, 22, 17], [207, 3, 47, 18]];
   for (const overflow of ["", 'overflow="visible"', 'overflow="hidden"']) {
@@ -599,13 +714,45 @@ test("pagination matches native fitted sizes, row wrapping, and bottom alignment
     { columns: 3, rows: 3, fit: true, sizes: regular.slice(0, 2),
       expected: [[7, 41, 51, 16], [63, 41, 44, 16]] },
     { columns: 0, rows: 2, fit: true, sizes: fractional,
-      expected: [[7, 3, 49.2, 27], [7, 36, 46.75, 27], [59, 36, 22.25, 27], [107, 3, 68.2, 27], [107, 36, 39, 27], [151, 36, 45, 27]] },
+      expected: [[7, 3, 49.2, 15.25], [7, 24.25, 46.75, 17.5], [59, 24.25, 22.25, 14.5], [107, 3, 68.2, 17.25], [107, 26.25, 39, 19], [151, 26.25, 45, 14]] },
     { columns: 0, rows: 0, fit: false, sizes: fractional,
       expected: [[7, 3, 49.2, 15.25], [7, 24.25, 46.75, 17.5], [59, 24.25, 22.25, 14.5], [107, 3, 68.2, 17.25], [107, 26.25, 39, 19], [151, 26.25, 45, 14]] },
     { columns: 2, rows: 0, fit: true, sizes: [[42, 63], [45, 23], [45, 17]],
       expected: [[107, 3, 46, 63], [158, 3, 49, 23], [207, 3, 100, 17]] },
   ];
   for (const { expected, ...layout } of cases) assert.deepEqual(rowBoxes(await fixture(layout)), expected, JSON.stringify(layout));
+});
+
+test("pagination preserves Editor fractional row fitting while Unity Play uses floored heights", async () => {
+  const sizes = [[31, 10], [20, 29], [45, 18], [22, 36], [66, 18], [10, 15], [17, 16], [7, 33]];
+  const layout = { sizes, view: [119.25, 101.5], rows: 3, fit: true, paintRows: true, engine: "Unity" };
+  const play = { onInteraction() {}, playSession: Symbol() };
+  for (const [options, expectedHeight, expectedStride] of [[{}, Math.fround(99.5 / 3), 31], [play, 33, 30]]) {
+    const rows = paintedListRows(await fixture({ ...layout, options, columns: 3, gaps: [-5, -3] }));
+    assert.equal(rows.length, sizes.length);
+    for (const [index, [, y, , height]] of rows.entries()) {
+      assert.equal(height, expectedHeight);
+      assert.equal(y - rows[0][1], Math.floor(index / 3) * expectedStride);
+    }
+  }
+  const edit = paintedListRows(await fixture({ ...layout, columns: 0, gaps: [4, 3] }));
+  assert.deepEqual(edit.map(([, , , height]) => height), sizes.map(([, height]) => height));
+  const playing = paintedListRows(await fixture({ ...layout, options: play, columns: 0, gaps: [4, 3] }));
+  assert.deepEqual(playing.map(([, , , height]) => height), sizes.map(() => 29));
+});
+
+test("vertical flow prioritizes the second count when present, including automatic wrapping at zero", async () => {
+  const sizes = Array.from({ length: 7 }, () => [20, 24]);
+  for (const options of [{}, { onInteraction() {}, playSession: Symbol() }]) {
+    const layout = { sizes, layout: "flow_vt", view: [118, 78], gaps: [5, 1], options, engine: "Unity", paintRows: true };
+    const legacy = paintedListRows(await fixture({ ...layout, columns: 2 }));
+    const second = paintedListRows(await fixture({ ...layout, columns: 7, rows: 2 }));
+    assert.deepEqual(second, legacy);
+    assert.equal(second[1][0], second[0][0]);
+    assert.ok(second[2][0] > second[1][0]);
+    const automatic = paintedListRows(await fixture({ ...layout, columns: 7, rows: 0 }));
+    assert.deepEqual(automatic, paintedListRows(await fixture({ ...layout, columns: 0 })));
+  }
 });
 
 test("fitted list rows use the rounding measured in FairyGUI Edit and Unity Play", async () => {
@@ -1184,6 +1331,38 @@ test("the scrollbar wrapper pages outside the authored bar locally and remotely"
   assert.equal(applyObservedPreviewScroll(follower, component.root, Symbol(), [[key, [0, 150]]]), undefined);
   assert.equal(applyObservedPreviewScroll(follower, component.root, playSession, [[key, [0, 150]], ["removed", [0, 10]]]), undefined);
   assert.deepEqual(position(content), [0, 0], "an unsupported sample does not partially move a known pane");
+});
+
+test("scrollbar grip sizes and positions follow FairyGUI in both directions", async () => {
+  const cases = [
+    [26, 44, 22, 12, 9, 8, 8],
+    [26, 46, 23, 13, 1, 3.5, 4],
+    [30, 44, 22, 15, 7, 6.5, 6],
+    [30, 58, 29, 14, 14, 10.5, 10],
+  ];
+  for (const [axis, direction] of ["horizontal", "vertical"].entries()) {
+    const pair = (length, cross) => axis === 0 ? [length, cross] : [cross, length];
+    const url = "ui://scroll00bar";
+    for (const [extent, content, track, length, offset, editorPosition, unityPosition] of cases) {
+      const bar = { path: "bar", root: parseXml(`<component size="${pair(extent, 8)}" extention="ScrollBar">
+        <displayList><graph id="track" name="bar" xy="${pair(3, 0)}" size="${pair(track, 8)}" type="rect"/>
+        <graph id="thumb" name="grip" xy="0,0" size="${pair(5, 8)}" type="rect"/></displayList><ScrollBar/>
+      </component>`) };
+      const component = { path: "pane", root: parseXml(`<component size="${pair(extent, 100)}" overflow="scroll"
+        scroll="${direction}" scrollBar="visible" scrollBarRes="${axis === 0 ? ',' + url : url + ','}">
+        <displayList><graph id="body" xy="0,0" size="${pair(content, 20)}" type="rect"/></displayList>
+      </component>`) };
+      for (const [engine, expected] of [["", editorPosition], ["Unity", unityPosition]]) {
+        const mount = createMount();
+        const catalog = { engine, resources: [{ packageId: "scroll00", id: "bar", path: "bar", kind: "component" }] };
+        await renderPreview({ mount, component, catalog, loadComponent: () => bar,
+          options: { onInteraction() {}, observation: { scroll: [["root:component", pair(offset, 0)]] } } });
+        const grip = [...descendants(mount)].find((node) => node.getAttribute("role") === "scrollbar");
+        assert.equal(Number(grip.firstElementChild.getAttribute(axis === 0 ? "width" : "height")), length);
+        assert.equal(position(grip)[axis], expected);
+      }
+    }
+  }
 });
 
 test("page-mode scrollbar grip uses directional thresholds on a short last page", async () => {

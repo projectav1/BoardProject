@@ -7,13 +7,38 @@ export function matrixControllers(root) {
     .map(({ attrs, pages }) => ({ name: attrs.name, label: attrs.alias || attrs.name, pages }));
 }
 
-export function matrixArtworkSignature(art) {
-  if (!art?.outerHTML) return;
-  const markup = art.outerHTML.replace(/<[^>]*>/g, (tag) => tag.replace(
-    /((?:\sid="|\bhref="#|url\(#)fairy-)\d+-(?=\d+[")])/g, "$1"));
+export function createMatrixArtworkImageIndex() {
+  const images = new Map();
+  let length = 0;
+  return (source) => {
+    const found = images.get(source);
+    if (found !== undefined) return found;
+    if (length + source.length > 24 * 1024 * 1024) return;
+    const id = images.size;
+    length += source.length;
+    // Copy the value so a short image does not retain its entire serialized SVG.
+    images.set(JSON.parse(JSON.stringify(source)), id);
+    return id;
+  };
+}
+
+export function matrixArtworkSignature(art, imageIndex) {
+  const source = art?.outerHTML;
+  if (!source) return;
+  let markup = source;
+  if (imageIndex) {
+    // Double literal separators so they cannot be mistaken for image references.
+    markup = source.replaceAll("\u0001", "\u0001\u0001").replace(
+      /\bhref="(data:image\/[\w.+-]+;base64,[^"]+)"/g, (attribute, image) => {
+        const id = imageIndex(image);
+        return id === undefined ? attribute : `href="\u0001${id};"`;
+      });
+  }
+  markup = markup.replace(/<[^>]*>/g, (tag) => tag.includes("fairy-") ? tag.replace(
+    /((?:\sid="|\bhref="#|url\(#)fairy-)\d+-(?=\d+[")])/g, "$1") : tag);
   const fields = [...(art.querySelectorAll?.("input, textarea, select") ?? [])]
     .map(({ value, checked, selectedIndex }) => [value, checked, selectedIndex]);
-  return JSON.stringify([markup, fields]);
+  return markup.length + ":" + markup + JSON.stringify(fields);
 }
 
 const resourceKey = ({ packageId, id, path }) => id && packageId ? packageId + "/" + id : path;
@@ -152,6 +177,9 @@ export function installControllerMatrix({ document, board, viewport, loadCompone
     const states = el("div", "matrix-states");
     section.replaceChildren(header, states);
     const drawnRows = [];
+    const artworkIds = new Map();
+    const comparableRows = rows.filter((page) => !page.error).length;
+    let completedRows = 0;
     function combineIdenticalRows() {
       const byArtwork = new Map();
       for (const row of drawnRows) {
@@ -182,10 +210,11 @@ export function installControllerMatrix({ document, board, viewport, loadCompone
       const signatures = new Map();
       const comparisonRow = { element: row, label, merged, artwork: undefined };
       drawnRows.push(comparisonRow);
+      const editorView = page.editorView ?? { controller: controller?.name ?? null, page: page.id };
+      const sceneKey = JSON.stringify([resource.path, editorView]);
       for (const device of columns) {
         const cell = el("li"), card = el("a", "board-card matrix-card");
         const deviceName = device || canvasLabel;
-        const editorView = page.editorView ?? { controller: controller?.name ?? null, page: page.id };
         card.href = editorUrl(page.editorPath ?? resource.path, { ...editorView, device, branch: options.branch ?? "" });
         card.title = t("Düzenleyicide aç", "Open in editor");
         card.setAttribute("aria-label", label + " · " + deviceName);
@@ -199,17 +228,19 @@ export function installControllerMatrix({ document, board, viewport, loadCompone
         grid.append(cell);
         const previewOptions = page.options ?? { pages: controller ? new Map([[controller.name, page.id]]) : undefined };
         options.schedule(art, page.resource ?? resource, { ...previewOptions, device: device || undefined },
-          rows.length <= 1 ? undefined : (svg) => {
+          rows.length <= 1 ? undefined : (signature) => {
             if (renderId !== request || section.children[1] !== states || comparisonRow.artwork !== undefined) return;
-            const signature = matrixArtworkSignature(svg);
             if (signature === undefined) return;
-            signatures.set(device, signature);
+            // Compare exact markup once and assemble row identities from small integers.
+            if (!artworkIds.has(signature)) artworkIds.set(signature, artworkIds.size);
+            signatures.set(device, artworkIds.get(signature));
             if (signatures.size === columns.length) {
-              comparisonRow.artwork = JSON.stringify(columns.map((column) => signatures.get(column)));
+              comparisonRow.artwork = columns.map((column) => signatures.get(column)).join(",");
               signatures.clear();
               combineIdenticalRows();
+              if (++completedRows === comparableRows) artworkIds.clear();
             }
-          });
+          }, sceneKey);
       }
     }
   }

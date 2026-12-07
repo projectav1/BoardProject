@@ -104,14 +104,15 @@ export function inputFieldEdit(before, after, selection) {
 
 const restrictionAtom = /\[(?:\\.|[^\[\]\\])+\]|\\(?:[pP]\{[\w]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|[dDwWsSnrtfv]|[^\w])|\.|[^\[\]\\()|^$+*?{}]/gy;
 const subtractionStart = /\[((?:\\.|[^\[\]\\-]|-(?!\[))+)-(?=\[)/y;
-const restrictionRepeat = /^(?:[+*?]|\{\d+(?:,\d*)?\})\??$/;
-const fixedRestrictionRepeat = /\{(\d+)\}\??/y;
+const restrictionRepeat = /(?:([+*?])|\{(\d+)(?:,(\d*))?\})\??/y;
 const restrictionEscape = /\\(?:[pP]\{[\w]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|.)/g;
 const literalEscape = /^\\(?:u[\da-fA-F]{4}|x[\da-fA-F]{2}|[nrtfv]|[^\w])$/;
+const restrictionEndings = new Set(["", "$", "\\z", "\\Z"]);
 const restrictionGaps = (text) => text.replace(/[^\n\t]/g, "");
 const restrictionScanWidth = 128;
 const shorthand = { d: /\p{Nd}/u, s: /[\p{Z}\t\n\v\f\r\u0085]/u, w: /[\p{L}\p{Mn}\p{Nd}\p{Pc}]/u };
 const bmpClasses = new Map();
+const compiledRestrictions = new Map();
 
 function bmpClass(escape) {
   if (bmpClasses.has(escape)) return bmpClasses.get(escape);
@@ -135,18 +136,19 @@ function bmpClass(escape) {
   return ranges;
 }
 
-function restrictionSuffixStart(text, atom, repeat, finalLineBreak) {
-  const count = /^\{(\d+)(?:,(\d*))?\}/.exec(repeat);
-  const min = count ? Number(count[1]) : Number(repeat.startsWith("+"));
-  const max = count ? count[2] === "" ? Infinity : Number(count[2] ?? count[1])
-    : repeat.startsWith("?") ? 1 : Infinity;
+function restrictionSuffixStart(text, { unit, min, max, unitWidth }, finalLineBreak) {
   let first = Infinity;
   const ends = finalLineBreak && text.endsWith("\n") ? [text.length - 1, text.length] : [text.length];
   for (const end of ends) {
-    const limit = Math.max(0, end - max);
     let start = end;
-    while (start > limit && atom.test(text[start - 1])) start--;
-    if (end - start >= min) first = Math.min(first, start);
+    let count = 0;
+    while (start >= unitWidth && count < max) {
+      unit.lastIndex = start - unitWidth;
+      if (!unit.test(text) || unit.lastIndex !== start) break;
+      start -= unitWidth;
+      count++;
+    }
+    if (count >= min) first = Math.min(first, start);
   }
   return first;
 }
@@ -183,24 +185,33 @@ function compileRestrictionAtom(atom) {
   });
 }
 
-function restrictionBranches(pattern) {
+function restrictionStructure(pattern) {
   const branches = [];
-  let start = 0, groups = 0, classes = 0;
+  const openGroups = [];
+  const groupEnds = new Map();
+  let start = 0, classes = 0;
   for (let index = 0; index < pattern.length; index++) {
     const character = pattern[index];
     if (character === "\\") { index++; continue; }
     if (character === "[") classes++;
     else if (character === "]" && classes) classes--;
-    else if (!classes && character === "(") groups++;
-    else if (!classes && character === ")" && --groups < 0) return;
-    else if (!classes && !groups && character === "|") {
+    else if (!classes && character === "(") openGroups.push(index);
+    else if (!classes && character === ")") {
+      if (!openGroups.length) return;
+      groupEnds.set(openGroups.pop(), index);
+    } else if (!classes && !openGroups.length && character === "|") {
       branches.push(pattern.slice(start, index));
       start = index + 1;
     }
   }
-  if (groups || classes) return;
+  if (openGroups.length || classes) return;
   branches.push(pattern.slice(start));
-  return branches;
+  return { branches, groupEnds };
+}
+
+function restrictionGroup(pattern, start, end) {
+  if (pattern.startsWith("(?:", start)) return pattern.slice(start + 3, end);
+  if (pattern[start + 1] !== "?") return pattern.slice(start + 1, end);
 }
 
 function restrictionEnd(strict) {
@@ -210,86 +221,111 @@ function restrictionEnd(strict) {
 
 function compileRestriction(pattern, depth = 0, anchored = false, alternative = false) {
   if (depth > 16) return;
-  const branches = restrictionBranches(pattern);
-  if (!branches) return;
+  const structure = restrictionStructure(pattern);
+  if (!structure) return;
+  const { branches, groupEnds } = structure;
   if (branches.length > 1) {
     const compiled = branches.map(branch => compileRestriction(branch, depth + 1, anchored, true));
     if (compiled.some(plan => !plan || plan.suffixAtom && plan.width > restrictionScanWidth)) return;
     return { source: `(?:${compiled.map(plan => plan.source).join("|")})`,
-      width: compiled.reduce((max, plan) => Math.max(max, plan.width), 0) };
-  }
-  const wrapper = /^(\^|\\A)?\((?:\?:)?(.*)\)(\$|\\[zZ])?(?![\s\S])/s.exec(pattern);
-  if (wrapper) {
-    const [, start, body, end] = wrapper;
-    const plan = compileRestriction(body, depth + 1, anchored || Boolean(start), alternative);
-    if (!plan) return;
-    if (!start && !end) return plan;
-    // A trailing assertion can retry an unanchored group from every input position.
-    if (end && !start && !anchored && plan.width > restrictionScanWidth) return;
-    return { source: `${start ? "^" : ""}(?:${plan.source})${end ? restrictionEnd(end === "\\z") : ""}`, width: plan.width };
+      width: compiled.reduce((max, plan) => Math.max(max, plan.width), 0),
+      paths: compiled.reduce((sum, plan) => sum + plan.paths, 0) };
   }
   const start = pattern.startsWith("\\A") ? 2 : Number(pattern.startsWith("^"));
+  const fixedStart = Boolean(start || anchored);
+  const outerEnd = groupEnds.get(start);
+  const outerEnding = outerEnd === undefined ? undefined : pattern.slice(outerEnd + 1);
+  if (restrictionEndings.has(outerEnding)) {
+    const body = restrictionGroup(pattern, start, outerEnd);
+    if (body === undefined) return;
+    const plan = compileRestriction(body, depth + 1, anchored || Boolean(start), alternative);
+    if (!plan) return;
+    if (!start && !outerEnding) return plan;
+    // A trailing assertion can retry an unanchored group from every input position.
+    if (outerEnding && !fixedStart && plan.width > restrictionScanWidth) return;
+    return { source: `${start ? "^" : ""}(?:${plan.source})${outerEnding ? restrictionEnd(outerEnding === "\\z") : ""}`,
+      width: plan.width, paths: plan.paths };
+  }
   const atoms = [];
   let index = start;
+  let width = 0, largestRepeat = 1, retries = 1, suffixWidth = 0;
   while (index < pattern.length) {
     restrictionAtom.lastIndex = index;
     const atom = restrictionAtom.exec(pattern)?.[0];
     const subtraction = !atom && pattern[index] === "[" ? readSubtractedClass(pattern, index) : undefined;
-    if (!atom && !subtraction) break;
+    const groupEnd = groupEnds.get(index);
+    if (!atom && !subtraction && groupEnd === undefined) break;
     if (atom === "[^]") return;
-    index = subtraction?.end ?? restrictionAtom.lastIndex;
-    fixedRestrictionRepeat.lastIndex = index;
-    const fixed = fixedRestrictionRepeat.exec(pattern);
-    if (fixed) {
-      if (Number(fixed[1]) > 2147483647) return;
-      index = fixedRestrictionRepeat.lastIndex;
+    let group;
+    if (groupEnd !== undefined) {
+      const body = restrictionGroup(pattern, index, groupEnd);
+      if (body === undefined) return;
+      group = compileRestriction(body, depth + 1, fixedStart);
+      if (!group || group.width > restrictionScanWidth) return;
     }
-    atoms.push([atom ?? subtraction.groups, fixed?.[0] ?? "", fixed ? Number(fixed[1]) : 1]);
+    index = group ? groupEnd + 1 : subtraction?.end ?? restrictionAtom.lastIndex;
+    restrictionRepeat.lastIndex = index;
+    const [repeat = "", symbol, lower, upper] = restrictionRepeat.exec(pattern) ?? [];
+    const min = lower !== undefined ? Number(lower) : Number(!symbol || symbol === "+");
+    const max = lower !== undefined ? upper === "" ? Infinity : Number(upper ?? lower)
+      : !symbol || symbol === "?" ? 1 : Infinity;
+    if (min > 2147483647 || max < min || upper && max > 2147483647) return;
+    if (group && !group.width && max === Infinity) return;
+    const unitWidth = group?.width ?? 1;
+    if (group?.paths > 1) retries *= group.paths ** max;
+    const span = unitWidth * max;
+    const choices = max - min + 1;
+    if (choices > largestRepeat) {
+      retries *= largestRepeat;
+      largestRepeat = choices;
+      suffixWidth = 0;
+    } else {
+      retries *= choices;
+      if (largestRepeat > 1) suffixWidth += span;
+    }
+    atoms.push({ atom: atom ?? subtraction?.groups, group, repeat, min, max, unitWidth });
+    index += repeat.length;
+    width += span;
   }
-  let tail = pattern.slice(index);
-  const strictEnd = tail.endsWith("\\z");
-  const end = strictEnd || tail.endsWith("\\Z") ? 2 : Number(tail.endsWith("$"));
-  if (end) tail = tail.slice(0, -end);
-  if (!tail && atoms.length === 1 && !start && !anchored) {
-    tail = atoms[0][1];
-    atoms[0][1] = "";
-  }
-  // shortcut: Bound the retry width of unanchored fixed repeats until a linear matcher is available.
-  const fixedWidth = atoms.reduce((width, [, , count]) => width + count, 0);
-  if (!start && !anchored && (alternative || atoms.length > 1) && fixedWidth > restrictionScanWidth &&
-      atoms.some(([, , count]) => count !== 1)) return;
-  // shortcut: Keep variable repetitions confined to a single atom until a bounded general matcher is available.
-  if (tail && (atoms.length !== 1 || !restrictionRepeat.test(tail))) return;
-  const bounds = /^\{(\d+)(?:,(\d*))?\}/.exec(tail);
-  if (bounds && (Number(bounds[1]) > 2147483647 || Number(bounds[2]) > 2147483647)) return;
-  if (!start && !anchored && alternative && Number(bounds?.[1]) > restrictionScanWidth) return;
-  const width = bounds ? bounds[2] === "" ? Infinity : Number(bounds[2] ?? bounds[1])
-    : tail.startsWith("?") ? 1 : tail ? Infinity : fixedWidth;
+  const end = pattern.slice(index);
+  if (!restrictionEndings.has(end)) return;
+  const strictEnd = end === "\\z";
+  const [first] = atoms;
+  const scanSuffix = end && !fixedStart && atoms.length === 1 && first.repeat && first.unitWidth > 0 &&
+    (!first.group || first.group.paths === 1);
+  // shortcut: Bound the retries around the widest repetition until a linear matcher is available.
+  if (retries > restrictionScanWidth || suffixWidth > restrictionScanWidth || !fixedStart && width > restrictionScanWidth &&
+      (atoms.length > 1 && (largestRepeat > 1 || atoms.some(({ group, min }) => group || min !== 1)) ||
+        alternative && first?.min > restrictionScanWidth || end && first?.group && !scanSuffix)) return;
   try {
-    const source = atoms.map(([atom, repeat]) => {
+    const units = atoms.map(({ atom, group }) => {
+      if (group) return `(?:${group.source})`;
       // Each repeat must apply the subtraction to the entire single-unit match.
-      const unit = typeof atom === "string" ? compileRestrictionAtom(atom) : atom.map(compileRestrictionAtom)
+      return typeof atom === "string" ? compileRestrictionAtom(atom) : atom.map(compileRestrictionAtom)
         .reduceRight((excluded, base) => `(?:(?!${excluded})${base})`);
-      return unit + repeat;
-    }).join("");
-    const suffixAtom = end && tail && !start && !anchored ? new RegExp(`^(?:${source})$`) : undefined;
-    return { source: (start ? "^" : "") + source + tail + (end ? restrictionEnd(strictEnd) : ""), width, suffixAtom, tail, strictEnd };
+    });
+    const source = units.map((unit, position) => unit + atoms[position].repeat).join("");
+    const suffixAtom = scanSuffix ? { unit: new RegExp(`(?:${units[0]})`, "y"), min: first.min,
+      max: first.max, unitWidth: first.unitWidth } : undefined;
+    return { source: (start ? "^" : "") + source + (end ? restrictionEnd(strictEnd) : ""),
+      width, paths: retries * largestRepeat, suffixAtom, strictEnd };
   } catch { return undefined; }
 }
 
 export function inputRestriction(pattern) {
   if (!pattern) return;
+  if (compiledRestrictions.has(pattern)) return compiledRestrictions.get(pattern);
   const assertion = /^\(\?<?[=!]([^()]*)\)$/.exec(pattern);
   if (assertion && (!assertion[1] || inputRestriction(assertion[1]))) return restrictionGaps;
   const plan = compileRestriction(pattern);
   if (!plan) return;
-  const { source, tail, suffixAtom, strictEnd } = plan;
+  const { source, suffixAtom, strictEnd } = plan;
   try {
     const regex = new RegExp(source, "g");
-    return (text) => {
+    const filter = (text) => {
       let matched = "", from = 0;
       // Start at a possible suffix to avoid retrying a greedy run from every character.
-      regex.lastIndex = suffixAtom ? restrictionSuffixStart(text, suffixAtom, tail, !strictEnd) : 0;
+      regex.lastIndex = suffixAtom ? restrictionSuffixStart(text, suffixAtom, !strictEnd) : 0;
       if (!Number.isFinite(regex.lastIndex)) return restrictionGaps(text);
       for (const match of text.matchAll(regex)) {
         matched += restrictionGaps(text.slice(from, match.index)) + match[0];
@@ -297,6 +333,11 @@ export function inputRestriction(pattern) {
       }
       return matched + restrictionGaps(text.slice(from));
     };
+    if (pattern.length <= 256) {
+      if (compiledRestrictions.size >= 64) compiledRestrictions.delete(compiledRestrictions.keys().next().value);
+      compiledRestrictions.set(pattern, filter);
+    }
+    return filter;
   } catch { return undefined; }
 }
 export function inputSelectionGeometry(lines, value, first, last, backward, width, leftAlign, gutter) {

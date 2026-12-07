@@ -115,23 +115,23 @@ test("range captions use the Editor text field and the published Unity title pro
 async function sliderFixture({
   vertical = false, reverse = false, changeOnClick = true, wholeNumbers = true, min = 0, max = 100, value = 1,
   travel = 100, present = true, touchable = true, mount = sliderMount(), playSession, actions = [],
-  template = "Slider", barWidth = 100, dualBars = false,
+  template = "Slider", barWidth = 100, dualBars = false, type = "Slider",
 } = {}) {
   const size = vertical ? "20,100" : "100,20";
   const barSize = vertical ? size : barWidth + ",20";
   const instanceSize = vertical ? "20," + travel : travel + ",20";
-  const child = { path: "assets/Test/" + template + ".xml", root: parseXml(`<component size="${size}" extention="Slider">
-    <Slider wholeNumbers="${wholeNumbers}" reverse="${reverse}" changeOnClick="${changeOnClick}"/>
+  const child = { path: "assets/Test/" + template + ".xml", root: parseXml(`<component size="${size}" extention="${type}">
+    <${type} wholeNumbers="${wholeNumbers}" reverse="${reverse}" changeOnClick="${changeOnClick}"/>
     <displayList>
       <graph id="track" name="track" type="rect" size="${size}"/>
-      <graph id="bar" name="${vertical ? "bar_v" : "bar"}" type="rect" size="${barSize}"/>
+      <graph id="bar" name="${vertical ? "bar_v" : "bar"}" type="rect" size="${barSize}" lineSize="0" fillColor="#cf742a"/>
       ${dualBars ? '<graph id="secondary" name="bar_v" type="rect" size="10,20"/>' : ""}
       <graph id="grip" name="grip" type="rect" size="10,10"/>
     </displayList>
   </component>`) };
   const instance = present ? `<component id="volume" name="Master volume" src="slider"
       touchable="${touchable}" size="${instanceSize}">
-    <Slider min="${min}" max="${max}" value="${value}"/>
+    <${type} min="${min}" max="${max}" value="${value}"/>
   </component>` : "";
   const component = { path: "assets/Test/Owner.xml", root: parseXml(
     `<component size="180,160"><displayList>${instance}</displayList></component>`,
@@ -143,7 +143,8 @@ async function sliderFixture({
   });
   assert.equal(result.committed, true);
   assert.deepEqual(result.diagnostics, []);
-  const scene = [...descendants(mount)].find((node) => node.getAttribute("role") === "slider");
+  const role = type === "Slider" ? "slider" : "progressbar";
+  const scene = [...descendants(mount)].find((node) => node.getAttribute("role") === role);
   if (!present) {
     assert.equal(scene, undefined);
     return { mount, actions };
@@ -151,10 +152,31 @@ async function sliderFixture({
   assert.ok(scene);
   assert.equal(scene.getAttribute("aria-label"), "Master volume");
   const grip = scene.querySelectorAll("[data-fairy-slider-grip]")[0];
-  if (touchable) assert.ok(grip);
+  if (touchable && type === "Slider") assert.ok(grip);
   const key = "root/" + component.root.children[0].children[0].key;
   return { mount, scene, grip, key, actions, control: previewSliderControl(scene) };
 }
+
+test("Play Slider and ProgressBar use the full signed native range for display and interaction", async () => {
+  const min = -2147483648, max = 2147483647, value = 1073741823;
+  for (const type of ["Slider", "ProgressBar"]) {
+    const { scene, key, actions, control } = await sliderFixture({ type, min, max, value, reverse: true });
+    assert.equal(scene.getAttribute("aria-valuemin"), String(min));
+    assert.equal(scene.getAttribute("aria-valuemax"), String(max));
+    assert.equal(scene.getAttribute("aria-valuenow"), String(value));
+    assert.equal(scene.getAttribute("aria-valuetext"), "75%");
+    const bar = [...descendants(scene)].find((node) => node.tag === "rect" && node.getAttribute("fill") === "rgba(207,116,42,1)");
+    assert.equal(bar?.getAttribute("width"), "75");
+    let layer = bar.parentNode;
+    while (layer && !layer.hasAttribute("transform")) layer = layer.parentNode;
+    assert.match(layer?.getAttribute("transform"), /^translate\(25 0\)/);
+    if (type === "Slider") {
+      control.applyFraction(.125);
+      control.applyKey("End");
+      assert.deepEqual(actions, [{ key, value: -1610612736 }, { key, value: max }]);
+    }
+  }
+});
 
 test("Play slider grip uses its initial local delta through zoom and rotation with native whole rounding", async () => {
   const { mount, scene, grip, key, actions, control } = await sliderFixture();

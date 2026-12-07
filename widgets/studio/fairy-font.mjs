@@ -169,12 +169,31 @@ function roundFixed(value, unit) {
   return value < 0 && rounded ? -rounded : rounded;
 }
 
+// Adapted from FreeType fttrigon.c by David Turner, Robert Wilhelm and Werner Lemberg (freetype-license.txt).
+function componentOffsetScale(first, second) {
+  if (!first || !second) return Math.abs(first || second) * 4;
+  const shift = Math.clz32(Math.abs(first * 4) | Math.abs(second * 4)) - 2;
+  let x = (first * 4) << shift;
+  let y = (second * 4) << shift;
+  if (y > x) [x, y] = y > -x ? [y, -x] : [-x, -y];
+  else if (y < -x) [x, y] = [-y, x];
+  for (let bit = 1; bit < 23; bit++) {
+    const sign = y < 0 ? -1 : 0;
+    const half = 1 << (bit - 1);
+    const deltaX = ((y ^ sign) + half) >> bit;
+    y -= ((x ^ sign) + half) >> bit;
+    x += deltaX;
+  }
+  const fixed = Number((BigInt(x) * 0xdbd95b16n + 0x40000000n) >> 32n);
+  return roundFixed(fixed, 2 ** shift);
+}
+
 export function trueTypeSubpixelScale(size, unitsPerEm) {
   const scale = Math.round(size * 64 * 65536 / unitsPerEm);
   return value => roundFixed(value * scale, 65536);
 }
 
-function openTypeAdvances(tables, findGlyph, glyphs) {
+function openTypeHorizontalMetrics(tables, glyphs) {
   // shortcut: Use native browser measurement for variable fonts until calibrated against Unity.
   if (tables.has("fvar")) return undefined;
   const head = tables.get("head"), hhea = tables.get("hhea"), hmtx = tables.get("hmtx");
@@ -183,13 +202,10 @@ function openTypeAdvances(tables, findGlyph, glyphs) {
   const widths = hhea.getUint16(34);
   if (units < 16 || units > 16384 || !widths || widths > glyphs || hmtx.byteLength < 4 * widths + 2 * (glyphs - widths)) return undefined;
 
-  return (code, size, roundToPixels = true) => {
-    const glyph = findGlyph(code);
-    if (!glyph || glyph >= glyphs) return undefined;
-    const advance = hmtx.getUint16(Math.min(glyph, widths - 1) * 4);
-    // Unity rounds the 26.6 advance after applying FreeType's 16.16 scale.
-    const subpixels = trueTypeSubpixelScale(size, units)(advance);
-    return roundToPixels ? Math.floor((subpixels + 32) / 64) : subpixels / 64;
+  return {
+    units,
+    advance: glyph => hmtx.getUint16(Math.min(glyph, widths - 1) * 4),
+    leftBearing: glyph => hmtx.getInt16(glyph < widths ? glyph * 4 + 2 : widths * 4 + (glyph - widths) * 2),
   };
 }
 
@@ -245,7 +261,7 @@ function simpleGlyphPoints(glyf, start, end, contours, points, scale, outline) {
   return true;
 }
 
-function trueTypeOutlines(tables, findGlyph, glyphs) {
+function trueTypeOutlines(tables, findGlyph, glyphs, horizontal) {
   // Variable glyph bounds can change with the selected variation coordinates.
   if (tables.has("fvar")) return undefined;
   const head = tables.get("head"), loca = tables.get("loca"), glyf = tables.get("glyf");
@@ -257,6 +273,45 @@ function trueTypeOutlines(tables, findGlyph, glyphs) {
   if (loca.byteLength < (glyphs + 1) * stride) return undefined;
   const offset = format === 0 ? (glyph) => loca.getUint16(glyph * stride) * 2
     : (glyph) => loca.getUint32(glyph * stride);
+  const glyphMetrics = new Map();
+
+  function compositePart(cursor, end) {
+    if (cursor + 4 > end) return;
+    const flags = glyf.getUint16(cursor);
+    const child = glyf.getUint16(cursor + 2);
+    const argSize = flags & 1 ? 2 : 1;
+    const matrix = flags & 0xc8;
+    if (child >= glyphs || matrix && (matrix & (matrix - 1)) ||
+        flags & 0xe000 || (flags & 0x1800) === 0x1800) return;
+    const matrixSize = matrix === 0x80 ? 8 : matrix === 0x40 ? 4 : matrix === 8 ? 2 : 0;
+    const next = cursor + 4 + 2 * argSize + matrixSize;
+    if (next <= end) return { flags, child, argSize, matrixSize, next };
+  }
+
+  function horizontalGlyph(glyph, depth = 0) {
+    if (!horizontal || depth > 32) return;
+    if (glyphMetrics.has(glyph)) return glyphMetrics.get(glyph);
+    const start = offset(glyph), end = offset(glyph + 1);
+    if (end < start || end > glyf.byteLength || (end !== start && end - start < 10)) return;
+    const contours = end === start ? 0 : glyf.getInt16(start);
+    let source;
+    if (contours < 0) {
+      let cursor = start + 10;
+      for (let count = 0; ; count++) {
+        const part = compositePart(cursor, end);
+        if (!part || count >= 4096) return;
+        // FreeType keeps the last component that declares USE_MY_METRICS.
+        if (part.flags & 0x0200) source = part.child;
+        if (!(part.flags & 0x0020)) break;
+        cursor = part.next;
+      }
+    }
+    const metrics = source === undefined
+      ? { advance: horizontal.advance(glyph), origin: (contours ? glyf.getInt16(start + 2) : 0) - horizontal.leftBearing(glyph) }
+      : horizontalGlyph(source, depth + 1);
+    if (metrics) glyphMetrics.set(glyph, metrics);
+    return metrics;
+  }
 
   function characterGlyph(character) {
     const code = typeof character === "string" ? character.codePointAt(0) : character;
@@ -280,16 +335,12 @@ function trueTypeOutlines(tables, findGlyph, glyphs) {
     const parent = points.length;
     let cursor = start + 10, flags, instructions = false;
     do {
-      if (cursor + 4 > end) return false;
-      flags = glyf.getUint16(cursor);
-      const child = glyf.getUint16(cursor + 2);
+      const part = compositePart(cursor, end);
+      if (!part) return false;
+      flags = part.flags;
+      const { child, argSize, matrixSize } = part;
       cursor += 4;
-      const words = flags & 1, translated = flags & 2;
-      const argSize = words ? 2 : 1;
-      const matrix = flags & 0xc8;
-      if (matrix && (matrix & (matrix - 1)) || flags & 0xe000 || (flags & 0x1800) === 0x1800) return false;
-      const matrixSize = matrix === 0x80 ? 8 : matrix === 0x40 ? 4 : matrix === 8 ? 2 : 0;
-      if (cursor + 2 * argSize + matrixSize > end) return false;
+      const words = argSize === 2, translated = flags & 2;
       const argument = (index) => {
         if (translated) return words ? glyf.getInt16(index) : glyf.getInt8(index);
         return words ? glyf.getUint16(index) : glyf.getUint8(index);
@@ -316,10 +367,8 @@ function trueTypeOutlines(tables, findGlyph, glyphs) {
       } else {
         if (flags & 0x0800) {
           if (scale) {
-            // shortcut: Leave scaled offsets on skewed/rotated components to the rasterizer until its norm rounding is matched.
-            if (b || c) return false;
-            x = multiply(Math.abs(a), x);
-            y = multiply(Math.abs(d), y);
+            x = roundFixed(componentOffsetScale(a, c) * x, 65536);
+            y = roundFixed(componentOffsetScale(d, b) * y, 65536);
           } else {
             [x, y] = [multiply(a, x) + multiply(c, y), multiply(b, x) + multiply(d, y)];
           }
@@ -347,11 +396,18 @@ function trueTypeOutlines(tables, findGlyph, glyphs) {
     const points = [];
     const multiply = scale ? (factor, value) => roundFixed(factor * value, 16384) : (factor, value) => factor * value / 16384;
     if (!glyph || !appendGlyph(glyph, points, { remaining: 4096, scale, multiply, outline, limit: scale ? 0x7fffffff : 65536 }, 0)) return undefined;
-    return points.length ? points : null;
+    if (!points.length) return null;
+    const origin = scale && horizontalGlyph(glyph)?.origin;
+    if (origin) {
+      const shift = scale(origin);
+      for (let index = 0; index < points.length; index += 2) points[index] -= shift;
+    }
+    return points;
   }
 
   return {
     unitsPerEm,
+    horizontalGlyph,
     glyphBounds(character) {
       const glyph = characterGlyph(character);
       if (!glyph) return undefined;
@@ -405,13 +461,26 @@ export function readOpenTypeFont(buffer, { cffAdvances = false } = {}) {
   const post = tables.get("post");
   const underlineMetrics = post?.byteLength >= 12
     ? { position: post.getInt16(8), thickness: post.getInt16(10) } : undefined;
+  const trueType = signature === 0x00010000;
+  const horizontal = (trueType || cffAdvances) && openTypeHorizontalMetrics(tables, glyphs);
+  const { horizontalGlyph, ...outlines } = (trueType && trueTypeOutlines(tables, findGlyph, glyphs, horizontal)) || {};
   return {
     hasGlyph(code) {
       const index = findGlyph(code);
       return index < glyphs ? index !== 0 : undefined;
     },
-    advance: signature === 0x00010000 || cffAdvances ? openTypeAdvances(tables, findGlyph, glyphs) : undefined,
-    ...(signature === 0x00010000 ? trueTypeOutlines(tables, findGlyph, glyphs) : undefined),
+    advance: horizontal ? (code, size, roundToPixels = true) => {
+      const glyph = findGlyph(code);
+      if (!glyph || glyph >= glyphs) return;
+      const metrics = horizontalGlyph?.(glyph);
+      const origin = metrics?.origin ?? 0;
+      const advance = metrics?.advance ?? horizontal.advance(glyph);
+      // FreeType scales both phantom points before subtracting the horizontal origin.
+      const scale = trueTypeSubpixelScale(size, horizontal.units);
+      const subpixels = scale(origin + advance) - scale(origin);
+      return roundToPixels ? Math.floor((subpixels + 32) / 64) : subpixels / 64;
+    } : undefined,
+    ...outlines,
     ...(underlineMetrics && { underlineMetrics }),
   };
 }

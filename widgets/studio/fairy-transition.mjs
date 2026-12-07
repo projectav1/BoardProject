@@ -103,6 +103,7 @@ const tweenTypes = new Set(["XY", "Size", "Scale", "Skew", "Alpha", "Rotation", 
 const plainFrameFields = new Set(["type", "target", "time", "value", "label", "tween"]);
 const easingFamilies = ["sine", "quad", "cubic", "quart", "quint", "expo", "circ", "elastic", "back", "bounce"];
 const parsedCurves = new WeakMap();
+const parsedTweens = new WeakMap();
 
 function readShake(item) {
   const [amplitude, duration] = tuple(item.value ?? item.startValue);
@@ -355,16 +356,16 @@ function tweenProgress(item, elapsed) {
   return yoyo && cycle % 2 ? 1 - value : value;
 }
 
-function numberChannels(raw, amounts, key, context) {
-  const values = tuple(raw);
-  return amounts.map((_, axis) => {
-    const value = finiteNumber(values[axis], NaN);
-    if (!Number.isFinite(value)) return undefined;
-    if (key === "xy" && !context.ownerTarget && values.length >= 4) {
-      const extent = finiteNumber(context.ownerSize?.[axis], NaN);
-      if (Number.isFinite(extent)) return finiteNumber(values[axis + 2], value / (extent || 1)) * extent;
-    }
-    return value;
+function numberChannels(raw) {
+  return tuple(raw).map((channel) => finiteNumber(channel, null));
+}
+
+function projectTweenPosition(values, ownerSize) {
+  if (values.length < 4) return values;
+  return [0, 1].map((axis) => {
+    const value = values[axis];
+    const extent = finiteNumber(ownerSize?.[axis], NaN);
+    return value != null && Number.isFinite(extent) ? (values[axis + 2] ?? value / (extent || 1)) * extent : value;
   });
 }
 
@@ -372,6 +373,17 @@ function colorChannels(value) {
   const raw = typeof value === "string" ? value.replace(/^#/, "") : "";
   if (!/^(?:[\da-f]{6}|[\da-f]{8})$/i.test(raw)) return undefined;
   return (raw.length === 8 ? raw : "ff" + raw).match(/../g).map((channel) => Number.parseInt(channel, 16));
+}
+
+function tweenChannels(item, first, last) {
+  const { type, ease } = item;
+  const previous = parsedTweens.get(item);
+  if (previous && previous.type === type && previous.ease === ease && previous.first === first && previous.last === last) return previous;
+  const channels = type === "Color" ? colorChannels : numberChannels;
+  const [family, direction] = easingName(ease);
+  const result = { type, ease, first, last, family, direction, from: channels(first), to: channels(last) };
+  if (!Array.isArray(first) && !Array.isArray(last)) parsedTweens.set(item, result);
+  return result;
 }
 
 function formatColor(channels) {
@@ -429,6 +441,7 @@ export function sampleTransition(attrs, items, time, onUnsupported = () => {}, c
       } else {
         const key = { Visible: "visible", Text: "text", Icon: "url" }[item.type];
         tracks.set(key, () => item.type === "Visible" ? enabled(value) : value);
+        if (item.type === "Text") context.onText?.(item.sourceOrder ?? index);
       }
       continue;
     }
@@ -437,7 +450,7 @@ export function sampleTransition(attrs, items, time, onUnsupported = () => {}, c
       onUnsupported(item, "type");
       continue;
     }
-    const [family, direction] = easingName(item.ease);
+    const { family, direction, from: recordedStart, to: recordedEnd } = tweenChannels(item, tweened ? item.startValue : undefined, value);
     const curves = item.path || item.customEase ? curvesFor(item) : null;
     if (item.path && (!curves.path || (item.type !== "XY" && item.type !== "Size"))) onUnsupported(item, "path");
     if (family === "custom" && item.customEase && !curves?.points) onUnsupported(item, "customEase");
@@ -446,9 +459,8 @@ export function sampleTransition(attrs, items, time, onUnsupported = () => {}, c
     if (item.type === "Color") {
       const key = context.targetType === "graph" ? "fillColor" : "color";
       const prior = colorChannels(read(key, item.start)) ?? [255, 255, 255, 255];
-      const start = tweened ? colorChannels(item.startValue) ?? prior : prior;
-      const end = colorChannels(value);
-      if (end) tracks.set(key, (at) => formatColor(start.map((channel, index) => lerp(channel, end[index], progress(at)))));
+      const start = recordedStart ?? prior;
+      if (recordedEnd) tracks.set(key, (at) => formatColor(start.map((channel, index) => lerp(channel, recordedEnd[index], progress(at)))));
       continue;
     }
     const [key, defaults] = fields;
@@ -459,12 +471,13 @@ export function sampleTransition(attrs, items, time, onUnsupported = () => {}, c
     const priorAt = (at) => previous ? tuple(previous(at)).map((amount) => finiteNumber(amount, NaN)) : base;
     const offset = key === "xy" && context.ownerTarget ? context.ownerBasePosition ?? base : defaults.map(() => 0);
     const prior = priorAt(item.start);
-    const from = tweened ? numberChannels(item.startValue, defaults, key, context) : [];
-    const to = numberChannels(value, defaults, key, context);
+    const percentage = key === "xy" && !context.ownerTarget;
+    const from = percentage ? projectTweenPosition(recordedStart, context.ownerSize) : recordedStart;
+    const to = percentage ? projectTweenPosition(recordedEnd, context.ownerSize) : recordedEnd;
     const start = prior.map((coordinate, axis) => from[axis] ?? finiteNumber(coordinate, defaults[axis]) - offset[axis]);
     const end = start.map((coordinate, axis) => to[axis] ?? coordinate);
     const motion = item.length > 0 && (item.type === "XY" || item.type === "Size") ? curves?.path : null;
-    const change = start.map((_, axis) => from[axis] !== undefined || to[axis] !== undefined);
+    const change = start.map((_, axis) => from[axis] != null || to[axis] != null);
     if (!motion && !change.some(Boolean)) continue;
     tracks.set(key, (at) => {
       const t = progress(at);

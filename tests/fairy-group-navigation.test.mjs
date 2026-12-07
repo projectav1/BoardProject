@@ -142,6 +142,7 @@ test("an editor can publish a group scope and receive a follower's selection ove
   const incoming = await (await presence("viewer", 2, { watch,
     interaction: { kind: "select-node", path, revision: 1, key: key(root, "a") },
   })).json();
+  assert.equal(incoming.participants.find(({ self }) => self).canvasId, watch.id);
   assert.deepEqual(incoming.liveView.scene.options, scene.options);
   const presenter = await (await presence("editor", 2)).json();
   assert.deepEqual(presenter.interactions, [{ kind: "select-node", path, revision: 1, key: key(root, "a"), role: "viewer" }]);

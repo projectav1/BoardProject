@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { patchLiveScene } from "../widgets/studio/fairy-live-scene.mjs";
 import { installFairyLiveView } from "../widgets/studio/fairy-live-view.mjs";
-import { treeClickCount } from "../widgets/studio/fairy-preview.mjs";
+import { equivalentPreviewDevice, treeClickCount } from "../widgets/studio/fairy-preview.mjs";
 
 test("the follower classifies tree double clicks before sending them and ignores keyboard and canceled releases", () => {
   const source = readFileSync(new URL("../widgets/studio/fairy-live-view.mjs", import.meta.url), "utf8");
@@ -30,7 +31,7 @@ test("the follower classifies tree double clicks before sending them and ignores
   ]);
 });
 
-function follower({ applyPositions, applyScroll, applyButtons, finishRender, requestAnimationFrame,
+function follower({ applyPositions, applyScroll, applyButtons, finishRender, equivalentDevice, requestAnimationFrame, onCanvasChange, sendInteraction,
   context = () => ({ workspaceId: "team" }), watch = () => {} } = {}) {
   const counts = { render: 0, move: 0, size: 0, panels: 0, canvasChange: 0, layoutReads: 0 };
   class Node {
@@ -71,15 +72,17 @@ function follower({ applyPositions, applyScroll, applyButtons, finishRender, req
     createElement: () => new Node(),
   };
   const page = new Node(), stage = new Node(), viewport = Object.assign(new Node(), { ownerDocument: document });
+  const roster = new Node();
   page.append(stage);
   stage.append(viewport);
   const moves = [];
   const stages = [];
+  const panelHides = [];
   const view = installFairyLiveView({
-    viewport, context, watch,
+    viewport, roster, context, watch, equivalentDevice, sendInteraction,
     move(_mount, gesture) { counts.move++; moves.push(gesture); },
-    panels: { show() { counts.panels++; }, hide() {} },
-    onCanvasChange() { counts.canvasChange++; },
+    panels: { show() { counts.panels++; }, hide(options) { panelHides.push(options); } },
+    onCanvasChange(kind) { counts.canvasChange++; onCanvasChange?.(kind); },
     applyPositions,
     applyScroll,
     applyButtons,
@@ -106,11 +109,65 @@ function follower({ applyPositions, applyScroll, applyButtons, finishRender, req
   picker.value = peer.id;
   picker.listeners.get("change")();
   let version = 0;
-  return { counts, moves, stages, view, peer, send({ gesture, panels, size = [1920, 1080], tooltip, scene, movieClock } = {}) {
+  return { counts, moves, stages, view, peer, picker, roster, panelHides, send({ gesture, panels, size = [1920, 1080], tooltip, scene, movieClock } = {}) {
     view.update({ view: { ...peer, version: ++version, gesture, tooltip, movieClock,
       scene: scene ?? { editing: true, options: { size }, ...(panels && { panels }) } } });
   } };
 }
+
+test("equivalent follower devices reuse the SVG while actual device layout changes redraw", async () => {
+  const root = { attrs: { size: "1920,1080" } };
+  const phone = { resolutionX: 1920, resolutionY: 1080, dpi: 96 };
+  const source = { settings: { Adaptation: { scaleMode: "ConstantPhysicalSize", defaultSpriteDPI: 96 } }, deviceProfiles: [
+    { ...phone, name: "One" }, { ...phone, name: "Two" }, { ...phone, name: "Dense", dpi: 144 },
+    { ...phone, name: "Notched", orientations: [{ orientation: 3, safeArea: { x: 20, y: 0, width: 1900, height: 1080 } }] },
+  ] };
+  const fixture = follower({ equivalentDevice: ({ scene }, before) => equivalentPreviewDevice(scene.root, source, scene.options, before) });
+  const send = (device, options) => fixture.send({ scene: { root, editing: true, selection: [], options: { device, size: [1920, 1080], ...options } } });
+  const svg = () => fixture.view.followedCanvas().svg;
+  send("One");
+  await Promise.resolve();
+  const first = svg();
+  send("Two");
+  send("One");
+  send("Two");
+  await Promise.resolve();
+  assert.equal(svg(), first);
+  assert.equal(fixture.counts.render, 1);
+
+  send("Two", { pages: [["mode", "1"]] });
+  await Promise.resolve();
+  assert.notEqual(svg(), first, "the active Controller page still redraws");
+  assert.equal(fixture.counts.render, 2);
+  send("Notched");
+  await Promise.resolve();
+  assert.equal(fixture.counts.render, 3, "Safe Area must match, even at identical physical resolution");
+  send("Dense");
+  await Promise.resolve();
+  assert.equal(fixture.counts.render, 4, "physical scaling must match, even at identical physical resolution");
+});
+
+test("guide visibility can change while a follower render is pending without replacing its artwork", async () => {
+  let finish;
+  const fixture = follower({ finishRender: () => new Promise(resolve => { finish = resolve; }) });
+  const send = (showSafeArea, safeArea) => fixture.send({ scene: { editing: true, selection: [],
+    options: { size: [1920, 1080], device: "Phone", showSafeArea, safeArea } } });
+  send(true);
+  send(false);
+  finish(true);
+  await Promise.resolve();
+  const svg = fixture.view.followedCanvas().svg;
+  send(true);
+  send(false);
+  assert.equal(fixture.counts.render, 1);
+  assert.equal(fixture.view.followedCanvas().svg, svg);
+
+  send(false, [10, 0, 1910, 1080]);
+  assert.equal(fixture.counts.render, 2);
+  finish(true);
+  await Promise.resolve();
+  assert.notEqual(fixture.view.followedCanvas().svg, svg);
+});
 
 test("an explicitly selected presenter follows newer component tabs before roster delivery without changing the local editor", async () => {
   const local = { workspaceId: "team", path: "local-draft.xml", revision: 31, draft: "unsaved" };
@@ -137,18 +194,69 @@ test("an explicitly selected presenter follows newer component tabs before roste
   assert.equal(fixture.view.followedCanvas(), undefined);
 });
 
+test("the watcher roster follows the committed tab immediately and older descriptors cannot roll it back", async () => {
+  const { view, peer, picker, roster } = follower();
+  const participants = [
+    { id: "presenter", liveId: peer.id, canvasId: peer.id, name: peer.name, path: peer.path, revision: 1 },
+    { id: "follower", canvasId: peer.id, name: "Viewer", path: peer.path, revision: 1 },
+    { id: "new-page", name: "Second-page editor", path: "second.xml", revision: 1 },
+    { id: "old-page", name: "First-page editor", path: peer.path, revision: 1 },
+  ];
+  const scene = { editing: true, selection: [], options: { size: [1920, 1080] } };
+  const names = () => roster.children[1].children.map((row) => row.children[1].textContent);
+  view.update({ participants, view: { ...peer, scene } });
+  assert.deepEqual(names(), ["Presenter", "Viewer", "First-page editor"]);
+  const second = { ...peer, version: 2, path: "second.xml", scene };
+  view.update({ view: second });
+  assert.equal(picker.children[1].textContent, "Presenter · second");
+  assert.deepEqual(names(), ["Presenter", "Viewer", "Second-page editor"]);
+
+  view.update({ view: { ...second, version: 4 } });
+  await Promise.resolve();
+  view.update({ peers: [{ ...peer, path: "third.xml", version: 3 }] });
+  assert.equal(view.followTarget().peer.path, "second.xml");
+  assert.ok(view.followedCanvas().svg);
+});
+
+test("temporary missing presenter panels preserve the viewer's panel visibility for the same follow target", async () => {
+  const { view, send, panelHides, counts } = follower();
+  const panels = { tabs: "<nav>Page</nav>" };
+  send({ panels });
+  await Promise.resolve();
+  for (let frame = 0; frame < 500; frame++) send({ panels, gesture: { keys: ["node"], offset: [frame, 0] } });
+  assert.equal(counts.panels, 1, "an identical panel snapshot is not applied again");
+  send();
+  assert.equal(panelHides.at(-1)?.preserveVisibility, true);
+  send({ panels });
+  view.update({ peers: [] });
+  assert.equal(panelHides.at(-1)?.preserveVisibility, true);
+  view.showOwn();
+  assert.equal(panelHides.at(-1)?.preserveVisibility, false);
+});
+
 test("tab transitions discard obsolete staged canvases and wait for the roster's matching committed component", async () => {
   let finishSecond;
-  const fixture = follower({ finishRender: snapshot => snapshot.path === "second.xml" ? new Promise(resolve => { finishSecond = resolve; }) : true });
-  fixture.send();
-  await Promise.resolve();
+  const actions = [];
+  const fixture = follower({
+    sendInteraction(_id, action) { actions.push(action); return true; },
+    finishRender: snapshot => snapshot.path === "second.xml" ? new Promise(resolve => { finishSecond = resolve; }) : true,
+  });
   const scene = { editing: true, selection: [], root: { testKeys: [] }, options: { size: [1920, 1080], branch: "main" } };
+  fixture.send({ scene });
+  await Promise.resolve();
+  const first = fixture.stages[0].mount;
+  const artwork = first.parentElement;
   fixture.view.update({ view: { ...fixture.peer, path: "second.xml", version: 2, scene } });
   assert.equal(fixture.view.followedCanvas().svg, undefined, "the former tab is not shown as the new component");
+  assert.equal(artwork.firstElementChild, first, "the last committed canvas stays visible while staging the next tab");
+  assert.equal(artwork.inert, true);
+  assert.equal(fixture.view.interact({ kind: "select-node", key: "0:0" }), false);
+  assert.deepEqual(actions, []);
   fixture.view.update({ peers: [{ ...fixture.peer, path: "third.xml", version: 3 }] });
   finishSecond(true);
   await Promise.resolve();
   assert.equal(fixture.view.followedCanvas().svg, undefined, "an obsolete completed second-tab render cannot commit");
+  assert.equal(artwork.firstElementChild, first);
   const rendered = fixture.counts.render;
   fixture.view.update({ view: { ...fixture.peer, path: "second.xml", version: 3, scene } });
   assert.equal(fixture.counts.render, rendered, "an equal-version frame for a different path cannot override the roster");
@@ -156,6 +264,29 @@ test("tab transitions discard obsolete staged canvases and wait for the roster's
   await Promise.resolve();
   assert.ok(fixture.view.followedCanvas().svg);
   assert.equal(fixture.view.followTarget().peer.path, "third.xml");
+  assert.notEqual(artwork.firstElementChild, first);
+  assert.equal(artwork.inert, false);
+  assert.equal(fixture.view.interact({ kind: "select-node", key: "0:0" }), true);
+  assert.deepEqual(actions.map(({ path }) => path), ["third.xml"]);
+});
+
+test("a new revision with the same root replaces the retained canvas after a failed render", async () => {
+  const { view, peer, send, counts, stages } = follower({ finishRender: snapshot => snapshot.version !== 2 });
+  const scene = { editing: true, selection: [], root: { testKeys: [] }, options: { size: [1920, 1080] } };
+  send({ scene });
+  await Promise.resolve();
+  const first = stages[0].mount;
+  const artwork = first.parentElement;
+  view.update({ view: { ...peer, revision: 2, version: 2, scene } });
+  await Promise.resolve();
+  assert.equal(counts.render, 2, "equal root XML can have different saved dependencies in the new revision");
+  assert.equal(artwork.firstElementChild, first);
+  assert.equal(view.followedCanvas().svg, undefined);
+  view.update({ view: { ...peer, revision: 2, version: 3, scene } });
+  await Promise.resolve();
+  assert.equal(counts.render, 3);
+  assert.equal(artwork.firstElementChild, stages[2].mount);
+  assert.equal(view.followedCanvas().revision, 2);
 });
 
 test("authorized reconnect restores the former follow target without restoring stale artwork", async () => {
@@ -196,19 +327,116 @@ test("authorized reconnect restores the former follow target without restoring s
   assert.deepEqual(watches, ["a", null, "a", null]);
 });
 
+test("branch navigation resumes the selected presenter only after they publish in the destination", async () => {
+  let workspaceId = "team";
+  const watches = [];
+  const { view, peer, counts, picker } = follower({ context: () => workspaceId ? { workspaceId } : null,
+    watch: id => watches.push(id) });
+  const presenter = { ...peer, followKey: "same-presenter" };
+  const scene = { root: { attrs: { size: "1920,1080" } }, editing: true, options: { size: [1920, 1080] },
+    panels: { tabs: "parent tabs" } };
+  view.update({ peers: [presenter], view: { ...presenter, scene } });
+  await Promise.resolve();
+  assert.ok(view.followedCanvas().svg);
+
+  view.moveFollowToBranch("branch");
+  workspaceId = null;
+  view.update({ peers: [] });
+  workspaceId = "branch";
+  view.update({ peers: [{ ...presenter, id: "another-session", followKey: "different-presenter" }] });
+  assert.equal(view.followedCanvas(), undefined);
+  assert.deepEqual(watches, ["a", null]);
+
+  const branchPresenter = { ...presenter, id: "branch-presenter", path: "new-tab.xml" };
+  view.update({ peers: [branchPresenter] });
+  assert.equal(picker.value, branchPresenter.id);
+  assert.deepEqual(watches, ["a", null, branchPresenter.id]);
+  view.update({ view: { ...branchPresenter, scene: { ...scene, panels: { tabs: "branch tabs" } } } });
+  await Promise.resolve();
+  assert.equal(counts.panels, 2);
+  assert.equal(view.followedCanvas().path, "new-tab.xml");
+  assert.ok(view.followedCanvas().svg);
+
+  view.moveFollowToBranch("second-branch");
+  workspaceId = "second-branch";
+  view.update({ peers: [] });
+  view.showOwn();
+  view.update({ peers: [{ ...presenter, id: "second-branch-presenter" }] });
+  assert.equal(view.followedCanvas(), undefined);
+});
+
+test("a missing presenter releases active gestures and resumes the selected presenter without stale commands", async () => {
+  const source = readFileSync(new URL("../widgets/studio/fairy-live-view.mjs", import.meta.url), "utf8");
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
+  const peer = { id: "presenter", path: "page.xml", revision: 1, version: 1 };
+  const captures = new Set([2]), intervals = new Set([7, 8]), actions = [];
+  const state = {
+    workspaceId: "team", context: () => ({ workspaceId: "team" }), peers: new Map([[peer.id, peer]]), participants: [],
+    followed: peer, latest: { view: { scene: { options: { playing: true, playSession: "play" } } } },
+    shown: { playing: true, playSession: "play" }, pending: undefined, treeClicks: {},
+    sliderGesture: { key: "slider", pointerId: 2 },
+    scrollGesture: { key: "list", pointerId: 2, heartbeat: 7 },
+    playPress: { key: "button", pointerId: 2, heartbeat: 8 },
+    window: { clearInterval: id => intervals.delete(id) },
+    artwork: { hasPointerCapture: id => captures.has(id), releasePointerCapture: id => captures.delete(id) },
+    sendInteraction: (...args) => { actions.push(args); return true; },
+    validPeer: () => true, follow: value => { state.followed = value; },
+    clearArtwork: () => { state.latest = state.shown = undefined; },
+    onCanvasChange() {}, label() {}, message() {}, options() {}, paintRoster() {}, t: (_tr, en) => en,
+  };
+  const refresh = runInNewContext(
+    section("  function interact(action)", "  function sharedInputAt(") +
+    section("  function playClickModifiers(", "  function handleSlider(") +
+    section("  function scrollSample(", "  function options()") +
+    section("  function refresh(nextPeers, nextParticipants)", "  function deferObservedFrame()") + "\nrefresh", state);
+  refresh([]);
+  assert.equal(intervals.size, 0);
+  assert.equal(captures.size, 0);
+  assert.equal(state.sliderGesture, undefined);
+  assert.equal(state.scrollGesture, undefined);
+  assert.equal(state.playPress, undefined);
+  assert.equal(state.followed, peer);
+  assert.deepEqual(actions, [], "an unavailable presenter receives no cancel or release retries");
+
+  const watches = [];
+  const fixture = follower({ watch: id => watches.push(id) });
+  fixture.send();
+  await Promise.resolve();
+  const oldSvg = fixture.view.followedCanvas().svg;
+  fixture.view.update({ peers: [], view: null });
+  assert.equal(fixture.view.followTarget().peer.id, fixture.peer.id);
+  assert.equal(fixture.view.followedCanvas().svg, undefined);
+  fixture.view.update({ peers: [fixture.peer] });
+  fixture.send();
+  await Promise.resolve();
+  assert.ok(fixture.view.followedCanvas().svg);
+  assert.notEqual(fixture.view.followedCanvas().svg, oldSvg);
+  assert.deepEqual(watches, [fixture.peer.id], "the explicit presenter selection survives temporary absence");
+});
+
 test("panel-only updates skip canvas movement and layout while applying every panel snapshot", async (t) => {
-  const { counts, send } = follower();
+  const editor = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8");
+  const begin = editor.indexOf("onCanvasChange: (kind)") + "onCanvasChange: ".length;
+  const editorUpdates = { play: 0, group: 0, notes: 0, presence: 0 };
+  const onCanvasChange = runInNewContext(editor.slice(begin, editor.indexOf("\n  },", begin) + 4), {
+    paintPlay: () => editorUpdates.play++, paintGroupScope: () => editorUpdates.group++,
+    canvasLiveView: { followedCanvas: () => true }, canvasNotes: { close: () => editorUpdates.notes++ },
+    canvasPresence: { position: () => editorUpdates.presence++ },
+  });
+  const { counts, send } = follower({ onCanvasChange });
   send();
   await Promise.resolve();
   const before = { ...counts };
+  const editorBefore = { ...editorUpdates };
   const start = performance.now();
-  for (let i = 0; i < 2000; i++) send({ panels: { selected: String(i) } });
+  for (let i = 0; i < 2000; i++) send({ panels: { popup: "edit-menu", popupScroll: [i, .5] } });
   t.diagnostic(`2000 panel-only updates: ${(performance.now() - start).toFixed(2)} ms; move=${counts.move - before.move}, size=${counts.size - before.size}, render=${counts.render - before.render}`);
   assert.equal(counts.panels, 2000);
   assert.equal(counts.canvasChange - before.canvasChange, 2000);
   assert.equal(counts.render, before.render);
   assert.equal(counts.move, before.move);
   assert.equal(counts.size, before.size);
+  assert.deepEqual(editorUpdates, { ...editorBefore, presence: editorBefore.presence + 2000 });
 });
 
 test("button-only observed hover retains the canvas while unrelated or unsupported changes render normally", async () => {
@@ -254,16 +482,53 @@ test("frames that reuse the received canvas skip scene serialization", async () 
   await Promise.resolve();
   send({ scene, gesture: { keys: ["node"], offset: [20, 40] } });
   send({ scene: { ...scene, panels: { library: "updated" } } });
-  assert.equal(serialized, 1);
+  assert.equal(serialized, 0);
   assert.equal(counts.render, 1);
   assert.equal(counts.panels, 1);
   send({ scene: { ...scene, options: { size: [1080, 1920] } } });
   await Promise.resolve();
-  assert.equal(serialized, 1);
+  assert.equal(serialized, 0);
   assert.equal(counts.render, 2);
   assert.equal(stages[0].assetsFrom, undefined);
   assert.equal(stages[1].assetsFrom, stages[0].mount);
   assert.notEqual(stages[1].mount, stages[0].mount);
+});
+
+test("observation deltas reuse the committed template drafts and draw when a draft changes or is removed", async () => {
+  let scrolled = 0;
+  const { counts, send, view } = follower({ applyScroll() { scrolled++; return true; } });
+  const draft = { tag: "component", key: "0", attrs: { size: "100,80" }, children: [] };
+  const path = "assets/Package/Panel.xml";
+  const root = { tag: "component" };
+  let scene = { root, editing: false, options: {
+    size: [1920, 1080], playing: true, playSession: "play",
+    templateDrafts: [[path, "draft", draft]],
+    observation: { scroll: [["root:component", [0, 0]]] },
+  } };
+  send({ scene });
+  await Promise.resolve();
+  const first = view.followedCanvas().svg;
+  for (const offset of [10, 20, 30]) {
+    scene = patchLiveScene(scene, { observationDelta: { scroll: [["root:component", [0, offset]]] } });
+    send({ scene });
+  }
+  assert.equal(scrolled, 3);
+  assert.equal(view.followedCanvas().svg, first);
+
+  scene = { ...scene, options: { ...scene.options, templateDrafts: [[path, "draft", structuredClone(draft)]] } };
+  send({ scene });
+  assert.equal(counts.render, 1, "an equivalent draft in a new full frame retains the canvas");
+  scene = { ...scene, options: { ...scene.options, templateDrafts: [[path, "draft", { ...draft, attrs: { size: "120,80" } }]] } };
+  send({ scene });
+  await Promise.resolve();
+  assert.equal(counts.render, 2);
+  assert.notEqual(view.followedCanvas().svg, first);
+  assert.equal(scrolled, 3, "an XML edit cannot use the scroll-only path");
+
+  const { templateDrafts, ...options } = scene.options;
+  send({ scene: { ...scene, options } });
+  await Promise.resolve();
+  assert.equal(counts.render, 3);
 });
 
 test("followed editor selection reuses the canvas for single, multiple and cleared selections", async () => {
@@ -417,6 +682,43 @@ test("a Controller burst drops one obsolete frame and still presents progress if
   assert.equal(counts.move, 3);
 });
 
+test("a burst of XML updates skips one obsolete canvas and compares only changed source nodes", async () => {
+  const finish = new Map();
+  const { send, stages, view } = follower({ finishRender({ scene }) {
+    const width = scene.root.attrs.size;
+    if (width !== "A") return new Promise(resolve => finish.set(width, resolve));
+  } });
+  let textReads = 0;
+  const source = { tag: "component", key: "0", attrs: { size: "A" }, children: [
+    { tag: "text", key: "0:0", attrs: { get text() { textReads++; return "Kept in the scene"; } }, children: [] },
+  ] };
+  let scene = { ...controllerScene("A"), root: source, options: {
+    ...controllerScene("A").options, templateDrafts: [["assets/Test/child.xml", "draft", source]],
+  } };
+  send({ scene });
+  await Promise.resolve();
+  const first = view.followedCanvas().svg;
+  function update(width) {
+    const edits = [["0", "size", width]];
+    scene = patchLiveScene(scene, { rootAttrs: edits, templateAttrs: [[0, edits]] });
+    send({ scene });
+  }
+  update("B");
+  update("C");
+  finish.get("B")(true);
+  await Promise.resolve();
+  assert.equal(view.followedCanvas().svg, first);
+  assert.equal(stages[1].mount.parentElement, undefined);
+  update("D");
+  finish.get("C")(true);
+  await Promise.resolve();
+  assert.equal(view.followedCanvas().svg, stages[2].mount.firstElementChild);
+  finish.get("D")(true);
+  await Promise.resolve();
+  assert.equal(view.followedCanvas().svg, stages[3].mount.firstElementChild);
+  assert.equal(textReads, 0, "stable scene and template XML are never serialized during the update burst");
+});
+
 test("Team View preserves the displayed SVG for scroll-only samples and redraws for layout changes", async () => {
   const applied = [];
   const { counts, send, view } = follower({ applyScroll(mount, _root, session, scroll) {
@@ -447,35 +749,82 @@ test("Team View preserves the displayed SVG for scroll-only samples and redraws 
   assert.equal(counts.render, before.render + 2);
 });
 
+test("follower scrolling reuses artwork after a transition has finished", async () => {
+  const scrollUpdates = [];
+  const { counts, send, view } = follower({ applyScroll(_mount, _root, _session, scroll) {
+    scrollUpdates.push(scroll[0][1][1]);
+    return true;
+  } });
+  const root = { tag: "component" };
+  const scene = (offset, { time = 1, active = false } = {}) => ({
+    root, editing: false, options: { playing: true, playSession: "play", size: [960, 540], observation: {
+      frames: [["root", [{ name: "slideIn", time, active, cycle: 0, began: 0 }]]],
+      scroll: [["root:component", [0, offset]]],
+    } },
+  });
+  send({ scene: scene(0) });
+  await Promise.resolve();
+  const artwork = view.followedCanvas().svg;
+  for (const offset of [15, 30, 45]) {
+    send({ scene: scene(offset) });
+    await Promise.resolve();
+  }
+  assert.deepEqual(scrollUpdates, [15, 30, 45]);
+  assert.equal(counts.render, 1);
+  assert.equal(view.followedCanvas().svg, artwork);
+
+  send({ scene: scene(50, { time: 2 }) });
+  await Promise.resolve();
+  send({ scene: scene(55, { time: 0.1, active: true }) });
+  await Promise.resolve();
+  send({ scene: scene(60, { time: 0.1, active: true }) });
+  await Promise.resolve();
+  assert.equal(counts.render, 4, "changed poses or active frames keep the normal render path");
+  assert.deepEqual(scrollUpdates, [15, 30, 45]);
+});
+
 test("ordered XY samples keep editor layout idle until the canvas or panel changes", async () => {
-  let moved = 0;
+  let moved = 0, layoutSerializations = 0;
   const { counts, send, view } = follower({ applyPositions() { moved++; return true; } });
   const panels = { inspector: "initial" };
   const root = { tag: "component" };
-  const sample = (time) => ({ root, panels, editing: false, options: {
+  const layouts = Object.assign([["root", [["0:1", [0, 0, 120, 80]]]]], {
+    toJSON() { layoutSerializations++; return [...this]; },
+  });
+  let scene = { root, panels, editing: false, options: {
     playing: true, playSession: "play", size: [1920, 1080],
-    observation: { frames: [["root", [{ name: "move", time }]]] },
-  } });
-  send({ scene: sample(0) });
+    observation: { layouts, frames: [["root", [{ name: "move", time: 0 }]]] },
+  } };
+  send({ scene });
   await Promise.resolve();
   const first = view.followedCanvas().svg;
   const before = { ...counts };
-  for (let i = 1; i <= 2000; i++) send({ scene: sample(i) });
+  for (let time = 1; time <= 2000; time++) {
+    scene = patchLiveScene(scene, { observationDelta: { frames: [["root", [{ name: "move", time }]]] } });
+    send({ scene });
+  }
   assert.equal(moved, 2000);
+  assert.equal(layoutSerializations, 1);
   assert.equal(view.followedCanvas().svg, first);
   assert.equal(counts.canvasChange, before.canvasChange);
 
-  const changed = { ...sample(2000), panels: { inspector: "new" } };
+  const changed = { ...scene, panels: { inspector: "new" } };
   send({ scene: changed });
   assert.equal(counts.canvasChange, before.canvasChange + 1);
   assert.equal(view.followedCanvas().svg, first);
 
-  send({ scene: { ...changed, root: { ...root, attrs: { name: "changed" } } } });
+  const changedRoot = { ...changed, root: { ...root, attrs: { name: "changed" } } };
+  send({ scene: changedRoot });
   await Promise.resolve();
   assert.equal(moved, 2000);
   assert.equal(counts.render, before.render + 1);
   assert.equal(counts.canvasChange, before.canvasChange + 2);
   assert.notEqual(view.followedCanvas().svg, first);
+
+  send({ scene: patchLiveScene(changedRoot, { observationDelta: { layouts: null } }) });
+  await Promise.resolve();
+  assert.equal(moved, 2000);
+  assert.equal(counts.render, before.render + 2);
 });
 
 test("Play applies the first observation immediately and coalesces the rest before repaint", async () => {

@@ -1,5 +1,7 @@
 import { browserUUID } from "./fairy-uuid.mjs";
 import { t } from "./fairy-i18n.mjs";
+import { validPanelPopupCursorKey } from "./fairy-cursor-controls.mjs";
+import { validLivePopupScroll } from "./fairy-live-scene.mjs";
 
 const panes = {
   library: { root: "#packages-panel", scroller: ".component-list" },
@@ -8,6 +10,7 @@ const panes = {
   tabs: { root: "#component-tabs" },
   states: { root: "#states-strip" },
 };
+const panelScrollers = Object.values(panes).map(({ scroller }) => scroller).filter(Boolean).join(", ");
 const htmlTags = new Set("aside section nav div span h2 h3 h4 h5 p small strong em b i br dl dt dd ul ol li label output details summary button select option optgroup input textarea fieldset legend img kbd code pre a".split(" "));
 const svgTags = new Set("svg g path circle rect line polyline polygon ellipse title desc use".split(" "));
 const svgNS = "http://www.w3.org/2000/svg";
@@ -52,11 +55,37 @@ export function panelCursorAt(region, element) {
 
 export function panelCursorControl(region, key) {
   if (!region || !validPanelCursorKey(key)) return;
-  const tagged = region.querySelector('[' + cursorAttribute + '="' + key + '"]');
-  if (tagged || !stateCursorPattern.test(key)) return tagged;
+  let control = region.querySelector('[' + cursorAttribute + '="' + key + '"]');
+  if (!control && stateCursorPattern.test(key)) {
+    const boundary = key.lastIndexOf(":");
+    control = region.querySelector('button.state-page[data-preview-controller="' + key.slice(6, boundary) +
+      '"][data-controller-page="' + key.slice(boundary + 1) + '"]');
+  }
+  if (!control) return;
+  const scroller = control.closest(panelScrollers);
+  return { control, viewport: scroller && region.contains(scroller) ? scroller : region };
+}
+
+export function panelPopupCursorAt(element) {
+  const viewport = element?.closest?.(".fairy-live-select-popup");
+  const area = viewport?.dataset.fairyPanelPopupArea;
+  if (area !== "inspector" && area !== "library") return;
+  const mirrored = viewport.dataset.fairyPanelPopupOrigin === "mirror";
+  const row = element.closest("[data-fairy-panel-popup-index]");
+  const key = row && "popup:" + viewport.dataset.fairyPanelPopup + ":" + row.dataset.fairyPanelPopupIndex;
+  return { area, mirrored, viewport, ...(row && viewport.contains(row) && validPanelPopupCursorKey(key) && { key, control: row }) };
+}
+
+export function panelPopupCursorControl(region, key) {
+  if (!region || !validPanelPopupCursorKey(key)) return;
   const boundary = key.lastIndexOf(":");
-  return region.querySelector('button.state-page[data-preview-controller="' + key.slice(6, boundary) +
-    '"][data-controller-page="' + key.slice(boundary + 1) + '"]');
+  const token = key.slice(6, boundary);
+  const select = region.querySelector('[data-fairy-panel-cursor="' + token + '"]');
+  if (!select) return;
+  const viewport = region.ownerDocument.querySelector('.fairy-live-select-popup[data-fairy-panel-popup="' + token + '"]');
+  if (!viewport || (viewport.dataset.fairyPanelPopupOrigin === "mirror") !== region.matches("[data-fairy-live-panel]")) return;
+  const control = viewport.querySelector('[data-fairy-panel-popup-index="' + key.slice(boundary + 1) + '"]');
+  if (control) return { control, viewport };
 }
 
 function svgValue(name, value) {
@@ -242,7 +271,7 @@ function safeTree(source, document, { control, viewport, read = false, maxNodes 
   return copy(source, 0);
 }
 
-export function installFairyLivePanels({ document, onPublish, onInteract, onLayout, canEdit = () => false }) {
+export function installFairyLivePanels({ document, onPublish, onInteract, onLayout, onPopupLayout, canEdit = () => false }) {
   const win = document.defaultView;
   const workspace = document.getElementById("workspace");
   const libraryPanel = document.getElementById("left-panel");
@@ -386,8 +415,12 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
       if (part.html !== undefined) output[name] = part.html;
       scroll[name] = (part.mirror ? part.ownScroll ?? part.scroll : part.scroll) ?? [0, 0];
     }
-    if (authorPopup && [...parts.values()].some((part) => part.controls.get(authorPopup)?.element.isConnected)) output.popup = authorPopup;
+    if (authorPopup && [...parts.values()].some((part) => part.controls.get(authorPopup)?.element.isConnected)) {
+      output.popup = authorPopup;
+      output.popupScroll = menu.scrollAnchor;
+    }
     if (capturedPanels && capturedPanels.layout === layout && capturedPanels.popup === output.popup &&
+        capturedPanels.popupScroll === output.popupScroll &&
         [...parts.keys()].every((name) => {
           const previous = capturedPanels.scroll[name];
           return capturedPanels[name] === output[name] && previous[0] === scroll[name][0] && previous[1] === scroll[name][1];
@@ -493,11 +526,12 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     const key = tokenPattern.test(payload.popup ?? "") ? payload.popup : null;
     if (key !== followedPopup) dismissedPopup = undefined;
     followedPopup = key;
-    if (pendingOpen?.key === key || pendingOpen?.until < Date.now()) pendingOpen = undefined;
+    if (pendingOpen?.key === key) pendingOpen = undefined;
     const open = key ?? pendingOpen?.key;
     const anchor = open !== dismissedPopup && mirrorAnchor(open);
     if (anchor && menu?.control !== anchor) openMenu(anchor, open, "mirror", menu?.origin === "mirror" && menu.element.contains(document.activeElement));
     else if (!anchor && menu?.origin === "mirror") closeMenu();
+    syncPopupScroll(payload, changedLayout);
   }
 
   function hide({ preserveVisibility = false } = {}) {
@@ -527,7 +561,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
 
   function choose(control, value) {
     const index = Array.from(control.options).findIndex((option) => option.value === value && !option.disabled &&
-      !(option.parentElement.localName === "optgroup" && option.parentElement.disabled) && !option.hidden);
+      !(option.parentElement.localName === "optgroup" && option.parentElement.disabled) && !option.hidden && !option.parentElement.hidden);
     if (index < 0 || control.disabled) return false;
     if (control.selectedIndex !== index) {
       control.selectedIndex = index;
@@ -539,6 +573,16 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   function apply(interaction, permissions = {}) {
     const { kind, key, value } = interaction ?? {};
     if (!tokenPattern.test(key ?? "")) return false;
+    if (kind === "close") {
+      if (menu?.origin !== "author" || menu.key !== key) return false;
+      closeMenu();
+      return true;
+    }
+    if (kind === "popup-scroll") {
+      if (menu?.origin !== "author" || menu.key !== key || !validLivePopupScroll(value) || !setPopupScroll(menu, value)) return false;
+      publishPopupScroll(menu);
+      return true;
+    }
     const match = [...parts.values()].map((part) => part.controls.get(key)).find(Boolean);
     if (!match || match.part.mirror || !match.element.isConnected || !match.part.source.contains(match.element) ||
         match.element.disabled || controlKind(match.part, match.element) !== match.kind) return false;
@@ -563,12 +607,63 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   function closeMenu(restore = false) {
     if (!menu) return;
     const { origin, control, element, expanded } = menu;
+    if (menu.scrollTimer !== undefined) win.clearTimeout(menu.scrollTimer);
     menu = undefined;
     element.remove();
     if (expanded === null) control.removeAttribute("aria-expanded");
     else control.setAttribute("aria-expanded", expanded);
     if (restore && control.isConnected) control.focus({ preventScroll: true });
     if (origin === "author") { authorPopup = undefined; onPublish?.(); }
+    onPopupLayout?.();
+  }
+
+  function popupScrollAnchor({ element, rows }) {
+    const top = element.scrollTop;
+    let low = 0, high = rows.length;
+    while (low + 1 < high) {
+      const middle = (low + high) >> 1;
+      if (rows[middle].offsetTop <= top) low = middle;
+      else high = middle;
+    }
+    const row = rows[low];
+    const fraction = Math.max(0, Math.min(.99999, (top - row.offsetTop) / (row.offsetHeight || 1)));
+    return Object.freeze([Number(row.dataset.fairyPanelPopupIndex), Number(fraction.toFixed(5))]);
+  }
+
+  function setPopupScroll({ element, rows }, [index, fraction]) {
+    const row = rows.find((option) => Number(option.dataset.fairyPanelPopupIndex) === index);
+    if (!row) return false;
+    element.scrollTop = row === rows[0] && fraction === 0 ? 0 : row.offsetTop + row.offsetHeight * fraction;
+    return true;
+  }
+
+  function publishPopupScroll(active) {
+    const anchor = popupScrollAnchor(active);
+    if (active.scrollAnchor?.every((value, index) => value === anchor[index])) return;
+    active.scrollAnchor = anchor;
+    onPublish?.();
+  }
+
+  function syncPopupScroll(payload, layoutChanged) {
+    const scroll = payload?.popupScroll;
+    if (!menu || menu.origin !== "mirror" || menu.key !== payload?.popup ||
+        menu.scrollTimer !== undefined || !validLivePopupScroll(scroll) ||
+        !layoutChanged && menu.scrollAnchor?.every((value, index) => value === scroll[index])) return;
+    if (setPopupScroll(menu, scroll)) {
+      menu.scrollAnchor = scroll;
+      menu.restoredTop = menu.element.scrollTop;
+      onPopupLayout?.();
+    }
+  }
+
+  function dismissMenu(restore = false) {
+    if (menu?.origin === "mirror") {
+      const { key, control } = menu;
+      dismissedPopup = key;
+      pendingOpen = undefined;
+      if (!control.hasAttribute("data-fairy-panel-native-disabled")) send({ kind: "close", key });
+    }
+    closeMenu(restore);
   }
 
   function positionMenu() {
@@ -583,6 +678,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     element.style.maxHeight = Math.max(30, Math.min(360, up ? above : below)) + "px";
     element.style.left = Math.max(6, Math.min(box.left, clientWidth - element.offsetWidth - 6)) + "px";
     element.style.top = (up ? Math.max(6, box.top - element.offsetHeight - 3) : box.bottom + 3) + "px";
+    onPopupLayout?.();
   }
 
   function openMenu(control, key, origin, focus = false) {
@@ -590,6 +686,24 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     closeMenu();
     const element = document.createElement("div");
     element.className = "fairy-live-select-popup";
+    element.dataset.fairyPanelPopup = key;
+    element.dataset.fairyPanelPopupArea = origin === "mirror" ? control.closest("[data-fairy-live-panel]")?.dataset.fairyLivePanel
+      : tokens.get(control)?.part.name;
+    element.dataset.fairyPanelPopupOrigin = origin;
+    element.addEventListener("scroll", () => {
+      onPopupLayout?.();
+      const active = menu;
+      if (active?.element !== element) return;
+      if (origin === "author") {
+        publishPopupScroll(active);
+      } else if (active.restoredTop !== element.scrollTop && active.scrollTimer === undefined) {
+        active.restoredTop = undefined;
+        active.scrollTimer = win.setTimeout(() => {
+          active.scrollTimer = undefined;
+          if (menu === active) send({ kind: "popup-scroll", key, value: popupScrollAnchor(active) });
+        }, 60);
+      }
+    }, { passive: true });
     element.setAttribute("role", "listbox");
     element.setAttribute("aria-label", control.getAttribute("aria-label") ||
       Array.from(control.labels ?? []).map((label) => label.textContent.trim()).filter(Boolean).join(" ") ||
@@ -597,10 +711,11 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     const blocked = origin === "mirror" && (control.hasAttribute("data-fairy-panel-native-disabled") ||
       control.dataset.fairyPanelControl === "edit-select" && !canEdit());
     const rows = [];
-    for (const option of control.options) {
+    for (const [index, option] of Array.from(control.options).entries()) {
       if (option.hidden || option.parentElement.hidden) continue;
       const row = document.createElement("button");
       row.type = "button";
+      row.dataset.fairyPanelPopupIndex = String(index);
       row.tabIndex = -1;
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", String(option.selected));
@@ -626,9 +741,8 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     element.addEventListener("keydown", (event) => {
       const index = rows.indexOf(document.activeElement);
       if (event.key === "Escape" || event.key === "Tab") {
-        if (origin === "mirror") { dismissedPopup = key; pendingOpen = undefined; }
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); }
-        closeMenu(true);
+        dismissMenu(true);
         return;
       }
       if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
@@ -640,14 +754,17 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     });
     const expanded = control.getAttribute("aria-expanded");
     control.setAttribute("aria-expanded", "true");
-    menu = { control, key, origin, element, expanded };
+    menu = { control, key, origin, element, expanded, rows };
     document.body.append(element);
     positionMenu();
     if (menu?.element !== element) return;
     const selected = rows.find((row) => row.getAttribute("aria-selected") === "true") ?? rows[0];
     if (focus) selected.focus({ preventScroll: true });
     selected.scrollIntoView({ block: "nearest" });
-    if (origin === "author") { authorPopup = key; onPublish?.(); }
+    if (origin === "author") {
+      authorPopup = key;
+      publishPopupScroll(menu);
+    } else menu.restoredTop = element.scrollTop;
   }
 
   function bindingAt(target) {
@@ -671,12 +788,16 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   function toggle(binding) {
     const { control, mirror, key } = binding;
     if (menu?.control === control) {
-      if (mirror) { dismissedPopup = key; pendingOpen = undefined; }
-      closeMenu(true);
+      dismissMenu(true);
     } else if (mirror) {
       dismissedPopup = undefined;
-      pendingOpen = { key, until: Date.now() + 1500 };
+      const opening = pendingOpen = { key };
       openMenu(control, key, "mirror", true);
+      win.setTimeout(() => {
+        if (pendingOpen !== opening) return;
+        pendingOpen = undefined;
+        show(presentedPanels);
+      }, 1500);
       if (!control.hasAttribute("data-fairy-panel-native-disabled")) send({ kind: "open", key });
     } else {
       control.focus({ preventScroll: true });
@@ -687,8 +808,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
 
   document.addEventListener("pointerdown", (event) => {
     if (menu && !menu.element.contains(event.target) && !menu.control.contains(event.target)) {
-      if (menu.origin === "mirror") { dismissedPopup = menu.key; pendingOpen = undefined; }
-      closeMenu();
+      dismissMenu();
     }
     if (event.button === 0 && bindingAt(event.target)?.control?.matches("select")) event.preventDefault();
   }, true);
@@ -726,6 +846,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   win.addEventListener("resize", () => {
     for (const part of parts.values()) if (part.scrollClamped) restoreMirrorScroll(part);
     positionMenu();
+    syncPopupScroll(presentedPanels, true);
   });
   document.addEventListener("scroll", (event) => {
     const scroller = event.target;

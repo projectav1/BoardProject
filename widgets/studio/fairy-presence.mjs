@@ -1,7 +1,7 @@
 import { browserUUID } from "./fairy-uuid.mjs";
-import { panelCursorAt, panelCursorControl, validPanelCursorKey } from "./fairy-live-panels.mjs";
-import { toolbarCursorArea, toolbarCursorSelector } from "./fairy-cursor-controls.mjs";
-import { diffLiveScene, patchLiveScene } from "./fairy-live-scene.mjs";
+import { panelCursorAt, panelCursorControl, panelPopupCursorAt, panelPopupCursorControl, validPanelCursorKey } from "./fairy-live-panels.mjs";
+import { toolbarCursorArea, toolbarCursorSelector, validPanelPopupCursorKey } from "./fairy-cursor-controls.mjs";
+import { diffLiveScene, isLatestSharedSample, patchLiveScene } from "./fairy-live-scene.mjs";
 
 const interval = 120;
 const liveInterval = 50;
@@ -16,15 +16,13 @@ const unitPair = (value) => finitePair(value) && value.every((axis) => axis >= 0
 const mirroredAreas = new Set(["library", "hierarchy", "inspector", "states", "tabs"]);
 
 const isDragMove = (action) => action?.kind === "play-scroll-drag" && action.value.phase === "move";
-export const isSliderSample = (action) => action?.kind === "play-slider" && typeof action.value === "number";
-export const isLatestPlaySample = (action) => action?.kind === "play-input" && typeof action.value === "string" || isSliderSample(action);
 
 export function enqueueCanvasInteraction(queue, action) {
   const tail = queue.at(-1);
   const sameTarget = tail?.path === action.path && tail?.revision === action.revision && tail?.key === action.key &&
     tail?.playSession === action.playSession;
-  const latest = isLatestPlaySample(action);
-  if (sameTarget && latest && tail?.kind === action.kind && isLatestPlaySample(tail)) {
+  const latest = isLatestSharedSample(action);
+  if (sameTarget && latest && tail?.kind === action.kind && isLatestSharedSample(tail)) {
     queue[queue.length - 1] = action;
     return true;
   }
@@ -42,7 +40,7 @@ export function enqueueCanvasInteraction(queue, action) {
   }
   if (queue.length >= outgoingLimit) {
     if (isDragMove(action)) return false;
-    let disposable = queue.findIndex(isLatestPlaySample);
+    let disposable = queue.findIndex(isLatestSharedSample);
     if (disposable === -1 && !latest) disposable = queue.findIndex(isDragMove);
     if (disposable === -1) return false;
     queue.splice(disposable, 1);
@@ -100,8 +98,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   let liveVersion = 0, publication, liveSample, watched;
   let publicationBlocked = false;
   let acknowledgedVersion = 0, acknowledgedSceneVersion = 0, acknowledgedScene;
-  let sharesSceneDelta = false;
-  let sharesRootAttrs = false;
+  let sharesSceneDelta = false, sharesFollowedCursors = false, sharesFollowedPanelCursors = false, sharesPopupCursors = false, sharesPopupScroll = false;
+  let sharesRootAttrs = false, sharesObservationDelta = false, sharesTemplateAttrs = false;
   let sharesMoviePlayback = false;
   let sharesSkeletonPlayback = false;
   let serverClock;
@@ -132,41 +130,67 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const followed = followedCanvas?.();
     const clip = followed ? followed.viewport.getBoundingClientRect() : canvasFrame();
     const frames = new Map();
+    const rectangles = new Map();
+    const controls = new Map();
+    function boundsOf(element) {
+      if (!element) return null;
+      if (!rectangles.has(element)) rectangles.set(element, frameOf(element));
+      return rectangles.get(element);
+    }
+    function cursorControl(area, key, popup) {
+      const cacheKey = area + "/" + key;
+      if (!controls.has(cacheKey)) {
+        const panel = regionElement(area);
+        controls.set(cacheKey, popup ? panelPopupCursorControl(panel, key) :
+          toolbarCursorArea(key) === area ? { control: document.getElementById(key.slice(8)), viewport: regions.get(area) } :
+          panelCursorControl(panel, key));
+      }
+      return controls.get(cacheKey);
+    }
     const project = (point, frame) => [frame.left + frame.width * point[0], frame.top + frame.height * point[1]];
     const positions = [];
     for (const cursor of cursors.values()) {
-      const { area, point, screen, target, liveId, followedOnly } = cursor;
+      const { area, point, screen, target, liveId, canvasId, watchedCanvas, followedOnly } = cursor;
       if (!frames.has(area)) frames.set(area, area === "canvas" && followed ? artFrame(followed.svg) : regionFrame(area));
-      const matchesFollowed = liveId === followed?.id;
-      const visibleHere = !followedOnly || matchesFollowed;
+      const matchesFollowed = (canvasId ?? liveId) === followed?.id &&
+        (!watchedCanvas || watchedCanvas[0] === followed?.path && watchedCanvas[1] === followed?.revision);
+      const side = area === "library" || area === "hierarchy" ? "fairyLayoutLibrary" : area === "inspector" ? "fairyLayoutInspector" : undefined;
+      const visibleHere = (!followedOnly || matchesFollowed) && (!side || regions.get("workspace")?.dataset[side] !== "closed");
       const frame = visibleHere && (area !== "canvas" || !followed || matchesFollowed) ? frames.get(area) : null;
-      let coordinate = frame && project(point, frame);
+      const popup = target && validPanelPopupCursorKey(target.key);
+      let coordinate = !popup && frame && project(point, frame);
+      let clippedAnchor = false;
       if (visibleHere && target) {
-        const toolbar = toolbarCursorArea(target.key) === area;
-        const control = toolbar ? document.getElementById(target.key.slice(8)) : panelCursorControl(regionElement(area), target.key);
-        const bounds = frameOf(control);
-        const region = toolbar ? frameOf(regions.get(area)) : frame;
+        const match = cursorControl(area, target.key, popup);
+        const bounds = boundsOf(match?.control);
+        const region = boundsOf(match?.viewport);
         const tip = bounds && project(target.point, bounds);
-        if (tip && region && within(tip, region)) coordinate = tip;
+        if (tip && region && within(tip, region) && (popup || !frame || within(tip, frame))) coordinate = tip;
+        else if (match && !popup && mirroredAreas.has(area) && toolbarCursorArea(target.key) !== area) {
+          coordinate = null;
+          clippedAnchor = true;
+        }
       }
-      if (visibleHere && area !== "canvas" && (!coordinate || !within(coordinate, view)) && screen) {
+      if (!popup && !clippedAnchor && visibleHere && area !== "canvas" && (!coordinate || !within(coordinate, view)) && screen) {
         coordinate = project(screen, view).map((axis, index) => Math.min(axis, (index === 0 ? view.width : view.height) - 1));
       }
       const visible = coordinate && within(coordinate, view) && (area !== "canvas" || within(coordinate, clip));
       positions.push({ cursor, coordinate: visible ? coordinate : null });
     }
-    for (const { cursor: { marker }, coordinate } of positions) marker.hidden = !coordinate;
-    // Read all label metrics together before updating styles for any cursor.
-    for (const placement of positions) {
-      if (!placement.coordinate) continue;
-      const { label } = placement.cursor;
-      placement.width = Math.min(200, label.scrollWidth);
-      placement.height = label.offsetHeight;
+    for (const { cursor: { marker }, coordinate } of positions) {
+      if (marker.hidden !== !coordinate) marker.hidden = !coordinate;
     }
-    for (const { cursor, coordinate, width, height } of positions) {
+    // Measure names after visibility changes and before writing any cursor positions.
+    for (const { cursor, coordinate } of positions) {
+      if (!coordinate || cursor.labelSize) continue;
+      const { label } = cursor;
+      cursor.labelSize = [Math.min(200, label.scrollWidth), label.offsetHeight];
+    }
+    for (const { cursor, coordinate } of positions) {
       const { marker, label, moved } = cursor;
       cursor.moved = false;
       if (!coordinate) continue;
+      const [width, height] = cursor.labelSize;
       const [x, y] = coordinate;
       marker.toggleAttribute("data-moving", Boolean(moved));
       marker.style.transform = `translate(${x}px, ${y}px)`;
@@ -181,7 +205,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
 
   function paint(peers) {
     const seen = new Set();
-    for (const { id, liveId, name, color, area = "canvas", point, screen, target, followedOnly } of peers) {
+    for (const { id, liveId, canvasId, watchedCanvas, name, color, area = "canvas", point, screen, target, followedOnly } of peers) {
       if (!regions.has(area) || !(area === "canvas" ? finitePair(point) : unitPair(point))) continue;
       seen.add(id);
       let cursor = cursors.get(id);
@@ -199,19 +223,25 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         cursor = { marker, label };
         cursors.set(id, cursor);
       }
-      if (cursor.label.textContent !== name) cursor.label.textContent = name;
+      if (cursor.label.textContent !== name) {
+        cursor.label.textContent = name;
+        cursor.labelSize = undefined;
+      }
       if (cursor.color !== color) {
         cursor.marker.style.setProperty("--peer-color", color);
         cursor.color = color;
       }
       const fallback = unitPair(screen) ? screen : undefined;
-      const known = toolbarCursorArea(target?.key) === area || mirroredAreas.has(area) && validPanelCursorKey(target?.key);
+      const known = toolbarCursorArea(target?.key) === area || mirroredAreas.has(area) &&
+        (validPanelCursorKey(target?.key) || validPanelPopupCursorKey(target?.key));
       const control = known && unitPair(target.point) ? target : undefined;
       cursor.moved ||= Boolean(cursor.point && (cursor.area !== area || cursor.point.some((axis, index) => axis !== point[index]) ||
         fallback?.some((axis, index) => axis !== cursor.screen?.[index]) || control?.key !== cursor.target?.key ||
         control?.point.some((axis, index) => axis !== cursor.target?.point[index])));
       cursor.area = area;
       cursor.liveId = liveId;
+      cursor.canvasId = canvasId;
+      cursor.watchedCanvas = watchedCanvas;
       cursor.followedOnly = followedOnly;
       cursor.point = point;
       cursor.screen = fallback;
@@ -272,28 +302,52 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const [x, y] = pointer.position;
     // Pointer capture can retarget moves to the canvas while the pointer is over a panel.
     const target = document.elementFromPoint(x, y) ?? pointer.target;
+    const followed = followedCanvas?.();
+    const normalize = ({ left, top, width, height }) => [(x - left) / width, (y - top) / height]
+      .map((axis) => Number(clamp(axis, 0, 1).toFixed(5)));
+    const popup = target && panelPopupCursorAt(target);
+    if (popup) {
+      if (!sharesPopupCursors || popup.mirrored && (!followed || watched?.id !== followed.id)) return null;
+      const bounds = frameOf(popup.control);
+      const clip = frameOf(popup.viewport);
+      if (!bounds || !clip || !within(pointer.position, bounds) || !within(pointer.position, clip)) return null;
+      const point = normalize(bounds);
+      return { area: popup.area, point, target: { key: popup.key, point },
+        ...(popup.mirrored && { watchedCanvas: [followed.path, followed.revision] }) };
+    }
+    const canvasPoint = (frame) => {
+      const point = [(x - frame.left) / frame.width, (y - frame.top) / frame.height];
+      return point.every((axis) => Math.abs(axis) <= 1000) ? point.map((axis) => Number(axis.toFixed(5))) : null;
+    };
+    if (target && followed?.viewport.contains(target)) {
+      const frame = sharesFollowedCursors && watched?.id === followed.id && artFrame(followed.svg);
+      const point = frame && canvasPoint(frame);
+      if (!point || !within(pointer.position, followed.viewport.getBoundingClientRect())) return null;
+      return { area: "canvas", point, watchedCanvas: [followed.path, followed.revision] };
+    }
     const toolbarControl = target?.closest?.(toolbarCursorSelector);
     const toolbarKey = toolbarControl && "control:" + toolbarControl.id;
     const toolbarArea = toolbarCursorArea(toolbarKey);
     let area = toolbarArea ?? [...regions.keys()].find((name) => target && regionElement(name)?.contains(target)) ?? "workspace";
     let frame = toolbarArea ? frameOf(regions.get(area)) : regionFrame(area);
     if (area === "canvas" && frame && within(pointer.position, canvasFrame())) {
-      const point = [(x - frame.left) / frame.width, (y - frame.top) / frame.height];
-      if (point.every((axis) => Math.abs(axis) <= 1000)) return { area, point: point.map((axis) => Number(axis.toFixed(5))) };
+      const point = canvasPoint(frame);
+      if (point) return { area, point };
     }
     if (area === "canvas" || !frame) {
       area = "workspace";
       frame = regionFrame(area) ?? view;
     }
-    const normalize = ({ left, top, width, height }) => [(x - left) / width, (y - top) / height]
-      .map((axis) => Number(clamp(axis, 0, 1).toFixed(5)));
-    const component = new URLSearchParams(url.split("?", 2)[1]).get("path");
+    const component = toolbarArea && new URLSearchParams(url.split("?", 2)[1]).get("path");
+    const panel = mirroredAreas.has(area) && !toolbarArea && regionElement(area);
     const anchor = toolbarArea && component ? { key: toolbarKey, control: toolbarControl }
-      : mirroredAreas.has(area) ? panelCursorAt(regionElement(area), target) : undefined;
+      : panel ? panelCursorAt(panel, target) : undefined;
     const bounds = frameOf(anchor?.control);
+    const followedPanel = sharesFollowedPanelCursors && followed && watched?.id === followed.id && panel?.matches?.("[data-fairy-live-panel]");
     return { area, point: normalize(frame), screen: normalize(view),
       target: bounds && within(pointer.position, bounds)
-        ? { key: anchor.key, point: normalize(bounds) } : undefined };
+        ? { key: anchor.key, point: normalize(bounds) } : undefined,
+      ...(followedPanel && { watchedCanvas: [followed.path, followed.revision] }) };
   }
 
   function schedule(delay = 0, change) {
@@ -376,6 +430,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   }
 
   function interact(id, action) {
+    if (action?.kind === "close" && !sharesPopupCursors) return false;
+    if (action?.kind === "popup-scroll" && !sharesPopupScroll) return false;
     if (!sharesDoubleClick && action.kind === "play-release" && action.value?.doubleClick === true) {
       const { shiftKey, ctrlKey, metaKey } = action.value;
       action = { ...action, value: shiftKey || ctrlKey || metaKey ? { shiftKey, ctrlKey, metaKey } : "click" };
@@ -383,6 +439,12 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     if (!url || watched?.id !== id || !enqueueCanvasInteraction(outgoing, action)) return false;
     schedule(0, "update");
     return true;
+  }
+
+  function compatibleScene(scene) {
+    if (sharesPopupScroll || scene?.panels?.popupScroll === undefined) return scene;
+    const { popupScroll, ...panels } = scene.panels;
+    return { ...scene, panels };
   }
 
   function watchSnapshot(watch) {
@@ -445,10 +507,10 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     watch.snapshotVersion = version;
     livePeers = livePeers.filter(peer => peer?.id !== watch.id);
     if (frame) {
-      const { id, name, color, path, revision, version, dirty } = frame;
-      livePeers.push({ id, name, color, path, revision, version, dirty });
+      const { id, name, color, path, revision, version, dirty, followKey } = frame;
+      livePeers.push({ id, name, color, path, revision, version, dirty, followKey });
     }
-    notifyLive(acceptWatchFrame(watch, frame));
+    return acceptWatchFrame(watch, frame);
   }
 
   function receiveNoteVersions(versions) {
@@ -485,6 +547,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         params.set("version", base.version);
         if (base.sceneVersion !== undefined) params.set("sceneVersion", base.sceneVersion);
         if (sharesRootAttrs) params.set("rootAttrs", "1");
+        if (sharesObservationDelta) params.set("observationDelta", "1");
+        if (sharesTemplateAttrs) params.set("templateAttrs", "1");
       }
       const response = await request(target + separator + params, { signal: controller.signal });
       if (!response.headers.get("Content-Type")?.startsWith("application/x-ndjson") || !response.body) return;
@@ -494,18 +558,29 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         const { done, value } = await reader.read();
         if (presenceStream !== controller || (context() || null) !== scope || done) break;
         buffered += value;
-        let newline;
-        while ((newline = buffered.indexOf("\n")) !== -1 && presenceStream === controller) {
-          const line = buffered.slice(0, newline);
-          buffered = buffered.slice(newline + 1);
-          if (!line) continue;
-          const { interactions, interactionVersion, liveView, presenceVersion } = JSON.parse(line);
-          if (watch) receiveStreamView(watch, base, liveView, presenceVersion);
-          else if (Number.isSafeInteger(interactionVersion)) {
-            receiveInteractions(interactions, interactionVersion);
-            schedule();
+        let consumed = 0, newest, newline;
+        try {
+          while ((newline = buffered.indexOf("\n", consumed)) !== -1 && presenceStream === controller) {
+            const line = buffered.slice(consumed, newline);
+            consumed = newline + 1;
+            if (!line) continue;
+            const { interactions, interactionVersion, liveView, presenceVersion } = JSON.parse(line);
+            if (watch) {
+              const accepted = receiveStreamView(watch, base, liveView, presenceVersion);
+              if (accepted === null) {
+                newest = undefined;
+                notifyLive(null);
+              } else if (accepted !== undefined) newest = accepted;
+            } else if (Number.isSafeInteger(interactionVersion)) {
+              receiveInteractions(interactions, interactionVersion);
+              schedule();
+            }
           }
+        } finally {
+          // The delta chain includes every frame. Paint only the latest state available in this chunk.
+          if (newest && presenceStream === controller && watched === watch) notifyLive(newest);
         }
+        buffered = buffered.slice(consumed);
       }
     } catch {
       // POST continues to recover live state and unacknowledged commands after an interrupted stream.
@@ -535,7 +610,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const location = coordinates();
     const locationKey = JSON.stringify(location);
     const update = publication?.version !== acknowledgedVersion ? publication : undefined;
-    let scene = update?.scene !== acknowledgedScene ? update?.scene : undefined;
+    let scene = update?.scene !== acknowledgedScene ? compatibleScene(update?.scene) : undefined;
     if (scene?.options.playSession && !scopedPlaySessions) {
       scene = { ...scene, options: { ...scene.options, playSession: undefined } };
     }
@@ -546,7 +621,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       if (!sharesSkeletonPlayback) delete observation.skeletons;
       scene = { ...scene, options: { ...scene.options, observation } };
     }
-    const changes = scene && sharesSceneDelta && acknowledgedScene && diffLiveScene(acknowledgedScene, scene, sharesRootAttrs);
+    const changes = scene && sharesSceneDelta && acknowledgedScene &&
+      diffLiveScene(compatibleScene(acknowledgedScene), scene, sharesRootAttrs, sharesObservationDelta, sharesTemplateAttrs);
     const delta = changes && Object.keys(changes).length ? { base: acknowledgedSceneVersion, changes } : undefined;
     const live = update && (update.scene ? { version: update.version, dirty: update.dirty,
       ...(delta ? { delta } : { scene }), gesture: update.gesture,
@@ -589,11 +665,14 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       let sent;
       const { peers, revision, livePeers: descriptors, participants: roster, liveView, publishedVersion, interactions, noteVersions: notes,
         interactionSequence, interactionVersion, interactionReliable, interactionBatch, interactionStream: streamsInteractions, playSessionScoped, playDoubleClick, tooltipPresence,
-        presenceVersion: receivedPresenceVersion, presenceGzip: acceptsPublicationGzip, presenceSceneDelta, presenceSceneStream, presenceRootAttrs,
-        moviePlaybackPresence, skeletonPlaybackPresence, presenceClock } =
+        presenceVersion: receivedPresenceVersion, presenceGzip: acceptsPublicationGzip, presenceSceneDelta, presenceSceneStream,
+        presenceRootAttrs, presenceObservationDelta, presenceTemplateAttrs, presenceFollowedCursors, presenceFollowedPanelCursors, presencePopupCursors,
+        moviePlaybackPresence, skeletonPlaybackPresence, presencePopupScroll, presenceClock } =
         await (await send(target, location, { signal, live,
           watch: watch && { id: watch.id, version: watchBase.version, sceneVersion: watchBase.sceneVersion,
-            delta: acceptsSceneDelta || undefined, rootAttrs: acceptsSceneDelta && sharesRootAttrs || undefined },
+            delta: acceptsSceneDelta || undefined, rootAttrs: acceptsSceneDelta && sharesRootAttrs || undefined,
+            observationDelta: acceptsSceneDelta && sharesObservationDelta || undefined,
+            templateAttrs: acceptsSceneDelta && sharesTemplateAttrs || undefined },
           command, ack: interactionAck, since, onSend: (at) => { sent = at; } })).json();
       if (pending === controller) {
         if ((context() || null) !== scope) { refresh(); return; }
@@ -605,8 +684,15 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         }
         presenceVersion = Number.isSafeInteger(receivedPresenceVersion) ? receivedPresenceVersion : undefined;
         presenceGzip = acceptsPublicationGzip === true;
+        sharesFollowedCursors = presenceFollowedCursors === true;
+        sharesFollowedPanelCursors = presenceFollowedPanelCursors === true;
+        sharesPopupCursors = presencePopupCursors === true;
+        const popupScrollSupportChanged = sharesPopupScroll !== (presencePopupScroll === true);
+        sharesPopupScroll = presencePopupScroll === true;
         sharesSceneDelta = presenceSceneDelta === true;
         sharesRootAttrs = sharesSceneDelta && presenceRootAttrs === true;
+        sharesObservationDelta = sharesSceneDelta && presenceObservationDelta === true;
+        sharesTemplateAttrs = sharesSceneDelta && presenceTemplateAttrs === true;
         reliableInteractions = interactionReliable === true;
         batchesInteractions = interactionBatch === true;
         sharesDoubleClick = playDoubleClick === true;
@@ -633,6 +719,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         if (publication?.scene && (publishedVersion === 0 || sharesSceneDelta && update?.scene && publishedVersion !== update.version ||
             scopeChanged && publication.scene.options.playSession ||
             tooltipSupportChanged && publication.tooltip ||
+            popupScrollSupportChanged && publication.scene.panels?.popupScroll ||
             (movieSupportChanged || movieClockChanged && sharesMoviePlayback) && pendingObservation?.movies ||
             (skeletonSupportChanged || movieClockChanged && sharesSkeletonPlayback) && pendingObservation?.skeletons)) {
           resetAcknowledgment();
@@ -665,6 +752,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
         if (rejectedDelta) {
           sharesSceneDelta = false;
           sharesRootAttrs = false;
+          sharesObservationDelta = false;
+          sharesTemplateAttrs = false;
           presenceVersion = undefined;
           if (watch) watch.needsScene = true;
         }
@@ -690,12 +779,13 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     }
   }
 
-  function refresh() {
+  function refresh({ roleChanged = false } = {}) {
     const nextScope = context() || null;
-    const next = away || document.hidden ? null : nextScope;
-    const changedScope = scope !== nextScope;
+    const changedScope = roleChanged || scope !== nextScope;
     const nextWorkspace = nextScope?.split("?", 1)[0] ?? workspace;
     const changedWorkspace = workspace !== nextWorkspace;
+    // A background presenter can still have active followers in this workspace.
+    const next = away || document.hidden && (changedWorkspace || roleChanged || !publication?.scene) ? null : nextScope;
     if (url === next && !changedScope) { position(); return; }
     stopPresenceStream();
     pending?.abort();
@@ -704,8 +794,14 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     presenceVersion = undefined;
     confirmedLocation = undefined;
     presenceGzip = false;
+    sharesFollowedCursors = false;
+    sharesFollowedPanelCursors = false;
+    sharesPopupCursors = false;
+    sharesPopupScroll = false;
     sharesSceneDelta = false;
     sharesRootAttrs = false;
+    sharesObservationDelta = false;
+    sharesTemplateAttrs = false;
     sharesDoubleClick = false;
     sharesMoviePlayback = false;
     sharesSkeletonPlayback = false;
@@ -751,7 +847,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   }
 
   document.addEventListener("pointermove", (event) => {
-    if (!url || event.pointerType === "touch" || event.isPrimary === false) return;
+    if (!url || document.hidden || event.pointerType === "touch" || event.isPrimary === false) return;
     pointer = { id: event.pointerId, position: [event.clientX, event.clientY], target: event.target };
     schedule(0, "pointer");
   }, { capture: true, passive: true });
@@ -759,12 +855,20 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   app.addEventListener("pointerleave", leave);
   document.addEventListener("pointercancel", leave, true);
   document.addEventListener("scroll", () => position(), { capture: true, passive: true });
-  window.addEventListener("resize", () => position(), { passive: true });
+  function refreshLabelSizes() {
+    for (const cursor of cursors.values()) cursor.labelSize = undefined;
+    position();
+  }
+  window.addEventListener("resize", refreshLabelSizes, { passive: true });
+  document.fonts?.addEventListener("loadingdone", refreshLabelSizes);
   if (typeof ResizeObserver === "function") {
     const observer = new ResizeObserver(() => position());
     for (const region of regions.values()) if (region) observer.observe(region);
   }
-  document.addEventListener("visibilitychange", refresh);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopPointer();
+    refresh();
+  });
   window.addEventListener("blur", stopPointer);
   window.addEventListener("pagehide", () => { away = true; refresh(); });
   window.addEventListener("pageshow", () => { away = false; refresh(); });

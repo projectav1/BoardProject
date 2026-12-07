@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseXml } from "../lib/fairy-project.mjs";
-import { installControllerMatrix, matrixArtworkSignature, matrixControllers } from "../widgets/studio/fairy-matrix.mjs";
+import { createMatrixArtworkImageIndex, installControllerMatrix, matrixArtworkSignature, matrixControllers } from "../widgets/studio/fairy-matrix.mjs";
 
 class Node extends EventTarget {
   constructor(tag = "div") { super(); this.tag = tag; this.children = []; this.value = ""; this.dataset = {}; this.attrs = new Map(); }
@@ -25,7 +25,9 @@ function fixture({ root = definition(), loadComponent, profiles = [], resources 
   const context = { workspace: "workspace", packageName: "Game", query: "", revision: 1, branch: "alt", resources,
     preferredDevice, deviceProfiles: profiles.map(name => ({ name })),
     cancelCards: section => cancelled.push(section),
-    schedule: (art, resource, options, complete) => scheduled.push({ art, resource, options, complete }) };
+    schedule: (art, resource, options, complete, sceneKey) => scheduled.push({
+      art, resource, options, sceneKey, complete: (svg) => complete?.(matrixArtworkSignature(svg)),
+    }) };
   let pending;
   const matrix = installControllerMatrix({ document: { getElementById: get, createElement: tag => new Node(tag) }, board, viewport,
     loadComponent: loadComponent ?? (async () => ({ root })),
@@ -194,6 +196,29 @@ test("SVG generated IDs normalize while artwork and live input values remain dis
     matrixArtworkSignature(artwork(97, "red", [{ value: "B", checked: false, selectedIndex: 0 }])));
 });
 
+test("matrix signatures replace repeated inline images with exact ordered references", () => {
+  const imageIndex = createMatrixArtworkImageIndex();
+  const first = "data:image/png;base64," + "A".repeat(4000);
+  const other = "data:image/png;base64," + "B".repeat(4000);
+  let reads = 0;
+  const svg = (id, left, right, label = "Map") => ({
+    get outerHTML() {
+      reads++;
+      return `<svg aria-label="${label}"><clipPath id="fairy-${id}-1"/><g clip-path="url(#fairy-${id}-1)"><image href="${left}"/><image href="${right}"/></g></svg>`;
+    },
+  });
+  const signature = matrixArtworkSignature(svg(12, first, other), imageIndex);
+  assert.equal(reads, 1);
+  assert.ok(signature.length < 220);
+  assert.equal(matrixArtworkSignature(svg(97, first, other), imageIndex), signature);
+  assert.notEqual(matrixArtworkSignature(svg(97, other, first), imageIndex), signature);
+  assert.notEqual(matrixArtworkSignature(svg(97, first, first), imageIndex), signature);
+  assert.notEqual(matrixArtworkSignature(svg(97, "\u00010;", other), imageIndex), signature);
+  assert.notEqual(matrixArtworkSignature(svg(97, first, other, "Quest"), imageIndex), signature);
+  assert.equal(imageIndex("A".repeat(24 * 1024 * 1024)), undefined);
+  assert.equal(matrixArtworkSignature(svg(97, first, other), imageIndex), signature);
+});
+
 test("equal state rows merge only after every device agrees and distinct rows stay visible", async () => {
   const f = fixture({ profiles: ["Phone", "Tablet"], preferredDevice: "Phone", resources: [resource("one")] });
   await f.render();
@@ -201,6 +226,8 @@ test("equal state rows merge only after every device agrees and distinct rows st
   f.scheduled.length = 0;
   await f.click("matrix-add-device");
   const rows = f.rows();
+  assert.equal(f.scheduled[0].sceneKey, f.scheduled[1].sceneKey, "devices share previews within a state");
+  assert.notEqual(f.scheduled[0].sceneKey, f.scheduled[2].sceneKey, "states use separate previews");
   f.scheduled[0].complete(artwork(1));
   f.scheduled[1].complete(artwork(2));
   f.scheduled[2].complete(artwork(3));
@@ -211,6 +238,26 @@ test("equal state rows merge only after every device agrees and distinct rows st
   f.scheduled[4].complete(artwork(5));
   f.scheduled[5].complete(artwork(6, "blue"));
   assert.equal(rows[2].hidden, false);
+});
+
+test("row equality follows device order and keeps the first authored state when its artwork completes last", async () => {
+  const f = fixture({ profiles: ["Phone", "Tablet"], resources: [resource("one")] });
+  await f.render();
+  f.scheduled.length = 0;
+  await f.click("matrix-all-devices");
+  const rows = f.rows();
+  const complete = (index, color) => f.scheduled[index].complete(artwork(index + 1, color));
+  complete(4, "red");
+  complete(5, "blue");
+  complete(2, "blue");
+  complete(3, "red");
+  complete(1, "blue");
+  assert.equal(rows[2].hidden, false);
+  complete(0, "red");
+  assert.equal(rows[0].hidden, false);
+  assert.equal(rows[1].hidden, false, "matching artwork on different devices does not merge a state");
+  assert.equal(rows[2].hidden, true);
+  assert.equal(rows[0].children[0].children[1].textContent, "State 2 [2]");
 });
 
 test("superseded component loads and callbacks cannot replace the current comparison", async () => {

@@ -1,4 +1,4 @@
-import { canonicalRelationRule, highResolutionImageStem, indexHighResolutionImages, listItemDisplayAttrs } from "../../lib/fairy-project.mjs";
+import { canonicalImageFillMethod, canonicalRelationRule, highResolutionImageStem, imageFillPercentage, indexHighResolutionImages, listItemDisplayAttrs, listRowCountAttribute, readXmlBoolean, readXmlInt32 } from "../../lib/fairy-project.mjs";
 import { applyJtaPlayCommands, createJtaPlayback, createJtaTimelinePlayback, readJtaResponse, restoreJtaPlayback } from "./fairy-jta.mjs";
 import { controllerHomePage, instanceControllerBindings } from "./fairy-controller-data.mjs";
 import { advanceTransitions, attachTransitionCues, detachTransitions, nestedFrames, reverseTransitionTimeline } from "./fairy-playback.mjs";
@@ -9,12 +9,12 @@ import { parseBitmapFont } from "./fairy-bitmap-font.mjs";
 import { readOpenTypeFont } from "./fairy-font.mjs";
 import { loadFontAtlas } from "./fairy-font-atlas.mjs";
 import { commitPreviewTooltips } from "./fairy-tooltips.mjs";
-import { expandTextTemplate, externalGlyphQuad, externalGlyphRasterBounds, externalTextDecoration, fairyTextLayout, fairyTextOutline, projectFairyText, textGutter, textMeshVertexLimit, trueTypeGlyphInk, trueTypeGlyphQuad } from "./fairy-text.mjs";
+import { expandTextTemplate, externalGlyphQuad, externalGlyphRasterBounds, externalTextDecoration, fairyFontSize, fairyTextLayout, fairyTextOutline, inlineImageExtent, projectFairyText, textGutter, textMeshVertexLimit, trueTypeGlyphInk, trueTypeGlyphQuad } from "./fairy-text.mjs";
 import { gradientTexture, textGradient } from "./fairy-text-gradient.mjs";
 import { inputFieldEdit, inputFieldReplacement, inputFieldValue, inputRestriction, inputSelectionGeometry, validSharedInputEdit, validSharedInputRestore, validSharedInputText } from "./fairy-input.mjs";
 import { isTreeList, treeRows } from "./fairy-tree.mjs";
 import { polygonMesh, polygonPoints, regularPolygonGeometry } from "./fairy-polygon.mjs";
-import { pixelHitPath, pixelHitRuns } from "./fairy-hit-test.mjs";
+import { editCanvasHit, pixelHitPath, pixelHitRuns } from "./fairy-hit-test.mjs";
 import { canCombineSkeletonPatches, isSkeletonLoader, readSkeletonAsset, skeletonColorMatrix, skeletonFrameTime, skeletonOptions, skeletonPatches,
   unpremultiplyAtlas, usesImageShader } from "./fairy-skeleton.mjs";
 import { createRectPaintBranches, paintingClipPoints, viewportBoundsIn } from "./fairy-rect-paint.mjs";
@@ -25,6 +25,8 @@ import { blurClipPredicate, fairyBlurPixels } from "./fairy-blur.mjs";
 const svgNamespace = "http://www.w3.org/2000/svg";
 const renderRequests = new WeakMap();
 const loadedFonts = new WeakMap();
+const browserTextMetrics = new WeakMap();
+const maxBrowserTextMetrics = 8192;
 const externalGlyphTiles = new WeakMap();
 const editorDefaultFont = { name: "Source Han Sans CN Medium", path: "source-han-sans-cn-medium.otf" };
 const previewScroll = new WeakMap();
@@ -36,12 +38,15 @@ const previewEditorObservation = new WeakMap();
 const previewStage = new WeakMap();
 const previewSafeAreaGuides = new WeakMap();
 const positionRelationModels = new WeakMap();
+const relationRules = new Map();
+const relationRuleLists = new WeakMap();
 const observedHover = new WeakSet();
 const clipPixelRefresh = new WeakMap();
 const clipPixelDocuments = new WeakSet();
 const clipPixelFrames = new WeakMap();
 const initialClipObservers = new WeakMap();
 const thumbnailFontsByArt = new WeakMap();
+const thumbnailClipsByArt = new WeakMap();
 const artworkCopies = new WeakMap();
 const rectangularClipExempt = new WeakSet();
 const rectangularPaintBoundaries = new WeakMap();
@@ -51,12 +56,55 @@ const previewSliderDrags = new WeakMap();
 const previewSliderControls = new WeakMap();
 const previewMedia = new WeakMap();
 const previewTextMeshes = new WeakMap();
+const gearPageRecords = new WeakMap();
+const faceAlphaArtwork = new WeakMap();
 const transitionDefinitions = new WeakMap();
+const transitionTargets = new WeakMap();
 const resourceIndexes = new WeakMap();
 const publishedGroupSources = new WeakMap();
 const imageBlendModes = new Set(["none", "add", "multiply", "screen"]);
 let renderSerial = 0;
 let sharedInputSession = 0;
+
+function browserTextMeasure(doc, context) {
+  if (!context) return undefined;
+  const fonts = doc.fonts;
+  let cache = browserTextMetrics.get(doc);
+  if (!cache || cache.fonts !== fonts) {
+    const styles = new Map();
+    cache = { fonts, styles, count: 0, clear() { styles.clear(); this.count = 0; } };
+    const created = cache;
+    for (const event of ["loading", "loadingdone", "loadingerror"]) fonts?.addEventListener?.(event, () => created.clear());
+    browserTextMetrics.set(doc, cache);
+  }
+  const { lang, dir } = doc.documentElement ?? {};
+  if (cache.fontCount !== fonts?.size || cache.lang !== lang || cache.dir !== dir) {
+    cache.clear();
+    Object.assign(cache, { fontCount: fonts?.size, lang, dir });
+  }
+  return (font, character) => {
+    const loading = fonts?.status === "loading";
+    if (loading !== Boolean(cache.loading)) {
+      cache.clear();
+      cache.loading = loading;
+    }
+    let glyphs = cache.styles.get(font);
+    const saved = glyphs?.get(character);
+    if (!loading && saved) return saved;
+    context.font = font;
+    const metrics = context.measureText(character);
+    if (!loading) {
+      if (cache.count === maxBrowserTextMetrics) {
+        cache.clear();
+        glyphs = undefined;
+      }
+      if (!glyphs) cache.styles.set(font, glyphs = new Map());
+      glyphs.set(character, metrics);
+      cache.count++;
+    }
+    return metrics;
+  };
+}
 
 export function previewSliderControl(node) {
   return previewSliderControls.get(node);
@@ -148,23 +196,18 @@ const supportsTiledSvg = new WeakMap();
 const imageFlips = new Map([
   ["hz", 1], ["horizontal", 1], ["1", 1], ["vt", 2], ["vertical", 2], ["2", 2], ["both", 3], ["3", 3]
 ]);
-const imageFillMethods = new Map([
-  ["hz", "hz"], ["horizontal", "hz"], ["1", "hz"], ["vt", "vt"], ["vertical", "vt"], ["2", "vt"],
-  ["radial90", "radial90"], ["3", "radial90"], ["radial180", "radial180"], ["4", "radial180"],
-  ["radial360", "radial360"], ["5", "radial360"]
-]);
 // The radial centers are relative to the image. Angles are clockwise quarter-turns in screen coordinates.
 const radialFills = {
   radial90: {
-    turns: 1, origins: ["topleft", "topright", "bottomleft", "bottomright"],
+    turns: 1,
     centers: [[0, 0, 0], [1, 0, 1], [0, 1, 3], [1, 1, 2]]
   },
   radial180: {
-    turns: 2, origins: ["top", "bottom", "left", "right"],
+    turns: 2,
     centers: [[.5, 0, 0], [.5, 1, 2], [0, .5, 3], [1, .5, 1]]
   },
   radial360: {
-    turns: 4, origins: ["top", "bottom", "left", "right"],
+    turns: 4,
     centers: [[.5, .5, 3], [.5, .5, 1], [.5, .5, 2], [.5, .5, 0]]
   }
 };
@@ -344,34 +387,38 @@ export function previewObservation(mount) {
     .sort(([left], [right]) => left.localeCompare(right)) : [];
   const movies = clips.flatMap(([key, { movieSample }]) => movieSample ? [[key, movieSample]] : []);
   const skeletons = clips.flatMap(([key, { skeletonSample }]) => skeletonSample ? [[key, skeletonSample]] : []);
-  const controllers = runtime?.visibleControllers ?? previewEditorObservation.get(mount);
-  const positions = [...controllers ?? []].flatMap(([scope, { positions }]) =>
-    positions?.corrections.length ? [[scope, positions.corrections]] : []);
-  const layouts = [...controllers ?? []].flatMap(([scope, { responsive, loaderLayout }]) => {
-    const boxes = responsive?.boxes ?? [];
-    const owner = loaderLayout?.retained && [loaderLayout.root, [0, 0, ...loaderLayout.size]];
-    if (owner && !boxes.some(([key]) => key === owner[0])) return [[scope, [...boxes, owner]]];
-    return boxes.length ? [[scope, boxes]] : [];
-  });
-  const safeLayouts = [...controllers ?? []].flatMap(([scope, { safeLayout }]) =>
-    safeLayout?.length ? [[scope, safeLayout]] : []);
-  const loaderSizes = [...controllers ?? []].flatMap(([scope, snapshot]) => {
-    const held = [...snapshot.loaderSizes ?? []].flatMap(([key, value]) => value.held ? [[key, value.size]] : []);
-    held.sort(([left], [right]) => left.localeCompare(right));
-    return held.length ? [[scope, held]] : [];
-  });
-  const orders = [...controllers ?? []].flatMap(([scope, { radioDepth }]) =>
-    radioDepth?.changed ? [[scope, radioDepth.keys]] : []);
-  const buttonProperties = [...controllers ?? []].flatMap(([scope, snapshot]) =>
-    snapshot.buttonProperties?.pages.length ? [[scope, snapshot.buttonProperties]] : []);
-  const groupSamples = [...controllers ?? []].flatMap(([scope, { path, groupLook }]) =>
-    (groupLook?.values ?? []).map(([key, sample]) => [groupLookKey(scope, path, key), sample]));
-  const textAlpha = [...new Set([...mount.querySelectorAll("[data-fairy-face-alpha]")]
-    .filter((node) => !node.closest?.("[data-fairy-tooltip]"))
-    .map((node) => node.getAttribute("data-fairy-face-alpha")))].sort().map((key) => [key, true]);
+  const scopes = runtime?.visibleControllers ?? previewEditorObservation.get(mount);
+  const controllers = [], positions = [], layouts = [], safeLayouts = [], fontSizes = [], loaderSizes = [],
+    orders = [], buttonProperties = [];
+  const gears = [...runtime?.visibleGears ?? []];
+  for (const [scope, snapshot] of scopes ?? []) {
+    if (snapshot.state.size) controllers.push([scope, [...snapshot.state]]);
+    if (snapshot.positions?.corrections.length) positions.push([scope, snapshot.positions.corrections]);
+    const boxes = snapshot.responsive?.boxes ?? [];
+    const loader = snapshot.loaderLayout;
+    if (loader?.retained && !boxes.some(([key]) => key === loader.root)) {
+      layouts.push([scope, [...boxes, [loader.root, [0, 0, ...loader.size]]]]);
+    } else if (boxes.length) layouts.push([scope, boxes]);
+    if (snapshot.safeLayout?.length) safeLayouts.push([scope, snapshot.safeLayout]);
+    if (snapshot.fontSizes?.length) fontSizes.push([scope, snapshot.fontSizes]);
+    if (snapshot.loaderSizes?.size) {
+      const held = [];
+      for (const [key, value] of snapshot.loaderSizes) if (value.held) held.push([key, value.size]);
+      if (held.length) loaderSizes.push([scope, held.sort(([left], [right]) => left.localeCompare(right))]);
+    }
+    if (snapshot.radioDepth?.changed) orders.push([scope, snapshot.radioDepth.keys]);
+    if (snapshot.buttonProperties?.pages.length) buttonProperties.push([scope, snapshot.buttonProperties]);
+    for (const [key, sample] of snapshot.groupLook?.values ?? []) {
+      gears.push([groupLookKey(scope, snapshot.path, key), sample]);
+    }
+  }
+  const textAlpha = faceAlphaArtwork.get(mount.firstElementChild) === false ? [] :
+    [...new Set([...mount.querySelectorAll("[data-fairy-face-alpha]")]
+      .filter((node) => !node.closest?.("[data-fairy-tooltip]"))
+      .map((node) => node.getAttribute("data-fairy-face-alpha")))].sort().map((key) => [key, true]);
   return {
     scroll: [...previewScroll.get(mount)?.offsets ?? []],
-    controllers: [...controllers ?? []].flatMap(([scope, { state }]) => state.size ? [[scope, [...state]]] : []),
+    controllers,
     buttons: [...mount.querySelectorAll("[data-fairy-play-key][data-fairy-button-state]")]
       .filter((node) => !node.closest?.("[data-fairy-tooltip]"))
       .map((button) => {
@@ -381,10 +428,11 @@ export function previewObservation(mount) {
     frames: runtime ? [...runtime.transitions].filter(([, { samples }]) => samples.length).map(([scope, { samples }]) => [scope, samples.map((frame) => ({
       name: frame.transition.name, time: frame.time, active: frame.active, cycle: frame.cycle, began: frame.began,
     }))]) : [],
-    gears: [...runtime?.visibleGears ?? [], ...groupSamples],
+    gears,
     ...(positions.length && { positions }),
     ...(layouts.length && { layouts }),
     ...(safeLayouts.length && { safeLayouts }),
+    ...(fontSizes.length && { fontSizes }),
     ...(loaderSizes.length && { loaderSizes }),
     ...(orders.length && { orders }),
     ...(buttonProperties.length && { buttonProperties }),
@@ -398,6 +446,19 @@ const outlineTypes = new Map([
   ["Loader", t("Yükleyici", "Loader")], ["Loader3D", t("3B yükleyici", "3D Loader")],
   ["ComboBox", "ComboBox"], ["Slider", "Slider"], ["ProgressBar", "ProgressBar"], ["ScrollBar", "ScrollBar"]
 ]);
+export const fairyObjectTypes = {
+  frame: "Component", component: "Component", list: "GList", tree: "GTree", group: "Group", image: "Image",
+  loader: "Loader", loader3d: "Loader3D", loader3D: "Loader3D", text: "Text", richtext: "RichText", inputtext: "InputText",
+  movieclip: "MovieClip", jta: "MovieClip", graph: "Graph",
+};
+
+export function fairyObjectType(node, templateType, attrs = node.attrs) {
+  if (node.tag === "component") return attrs.extention || attrs.extension || templateType || "Component";
+  if (inputText(node, attrs)) return "InputText";
+  if (isTreeList(node)) return "GTree";
+  return Object.hasOwn(fairyObjectTypes, node.tag) ? fairyObjectTypes[node.tag] : node.tag;
+}
+
 const axes = {
   left: [0, 0], center: [0, .5], right: [0, 1],
   top: [1, 0], middle: [1, .5], bottom: [1, 1]
@@ -410,7 +471,17 @@ const csv = (value) => typeof value === "string" && value !== "" ? value.split("
 const flag = (value) => value === true || value === "true" || value === "1";
 const no = (value) => value === false || value === "false" || value === "0";
 const imageOption = (value) => String(value ?? "").trim().toLowerCase();
-const imageFillMethod = (value) => imageFillMethods.get(imageOption(value));
+const loaderFillModes = ["none", "scale", "scaleMatchHeight", "scaleMatchWidth", "scaleFree", "scaleNoBorder"];
+const skeletonFillModes = new Map(loaderFillModes.flatMap((mode, index) => [[mode.toLowerCase(), mode], [String(index), mode]]));
+function imageFillMethod(value) {
+  const method = canonicalImageFillMethod(value);
+  return method === "none" ? undefined : method;
+}
+
+function imageFillRatio(value) {
+  // ProgressBar assigns its runtime ratio directly. FairyGUI reads XML percentages as integers.
+  return (typeof value === "number" ? clamp(value, 0, 100) : imageFillPercentage(value)) / 100;
+}
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const numeric = (value, fallback = 0) => {
   if (value === "" || value == null) return fallback;
@@ -510,27 +581,51 @@ function fileExtension(resource) {
 }
 
 function radialFillPoints(method, origin, amount, clockwise, width, height) {
-  const { turns, origins, centers } = radialFills[method];
-  const index = /^[0-3]$/.test(origin) ? Number(origin) : Math.max(0, origins.indexOf(origin));
-  const [x, y, quarter] = centers[index];
-  const cx = x * width;
-  const cy = y * height;
-  const turn = Math.PI / 2;
-  const full = Math.PI * 2;
-  const start = (quarter + (!clockwise && turns < 4 ? turns : 0)) * turn;
+  const { turns, centers } = radialFills[method];
+  const center = centers[origin] ?? (turns === 1 ? centers[0] : undefined);
+  if (!center) return [];
+  const f32 = Math.fround;
+  width = f32(width);
+  height = f32(height);
+  amount = f32(amount);
+  if (amount === 1) return [[0, 0], [width, 0], [width, height], [0, height]];
+  const [x, y, quarter] = center;
+  const cx = f32(x * width), cy = f32(y * height);
+  const turn = Math.PI / 2, full = Math.PI * 2;
+  const startQuarter = quarter + (!clockwise && turns < 4 ? turns : 0);
   const direction = clockwise ? 1 : -1;
-  const sweep = turns * turn * amount;
-  const epsilon = 1e-10;
-
-  function edge(angle) {
-    const dx = Math.cos(angle);
-    const dy = Math.sin(angle);
-    const tx = Math.abs(dx) < epsilon ? Infinity : ((dx > 0 ? width : 0) - cx) / dx;
-    const ty = Math.abs(dy) < epsilon ? Infinity : ((dy > 0 ? height : 0) - cy) / dy;
-    const distance = Math.min(tx, ty);
-    return [clamp(cx + distance * dx, 0, width), clamp(cy + distance * dy, 0, height)];
+  const progress = f32(turns * amount);
+  const complete = Math.floor(progress);
+  const fraction = progress - complete;
+  const turnIndex = (value) => (value + 8) % 4;
+  const edges = [[width, cy], [cx, height], [0, cy], [cx, 0]];
+  const boundary = startQuarter + direction * complete;
+  let end = edges[turnIndex(boundary)];
+  // A half-fill ends in its first quarter when a native half-plane uses <= 50%.
+  const endOfQuarter = fraction === 0 && complete % 2 === 1;
+  if (fraction || endOfQuarter) {
+    const activeQuarter = endOfQuarter ? boundary - direction : boundary;
+    const quadrant = turnIndex(activeQuarter - Number(!clockwise));
+    const flipX = quadrant === 1 || quadrant === 2;
+    const flipY = quadrant >= 2;
+    const forward = clockwise !== (flipX !== flipY);
+    const portion = endOfQuarter ? 1 : fraction;
+    const ratio = forward ? portion : f32(1 - portion);
+    const left = flipX ? 0 : cx, top = flipY ? 0 : cy;
+    const w = flipX ? cx : f32(width - cx), h = flipY ? cy : f32(height - cy);
+    const tan = f32(Math.tan(f32(f32(turn) * ratio)));
+    const right = f32(left + w), bottom = f32(top + h);
+    const hitY = ratio === 1 ? Infinity : f32(top + f32(w * tan));
+    if (hitY > bottom) {
+      const hitX = f32(left + f32(h / tan));
+      end = [flipX ? f32(w - hitX) : hitX, flipY ? top : bottom];
+    } else {
+      end = [flipX ? left : right, flipY ? f32(h - hitY) : hitY];
+    }
   }
-
+  const sweep = progress * turn;
+  const start = startQuarter * turn;
+  const epsilon = 1e-10;
   const crossedCorners = [[0, 0], [width, 0], [width, height], [0, height]]
     .filter(([px, py]) => px !== cx || py !== cy)
     .map((point) => {
@@ -540,20 +635,28 @@ function radialFillPoints(method, origin, amount, clockwise, width, height) {
     .filter(({ offset }) => offset > epsilon && offset < sweep - epsilon)
     .sort((left, right) => left.offset - right.offset)
     .map(({ point }) => point);
-  return [[cx, cy], edge(start), ...crossedCorners, edge(start + direction * sweep)];
+  return [[cx, cy], edges[turnIndex(startQuarter)], ...crossedCorners, end];
 }
 
-function sliceAxis(sourceSize, targetSize, gridStart, gridEnd, flipped) {
-  const first = clamp(gridStart, 0, sourceSize);
-  const last = clamp(gridEnd, first, sourceSize);
-  const leading = flipped ? sourceSize - last : first;
-  const trailing = flipped ? first : sourceSize - last;
-  const total = leading + trailing;
-  const compressed = total > targetSize;
-  const split = compressed ? leading * targetSize / total : leading;
+function sliceAxis(sourceSize, targetSize, gridStart, gridSize, flipped, density) {
+  // FairyGUI builds the slice cuts in texture pixels before dividing by density.
+  const f32 = Math.fround;
+  const physicalSize = f32(f32(sourceSize) * density);
+  const extent = f32(f32(targetSize) * density);
+  const first = f32(clamp(gridStart, 0, physicalSize));
+  const size = f32(clamp(gridSize, 0, physicalSize - first));
+  const leading = flipped ? f32(physicalSize - f32(first + size)) : first;
+  const trailing = f32(physicalSize - f32(leading + size));
+  const compressed = extent < f32(physicalSize - size);
+  let split = leading;
+  if (compressed) {
+    const ratio = f32(leading / trailing);
+    split = f32(f32(extent * ratio) / f32(1 + ratio));
+  }
   return {
-    source: [0, leading, sourceSize - trailing, sourceSize],
-    target: [0, split, compressed ? split : targetSize - trailing, targetSize]
+    source: [0, leading / density, f32(leading + size) / density, sourceSize],
+    target: [0, split, compressed ? split : f32(extent - trailing), extent],
+    period: size,
   };
 }
 
@@ -572,16 +675,16 @@ function publishedDensityMask(settings) {
   return mask;
 }
 
-function indexResources(catalog, branch) {
+export function indexResources(catalog, branch) {
+  const normalBranch = (value) => value === "main" ? "" : value || "";
+  const branchKey = normalBranch(branch);
   const previous = catalog && resourceIndexes.get(catalog);
-  if (previous && previous.branch === branch && previous.resources === catalog.resources) return previous.index;
+  if (previous && previous.branch === branchKey && previous.resources === catalog.resources) return previous.index;
   const byPath = new Map();
   const byUrl = new Map();
   const byPackageName = new Map();
   const imageVariants = indexHighResolutionImages(catalog?.resources ?? []);
   const stageSoundPaths = new Set();
-  const normalBranch = (value) => value === "main" ? "" : value || "";
-  const branchKey = normalBranch(branch);
   const addUrl = (key, resource) => {
     const layer = normalBranch(resource.branch);
     if (layer && layer !== branchKey) return;
@@ -601,7 +704,9 @@ function indexResources(catalog, branch) {
     const usages = Map.groupBy(catalog.references ?? [], ({ target }) => target);
     for (const path of stageSoundPaths) for (const { path: owner } of usages.get(path) ?? []) stageSoundPaths.add(owner);
   }
-  const packageId = (path) => byPath.get(path)?.packageId ?? byPackageName.get(path?.split("/")[1]);
+  const projectPrefix = catalog?.entry?.slice(0, catalog.entry.lastIndexOf("/") + 1) ?? "";
+  const packageAt = (path) => path?.slice(projectPrefix.length).split("/")[1];
+  const packageId = (path) => byPath.get(path)?.packageId ?? byPackageName.get(packageAt(path));
   const index = {
     byPath, imageVariants, stageSoundPaths,
     url(value) {
@@ -611,11 +716,13 @@ function indexResources(catalog, branch) {
       const id = attrs.pkg || packageId(path);
       const direct = attrs.src && byUrl.get(id + attrs.src);
       if (direct || !attrs.fileName) return direct;
-      const packageName = [...byPackageName].find(([, pkg]) => pkg === id)?.[0] ?? path.split("/")[1];
-      return byPath.get("assets/" + packageName + "/" + attrs.fileName.replace(/^\//, ""));
+      const packageName = [...byPackageName].find(([, pkg]) => pkg === id)?.[0] ?? packageAt(path);
+      const file = packageName + "/" + attrs.fileName.replace(/^\//, "");
+      return (branchKey ? byPath.get(projectPrefix + "assets_" + branchKey + "/" + file) : undefined) ??
+        byPath.get(projectPrefix + "assets/" + file);
     }
   };
-  if (catalog) resourceIndexes.set(catalog, { branch, resources: catalog.resources, index });
+  if (catalog) resourceIndexes.set(catalog, { branch: branchKey, resources: catalog.resources, index });
   return index;
 }
 
@@ -643,13 +750,26 @@ function findDeviceProfile(profiles, key) {
   return contained ?? contains;
 }
 
+export function previewDeviceProfile(device, profiles = []) {
+  if (Array.isArray(device?.orientations)) return device;
+  const key = deviceKey(typeof device === "string" ? device : device?.name);
+  return fullScreenDevices.has(key) ? undefined : findDeviceProfile(profiles, key);
+}
+
+export function previewProfileOrientation(profile, preferred, explicit = true) {
+  const orientations = profile?.orientations;
+  return (explicit ? orientations?.find(({ orientation }) => orientation === preferred) : undefined) ??
+    orientations?.find(({ orientation }) => orientationIds.includes(orientation) && (orientation >= 3) === (preferred >= 3)) ??
+    orientations?.find(({ orientation }) => orientationIds.includes(orientation));
+}
+
 export function previewViewport(source, adaptation = {}, profiles = [], options = {}) {
   const supplied = options.device;
   const key = deviceKey(typeof supplied === "string" ? supplied : supplied?.name);
   const fullScreen = fullScreenDevices.get(key);
   const preset = (key && Array.isArray(adaptation.devices) ? adaptation.devices.find((item) =>
     deviceKey(item?.name) === key && numeric(item.resolutionX) > 0 && numeric(item.resolutionY) > 0) : undefined) ?? fullScreen;
-  const profile = Array.isArray(supplied?.orientations) ? supplied : fullScreen ? undefined : findDeviceProfile(profiles, key);
+  const profile = previewDeviceProfile(supplied, profiles);
   const customDimensions = [numeric(supplied?.resolutionX), numeric(supplied?.resolutionY)].every((axis) => axis > 0);
   const device = customDimensions ? supplied : profile ?? preset;
   const resolution = customDimensions ? supplied : preset ?? profile;
@@ -662,10 +782,9 @@ export function previewViewport(source, adaptation = {}, profiles = [], options 
   const inferred = preset ? [preset.resolutionX, preset.resolutionY] : customDimensions && !profile ? dimensions : requestedSize || source;
   const explicit = orientationIds.includes(candidate);
   const preferred = explicit ? candidate : inferred[0] > inferred[1] ? 3 : 1;
-  const landscape = preferred >= 3;
-  const profileOrientation = (explicit ? profile?.orientations?.find((item) => item.orientation === preferred) : undefined) ??
-    profile?.orientations?.find((item) => orientationIds.includes(item.orientation) && (item.orientation >= 3) === landscape);
+  const profileOrientation = previewProfileOrientation(profile, preferred, explicit);
   const orientation = profileOrientation?.orientation ?? preferred;
+  const landscape = orientation >= 3;
   const physicalSize = validDevice ? orientSize(...dimensions, landscape) : requestedSize || source.slice();
   let scale = 1;
   if (validDevice) {
@@ -703,6 +822,25 @@ export function previewViewport(source, adaptation = {}, profiles = [], options 
   };
   const hasViewportSize = Boolean(requestedSize) || validDevice;
   return { size, physicalSize, orientation, scale, safeArea, safeAreaPixels, hasViewportSize };
+}
+
+function previewSourceSize(root) {
+  return numbers(attrsOf(root).size, [800, 600]).map((axis) => Math.max(1, axis));
+}
+
+function catalogPreviewViewport(source, catalog, options) {
+  const settings = catalog?.settings;
+  return previewViewport(source, settings?.Adaptation ?? settings?.["Adaptation.json"], catalog?.deviceProfiles,
+    options.safeArea === false ? { ...options, safeArea: undefined } : options);
+}
+
+export function previewDeviceKey(root, catalog, options) {
+  return JSON.stringify([Boolean(options.device), catalogPreviewViewport(previewSourceSize(root), catalog, options)]);
+}
+
+export function equivalentPreviewDevice(root, catalog, options, previousDevice) {
+  return Boolean(options.device && previousDevice) &&
+    previewDeviceKey(root, catalog, options) === previewDeviceKey(root, catalog, { ...options, device: previousDevice });
 }
 
 function controllerPage(pages, selector) {
@@ -883,15 +1021,29 @@ function useGearSample(tag, effective, motion, sample) {
   }
 }
 
+function gearPages(attrs) {
+  const { pages, values } = attrs;
+  const previous = gearPageRecords.get(attrs);
+  if (previous && previous.pages === pages && previous.values === values) return previous.records;
+  const records = new Map();
+  const stored = values?.split("|");
+  for (const [index, page] of csv(pages).entries()) {
+    if (!records.has(page)) records.set(page, stored?.[index]);
+  }
+  gearPageRecords.set(attrs, { pages, values, records });
+  return records;
+}
+
 function applyGearPage(tag, attrs, page, nodeTag, effective, propertyValues) {
-  const index = csv(attrs.pages).indexOf(page);
   const isString = tag === "gearText" || tag === "gearIcon";
-  const pageValue = propertyValues?.findLast((write) => write.page === page)?.value ??
-    (index >= 0 ? attrs.values?.split("|")[index] : undefined);
+  const pageValue = propertyValues?.findLast((write) => write.page === page)?.value ?? gearPages(attrs).get(page);
   const valid = (value) => value !== undefined && (isString || value !== "-" && value !== "");
   const value = valid(pageValue) ? pageValue : attrs.default;
   if (tag === "gearXY" && flag(attrs.positionsInPercent)) effective.positionPercent = true;
   if (!valid(value)) return;
+  if (tag === "gearIcon") { effective.url = value; return; }
+  if (tag === "gearText") { effective.text = value; return; }
+  if (tag === "gearFontSize") { effective.fontSize = value; return; }
   const parts = csv(value);
   if (tag === "gearXY") {
     effective.xy = parts.slice(0, 2).join(",");
@@ -915,12 +1067,10 @@ function applyGearPage(tag, attrs, page, nodeTag, effective, propertyValues) {
       effective.animationName = parts.length === 4 ? parts[2] : "";
       effective.skinName = parts.length === 4 ? parts[3] : "";
     }
-  } else if (tag === "gearIcon") effective.url = value;
-  else if (tag === "gearText") effective.text = value;
-  else if (tag === "gearFontSize") effective.fontSize = value;
+  }
 }
 
-function gearAppearance(node, controllers, attributes, motion, groupLook, propertyValues) {
+export function gearAppearance(node, controllers, attributes, motion, groupLook, propertyValues) {
   const effective = { ...attributes, ...(isSkeletonLoader(node.tag) ? skeletonOptions(attributes) : {}) };
   let shown = true;
   let primaryController;
@@ -930,14 +1080,14 @@ function gearAppearance(node, controllers, attributes, motion, groupLook, proper
     if (!tag.startsWith("gear") || !controllers.has(attrs?.controller)) continue;
     const page = controllers.get(attrs.controller);
     if (tag === "gearDisplay") {
-      const pages = csv(attrs.pages);
-      shown = !pages.length || pages.includes(page);
+      const pages = gearPages(attrs);
+      shown = !pages.size || pages.has(page);
       primaryController = attrs.controller;
       continue;
     }
     if (tag === "gearDisplay2") {
-      const pages = csv(attrs.pages);
-      secondary = { shown: !pages.length || pages.includes(page), or: numeric(attrs.condition) !== 0 || attrs.condition === "or" };
+      const pages = gearPages(attrs);
+      secondary = { shown: !pages.size || pages.has(page), or: numeric(attrs.condition) !== 0 || attrs.condition === "or" };
       continue;
     }
     if (tag === "gearLook" && groupLook) {
@@ -1078,48 +1228,46 @@ export function numericResizeEdits(node, value, baseline, { item, elements, sour
   return edits;
 }
 
-function relationPair(box, oldTarget, newTarget, expression, targetAttrs, originalSize) {
-  const proportional = expression.endsWith("%");
-  const [first, second = first] = expression.toLowerCase().replace(/%/g, "").split("-");
+function relationPair(box, oldTarget, newTarget, expression, targetAttrs, originalSize, rawSize) {
+  const rule = relationRule(expression).layout;
+  if (!rule) return false;
+  const { axis, proportional, sizing, extension, own: factor, target: alignment } = rule;
   const sizeChanged = oldTarget[2] !== newTarget[2] || oldTarget[3] !== newTarget[3];
-  const dimension = first === "width" && second === "width" ? 2 : first === "height" && second === "height" ? 3 : 0;
-  if (dimension) {
+  const dimension = axis + 2;
+  if (sizing) {
     const previous = oldTarget[dimension];
     const current = newTarget[dimension];
+    let extent = rawSize?.[dimension - 2] ?? box[dimension];
     if (proportional && previous === 0) {
-      if (sizeChanged) box[dimension] = Math.max(0, current);
+      if (sizeChanged) extent = current;
     } else {
-      box[dimension] = Math.max(0, proportional ? box[dimension] * current / previous : box[dimension] + current - previous);
+      extent = proportional ? extent * current / previous : extent + current - previous;
     }
+    if (rawSize) rawSize[dimension - 2] = extent;
+    box[dimension] = Math.max(0, extent);
     return true;
   }
-  const extension = first.endsWith("ext");
-  const side = first.replace(/ext$/, "");
-  const own = Object.hasOwn(axes, side) ? axes[side] : null;
-  const target = Object.hasOwn(axes, second) ? axes[second] : null;
-  if (!own || !target || own[0] !== target[0]) return false;
-  const [axis, factor] = own;
-  const extent = axis + 2;
-  const oldPosition = oldTarget[axis] + oldTarget[extent] * target[1];
-  const newPosition = newTarget[axis] + newTarget[extent] * target[1];
+  const oldPosition = oldTarget[axis] + oldTarget[dimension] * alignment;
+  const newPosition = newTarget[axis] + newTarget[dimension] * alignment;
   // Keep earlier position changes while accounting for any change in the owner's extent.
-  const reference = box[axis] + (originalSize?.[axis] ?? box[extent]) * factor;
-  const ownerPosition = box[axis] + box[extent] * factor;
+  const ownerExtent = rawSize?.[axis] ?? box[dimension];
+  const reference = box[axis] + (originalSize?.[axis] ?? ownerExtent) * factor;
+  const ownerPosition = box[axis] + ownerExtent * factor;
   let delta = reference - ownerPosition + newPosition - oldPosition;
-  if (proportional && oldTarget[extent]) {
+  if (proportional && oldTarget[dimension]) {
     const distance = reference - oldPosition;
-    delta += distance * (newTarget[extent] / oldTarget[extent] - 1);
+    delta += distance * (newTarget[dimension] / oldTarget[dimension] - 1);
   } else if (proportional && sizeChanged) {
     // A size event with a zero reference extent gives the proportional offset a zero multiplier.
     const pivot = flag(targetAttrs?.anchor) ? numbers(targetAttrs.pivot, [0, 0])[axis] : 0;
-    delta = newTarget[axis] + pivot * newTarget[extent] - ownerPosition;
+    delta = newTarget[axis] + pivot * newTarget[dimension] - ownerPosition;
   }
   if (extension) {
-    if (factor === 0) {
-      // FairyGUI applies the full leading-edge delta even if SetSize clamps the extent.
-      box[axis] += delta;
-      box[extent] = Math.max(0, box[extent] - delta);
-    } else box[extent] = Math.max(0, box[extent] + delta);
+    const size = ownerExtent + (factor === 0 ? -delta : delta);
+    // FairyGUI applies the full leading-edge delta even if SetSize clamps the extent.
+    if (factor === 0) box[axis] += delta;
+    if (rawSize) rawSize[axis] = size;
+    box[dimension] = Math.max(0, size);
   } else box[axis] += delta;
   return true;
 }
@@ -1141,9 +1289,10 @@ function resolveRelations(entries, original, size, issue, afterResize, finishEnt
     }
     visiting.add(entry);
     const box = entry.box;
-    const oldSize = box.slice(2);
+    const [, , oldWidth, oldHeight] = box;
     const resolved = responsiveLayout?.get(entry.node.key);
     if (resolved) box.splice(0, 4, ...resolved);
+    let rawSize;
     for (const relation of resolved ? [] : nodesOf(entry.node, "relation")) {
       const attrs = attrsOf(relation);
       const target = attrs.target ? byId.get(attrs.target) : null;
@@ -1153,13 +1302,14 @@ function resolveRelations(entries, original, size, issue, afterResize, finishEnt
       }
       const from = target?.relationSource ?? target?.source ?? base;
       const to = target ? resolve(target) : parent;
-      const rules = csv(attrs.sidePair);
+      const { pairs: rules } = relationRuleList(relation);
       const sizing = /^(?:width|height)(?:-|%?$)/i;
-      const ordered = [...rules.filter((rule) => sizing.test(rule)), ...rules.filter((rule) => !sizing.test(rule))];
-      for (const rule of ordered) {
+      // Later rules use the requested extent from SetSize, even when the displayed size is clamped.
+      rawSize ??= [oldWidth, oldHeight];
+      for (const rule of rules) {
         if (entry.loadedAutoSize && responsiveRelationRule(rule)?.sizing) continue;
         const width = box[2], height = box[3];
-        if (!relationPair(box, from, to, rule, target?.a)) issue("relation-rule", t("Önizlenemeyen ilişki: ", "Unsupported relation: ") + rule, entry.node);
+        if (!relationPair(box, from, to, rule, target?.a, undefined, rawSize)) issue("relation-rule", t("Önizlenemeyen ilişki: ", "Unsupported relation: ") + rule, entry.node);
         if (entry.a.restrictSize && (box[2] !== width || box[3] !== height)) {
           [box[2], box[3]] = limitedSize(box.slice(2), entry.a.restrictSize);
         }
@@ -1190,7 +1340,7 @@ function resolveRelations(entries, original, size, issue, afterResize, finishEnt
       }
     }
     finishEntry?.(entry);
-    if (box[2] !== oldSize[0] || box[3] !== oldSize[1]) afterResize?.(entry, Boolean(resolved));
+    if (box[2] !== oldWidth || box[3] !== oldHeight) afterResize?.(entry, Boolean(resolved));
     visiting.delete(entry);
     done.add(entry);
     return box;
@@ -1217,9 +1367,8 @@ function relationChanged(previous, current) {
     Math.abs(value - previous[axis]) >= 1e-6 * Math.max(Math.abs(value), Math.abs(previous[axis])));
 }
 
-function responsiveRelationRule(pair) {
-  const proportional = pair.endsWith("%");
-  const [from, to = from] = pair.toLowerCase().replace(/%$/, "").split("-");
+function parseRelationRule(pair, proportional) {
+  const [from, to = from] = pair.split("-");
   if (from === to && (from === "width" || from === "height")) {
     return { axis: Number(from === "height"), proportional, sizing: true };
   }
@@ -1229,9 +1378,41 @@ function responsiveRelationRule(pair) {
   return { axis: axes[source][0], own: axes[source][1], target: axes[to][1], proportional, extension };
 }
 
-export function groupFlag(value) {
-  return value === true || typeof value === "string" && value.trim().toLowerCase() === "true";
+function relationRule(pair) {
+  const cached = relationRules.get(pair);
+  if (cached) return cached;
+  const proportional = pair.endsWith("%");
+  const suffix = pair.toLowerCase().replace(/%$/, "");
+  const responsive = parseRelationRule(suffix, proportional);
+  // Keep the layout parser's handling of imported percent signs inside a rule.
+  const layout = suffix.includes("%") ? parseRelationRule(suffix.replace(/%/g, ""), proportional) : responsive;
+  const result = { responsive, layout };
+  if (pair.length <= 64) {
+    if (relationRules.size >= 256) relationRules.clear();
+    relationRules.set(pair, result);
+  }
+  return result;
 }
+
+function responsiveRelationRule(pair) {
+  return relationRule(pair).responsive;
+}
+
+function relationRuleList(relation) {
+  const { sidePair } = attrsOf(relation);
+  const previous = relationRuleLists.get(relation);
+  if (previous && previous.sidePair === sidePair) return previous;
+  const pairs = csv(sidePair);
+  const list = { sidePair, pairs, rules: pairs.map(responsiveRelationRule) };
+  relationRuleLists.set(relation, list);
+  return list;
+}
+
+function trailingContainerEdge(rule) {
+  return rule?.extension && rule.own === 1 && rule.target === 1;
+}
+
+export const groupFlag = readXmlBoolean;
 
 function groupLayoutAxis(raw) {
   if (!groupFlag(raw.advanced)) return null;
@@ -1402,7 +1583,7 @@ function groupLooks(display, frames, context, previous, playing, now) {
 
 function responsiveRelationGraph(entries, ownerNode, source, state, authorKeys, projected, placed) {
   if (!projected && !nodeOf(ownerNode, "relation") &&
-      !entries.some(({ node, caption }) => node.tag === "group" || caption?.view ||
+      !entries.some(({ node, caption }) => node.tag === "group" || caption?.view || caption?.propertyValues?.fontSize ||
         node.children?.some(({ tag }) => tag === "relation" || tag === "gearXY" || tag === "gearSize"))) return null;
   const parent = "";
   const ids = new Map(entries.filter(({ raw }) => raw.id).map(({ node, raw }) => [raw.id, node.key]));
@@ -1430,14 +1611,16 @@ function responsiveRelationGraph(entries, ownerNode, source, state, authorKeys, 
     const xy = attrsOf(nodeOf(node, "gearXY"));
     const size = attrsOf(nodeOf(node, "gearSize"));
     let links = nodesOf(node, "relation").map((relation) => {
-      const { target, sidePair } = attrsOf(relation);
-      const pairs = csv(sidePair).filter((pair) => {
-        if (!isParent || !placed) return true;
-        const rule = responsiveRelationRule(pair);
+      const { target } = attrsOf(relation);
+      const list = relationRuleList(relation);
+      let { pairs, rules } = list;
+      if (isParent && placed) {
         // Pure position relations on the owner do not contribute to its local size.
-        return !rule || rule.sizing || rule.extension;
-      });
-      return { target: target ? ids.get(target) : parent, pairs, rules: pairs.map(responsiveRelationRule) };
+        const allowed = (rule) => !rule || rule.sizing || rule.extension;
+        pairs = pairs.filter((_, index) => allowed(list.rules[index]));
+        rules = rules.filter(allowed);
+      }
+      return { target: target ? ids.get(target) : parent, pairs, rules };
     }).filter(({ pairs }) => pairs.length);
     if (projected) links = links.filter(({ target }) => target !== undefined)
       .map((link) => ({ ...link, rules: link.rules.filter(Boolean) }));
@@ -1445,7 +1628,7 @@ function responsiveRelationGraph(entries, ownerNode, source, state, authorKeys, 
     if (!projected && (entry.skipResponsiveLayout ||
         links.some((link) => link.target === undefined || link.rules.includes(null)))) return null;
     if (isParent && links.some(({ target, rules }) => target === parent ||
-        rules.some((rule) => !rule.sizing && (!rule.extension || rule.proportional)))) return null;
+        rules.some((rule) => !rule.sizing && (!rule.extension || rule.proportional && !trailingContainerEdge(rule))))) return null;
     const caption = entry.caption && { ...entry.caption, gears: ["gearText", "gearFontSize"].flatMap((tag) => {
       const gear = nodeOf(node, tag);
       return gear ? [[tag, attrsOf(gear)]] : [];
@@ -1494,7 +1677,7 @@ function responsiveRelationGraph(entries, ownerNode, source, state, authorKeys, 
     const drivesSize = (item.caption || state.has(item.size.controller)) && followers.get(key)?.some((follower) => !unsupported.has(follower));
     const geared = state.has(item.xy.controller) || state.has(item.size.controller);
     const proportional = item.percent || item.links.some(({ rules }) => rules.some((rule) => rule.proportional));
-    if (drivesSize || item.caption?.view || geared && proportional || item.group &&
+    if (drivesSize || item.caption?.view || item.caption?.propertyValues?.fontSize || geared && proportional || item.group &&
         (authorKeys?.has(key) || item.groupAxis !== null || geared || item.links.length)) include(key);
   }
   if (!selected.size && !own.links.length) return null;
@@ -1509,8 +1692,50 @@ function responsiveRelationGraph(entries, ownerNode, source, state, authorKeys, 
   return [...definitions].filter(([key]) => selected.has(key)).map(([, value]) => value);
 }
 
+const responsiveHistories = new WeakMap();
+
+function relationCaptionText(history, events) {
+  let variants = history;
+  for (const [event, values] of events) {
+    if (event !== null || !Array.isArray(values)) continue;
+    for (const [key, { text, view, value: written }] of values) {
+      const value = view ? view.prompt : text ?? written;
+      const known = variants.get(key);
+      if (typeof value !== "string" || known?.has(value)) continue;
+      if (variants === history) variants = new Map(history);
+      variants.set(key, new Set([...(known ?? []), value]));
+    }
+  }
+  return variants;
+}
+
+function responsiveHistory(result) {
+  const previous = responsiveHistories.get(result);
+  if (previous) return previous;
+  const events = result?.events?.slice() ?? [];
+  const history = { events, count: events.length, captions: relationCaptionText(new Map(), events) };
+  if (result) responsiveHistories.set(result, history);
+  return history;
+}
+
 export function controllerResponsiveRelations(entries, source, viewSize, context, playing, previous, ownerNode, now = 0, authorResize) {
   const projection = context.resolvedProjection;
+  if (projection && !ownerNode && entries.every(({ node, a, raw }) => {
+    const settled = projection.records.get(node.key);
+    return node.tag !== "group" && !flag((a ?? raw).anchor) &&
+      !node.children?.some(({ tag, attrs }) => tag === "relation" && attrs.target) &&
+      !settled?.groupWeights && !settled?.rawSize.some((extent, axis) => extent !== settled.actualSize[axis]);
+  })) {
+    const boxes = [];
+    // A projection leaves its parent fixed, so isolated positions need no relation replay.
+    projection.place((entry, point) => {
+      const position = point.map((value) => Math.fround(value + 0));
+      if (position.some((value, axis) => value !== Math.fround(entry.box[axis]))) {
+        boxes.push([entry.node.key, [...position, ...entry.box.slice(2).map(Math.fround)]]);
+      }
+    });
+    return { boxes, needsSnapshot: false };
+  }
   const loaderLayout = !projection && context.loaderLayout;
   const placed = !projection && context.placedSize;
   const placedLimits = placed ? context.placedLimits : undefined;
@@ -1519,16 +1744,18 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
   if (!configurations) return null;
   const { layoutBefore, layoutStart, layoutSteps, initialLayoutSteps = 0 } = context;
   const captions = configurations.filter(({ caption }) => caption);
-  const propertyLayout = !projection && captions.some(({ caption }) => caption.propertyValues?.gearText) ? context.propertyLayout : undefined;
+  const propertyLayout = !projection && captions.some(({ caption }) => caption.propertyValues?.gearText || caption.propertyValues?.fontSize) ? context.propertyLayout : undefined;
   const propertySignature = propertyLayout && JSON.stringify([propertyLayout,
-    captions.map(({ key, caption }) => [key, caption.propertyValues?.gearText?.filter(({ live }) => !live)])]);
+    captions.map(({ key, caption }) => [key, caption.propertyValues?.gearText?.filter(({ live }) => !live), caption.propertyValues?.fontSize])]);
   if (previous?.propertySignature !== propertySignature) previous = undefined;
   const hasGroupLayout = configurations.some(({ groupAxis }) => groupAxis !== null);
   const relevant = new Set(configurations.flatMap(({ xy, size, caption, display }) => [xy.controller, size.controller,
     ...display.map(([, gear]) => gear.controller),
     ...(caption?.gears.map(([, gear]) => gear.controller) ?? [])]));
   const initial = previous?.initial ?? [...layoutBefore];
-  const home = !projection && (placed || loaderLayout || captions.length > 0 || hasGroupLayout) &&
+  const containerEdge = configurations[0].links.some(({ rules }) => rules.some(trailingContainerEdge));
+  const constructBindings = containerEdge && context.componentInstance && !placed && !propertyLayout;
+  const home = !projection && (placed || loaderLayout || captions.length > 0 || hasGroupLayout || containerEdge) &&
     (context.descriptions?.map(({ name, home }) => [name, home ?? null]) ?? initial);
   const changes = [];
   const used = ([name]) => relevant.has(name);
@@ -1557,7 +1784,10 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
       // Setup_BeforeAdd sizes the instance after Home and before Setup_AfterAdd applies its bindings.
       changes.push(...apply(setup.slice(0, context.homeLayoutSteps)), [...viewSize, null, "placement"],
         ...apply(setup.slice(context.homeLayoutSteps)), [null, null, null, "placement-end"]);
-    } else changes.push(...apply(setup));
+    } else {
+      changes.push(...apply(setup));
+      if (constructBindings) changes.push([null, null, null, "placement-end"]);
+    }
     if (loaderLayout?.request) changes.push([...loaderLayout.request, null, "loader"]);
   }
   const priorInputViews = new Map(previous?.inputViews);
@@ -1585,11 +1815,8 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
   });
   if (captionEvents.length) changes.push([null, captionEvents, now]);
   if (!changes.length && playing && previous?.animating && previous.at !== now) changes.push([null, null, now]);
-  const history = previous?.events ?? [];
-  const events = changes.length || hasGroupLayout && !previous
-    ? [...history, ...changes, ...(hasGroupLayout ? [[null, null, null, true]] : [])] : history;
   const signature = projection ? undefined : JSON.stringify([source, playing && configurations.some(({ xy, size }) => flag(xy.tween) || flag(size.tween)),
-    home, hasGroupLayout && playing, Boolean(placed), placedLimits,
+    home, hasGroupLayout && playing, Boolean(placed), placedLimits, Boolean(constructBindings),
     configurations.map(({ key, raw, box, links, xy, size, caption, group, groupKey, display, visible }) => [
     key, raw.xy, raw.scale, raw.pivot, raw.anchor, raw.restrictSize, box.slice(2),
     links.map(({ target, pairs }) => [target, pairs]), context.state.has(xy.controller) && xy,
@@ -1630,16 +1857,19 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
       sizeGear: !constructing && gear(size, [...dimensions, ...scale], previousItem?.sizeGear),
       positionMotion: previousItem?.positionMotion, sizeMotion: previousItem?.sizeMotion,
       groupWeights: previousItem?.groupWeights ?? matching?.groupWeights,
-      content: previousItem?.content ?? (projection ? caption?.override ?? caption?.controlled : caption?.base),
+      content: previousItem?.content ?? (projection && caption ? { ...caption.controlled, ...caption.override } : caption?.base),
       view: previousItem?.view ?? (projection ? caption?.view : caption?.baseView), building: constructing && (!same || config.isParent),
       propertyText: same ? previousItem?.propertyText?.slice() : undefined,
     };
-    if (propertyLayout && !propertyLayout.published && !same && caption?.base.text) {
-      // The editor measures the base Text before attaching its Relations.
+    const initialInputHeight = !projection && caption?.mode === "height" && caption.view && caption.base.text;
+    if (!same && caption?.base.text && (initialInputHeight || propertyLayout && !propertyLayout.published)) {
+      // Height input already has its measured height when Relations attach.
       const measured = caption.measure(item.content, item.actualSize, item.view);
       if (caption.mode === "height") measured[0] = dimensions[0];
       item.rawSize = measured.map(f);
-      item.actualSize = limitedSize(item.rawSize, item.sizeLimits).map(f);
+      item.actualSize = limitedSize(item.rawSize, item.sizeLimits, Boolean(initialInputHeight && !playing)).map(f);
+      if (initialInputHeight && !anchored) item.position = start.map((point, axis) =>
+        f(point - f(pivot[axis] * f(item.actualSize[axis] - dimensions[axis]))));
     }
     for (const link of item.links) {
       if (!followers.has(link.target)) followers.set(link.target, []);
@@ -1897,8 +2127,10 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
   }
 
   function updateCaption(item, content, locked = false, force = false) {
+    content = { ...item.content, ...content };
     if (!force && item.content.text === content.text && item.content.fontSize === content.fontSize) return;
     item.content = content;
+    if (!["both", "height"].includes(item.caption.mode)) return;
     const measured = item.caption.measure(content, item.actualSize, item.view);
     if (item.caption.mode === "height") measured[0] = item.rawSize[0];
     resize(item, measured.map(f), false, locked, true);
@@ -1931,6 +2163,16 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
         continue;
       }
       const ratio = old[axis] ? f(extent / old[axis]) : 0;
+      if (item.isParent && trailingContainerEdge(rule) && (proportional || constructing)) {
+        // FairyGUI resets the outer edge from the authored size while the Container is being built.
+        const initial = f(numeric(csv(target.raw.size)[axis], target.box[axis + 2]));
+        if (proportional) {
+          const targetEnd = constructing ? f(f(origin + extent) - f(extent * targetPivot)) : origin;
+          const padding = constructing ? f(f(f(source[axis] - origin) - initial) + f(initial * targetPivot)) : f(item.rawSize[axis] - origin);
+          resizeAxis(item, axis, targetEnd + f(padding * ratio));
+        } else resizeAxis(item, axis, source[axis] + f(f(extent - initial) * (1 - targetPivot)));
+        continue;
+      }
       if (sizing) {
         const padding = f(constructing && item.isParent ? source[axis] - target.box[axis + 2] : item.rawSize[axis] - old[axis]);
         resizeAxis(item, axis, extent + (proportional ? f(padding * ratio) : padding), target.isParent);
@@ -2050,7 +2292,7 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
       if (!item.isParent) item.building = false;
     }
     for (const [name, value] of home) if (relevant.has(name)) applyPage(name, value, null, true);
-    if (!placed && (!propertyLayout || propertyLayout.published && !propertyLayout.component)) constructing = owner.building = false;
+    if (!placed && !constructBindings && (!propertyLayout || propertyLayout.published && !propertyLayout.component)) constructing = owner.building = false;
   }
   const captionItems = captions.length ? new Map(items.filter(({ caption }) => caption).map((item) => [item.key, item])) : null;
   function writeCaption(item, write) {
@@ -2063,7 +2305,16 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
     if (item.view) item.view = { ...item.view, text: undefined };
     updateCaption(item, { ...item.content, text }, false, Boolean(item.view));
   }
-  for (const [name, value, time = null, frame] of same ? changes : events) {
+  const history = responsiveHistory(previous);
+  const addedEvents = hasGroupLayout && (changes.length || !previous) ? [...changes, [null, null, null, true]] : changes;
+  // Sequential frames share an append-only log. A preview branching from an older snapshot copies its prefix.
+  const events = addedEvents.length && history.count !== history.events.length ? history.events.slice(0, history.count) : history.events;
+  for (const event of addedEvents) events.push(event);
+  const count = history.count + addedEvents.length;
+  const replay = same ? changes : events;
+  const replayEnd = same ? changes.length : count;
+  for (let index = 0; index < replayEnd; index++) {
+    const [name, value, time = null, frame] = replay[index];
     if (frame === true) {
       flushGroups();
       continue;
@@ -2076,6 +2327,9 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
       for (const item of captionItems?.values() ?? []) {
         for (const write of item.caption.propertyValues?.gearText ?? []) {
           if (write.phase === value) writeCaption(item, write);
+        }
+        for (const write of item.caption.propertyValues?.fontSize ?? []) {
+          if (write.phase === value) updateCaption(item, { ...item.content, fontSize: numeric(write.value) });
         }
       }
       continue;
@@ -2096,7 +2350,7 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
           item.view = content.view;
           continue;
         }
-        if (item.view && (content.assignText || item.content.text !== content.text)) {
+        if (item.view && (content.assignText || Object.hasOwn(content, "text") && item.content.text !== content.text)) {
           item.view = { ...item.view, text: undefined };
         }
         updateCaption(item, content, false, Boolean(content.assignText));
@@ -2147,8 +2401,11 @@ export function controllerResponsiveRelations(entries, source, viewSize, context
   const containerSize = owner.links.length ? owner.actualSize.slice() : undefined;
   if (containerSize) boxes.push([ownerNode.key, [0, 0, ...containerSize]]);
   const animating = items.some((item) => item.positionMotion || item.sizeMotion);
-  return { signature, propertySignature, size: viewSize.slice(), boxes, records, owner: snapshot(owner), containerSize, initial, events, captionOverrides, inputViews,
+  const result = { signature, propertySignature, size: viewSize.slice(), boxes, records, owner: snapshot(owner), containerSize, initial,
+    get events() { return events.slice(0, count); }, captionOverrides, inputViews,
     at: now, animating, motionOrder, ...(beforeResize && { beforeResize }) };
+  responsiveHistories.set(result, { events, count, captions: relationCaptionText(history.captions, addedEvents) });
+  return result;
 }
 
 function buildPositionRelations(root, playing) {
@@ -2198,7 +2455,8 @@ function buildPositionRelations(root, playing) {
       const base = numbers(raw.size, [NaN, NaN]).map(Math.fround);
       // shortcut: replay direct fixed dimensions; measured, constrained and proportional drivers need a fuller event graph.
       if (!base.every(Number.isFinite) || raw.group || raw.restrictSize || nodeOf(node, "relation") ||
-          textTags.has(node.tag) || node.tag === "group" || isFittedLoader(node.tag) && flag(raw.autoSize)) continue;
+          textTags.has(node.tag) || node.tag === "group" || (node.tag === "loader" ? readXmlBoolean(raw.autoSize) :
+            isSkeletonLoader(node.tag) && flag(raw.autoSize))) continue;
       const settings = attrsOf(nodeOf(node, "gearSize"));
       if (!settings.controller) continue;
       const gear = positionRelationGear(settings, [...base, ...numbers(raw.scale, [1, 1])]);
@@ -2599,6 +2857,40 @@ async function readRasterDataUrl(view, url) {
   return imageDataUrl(blob, view.FileReader);
 }
 
+function thumbnailAsset(assets, key, read) {
+  const cached = assets.get(key);
+  if (cached) {
+    assets.delete(key);
+    assets.set(key, cached);
+    return cached.promise;
+  }
+  const entry = { bytes: 0 };
+  entry.promise = Promise.resolve().then(read).then((value) => {
+    if (assets.get(key) !== entry) return value;
+    // Count UTF-16 storage conservatively even when the engine compresses ASCII data URLs.
+    entry.bytes = value.length * 2;
+    const limit = 48 * 1024 * 1024;
+    if (entry.bytes > limit) {
+      assets.delete(key);
+      return value;
+    }
+    let bytes = 0;
+    for (const item of assets.values()) bytes += item.bytes;
+    for (const [oldKey, item] of assets) {
+      if (bytes <= limit) break;
+      bytes -= item.bytes;
+      assets.delete(oldKey);
+    }
+    return value;
+  }, (error) => {
+    if (assets.get(key) === entry) assets.delete(key);
+    throw error;
+  });
+  assets.set(key, entry);
+  if (assets.size > 128) assets.delete(assets.keys().next().value);
+  return entry.promise;
+}
+
 async function paintThumbnailSvg(art, fonts, assets, context, current, signal) {
   const doc = art.ownerDocument, view = doc.defaultView;
   const hrefs = new Map();
@@ -2611,16 +2903,16 @@ async function paintThumbnailSvg(art, fonts, assets, context, current, signal) {
   }
   try {
     const embedded = new Map(await Promise.all([...hrefs].map(async ([href, url]) => {
-      if (!assets.has(url)) assets.set(url, readRasterDataUrl(view, url));
-      return [href, await assets.get(url)];
+      return [href, await thumbnailAsset(assets, url, () => readRasterDataUrl(view, url))];
     })));
+    if (!current()) return false;
     const usedFonts = new Set([...art.querySelectorAll("[font-family]")].flatMap(node =>
       node.getAttribute("font-family").split(",").map(family => family.trim())));
     const faces = await Promise.all(fonts
       .filter(([family]) => usedFonts.has(family))
       .map(async ([family, { href, data, type }]) => {
         const key = "font:" + href;
-        if (!assets.has(key)) assets.set(key, (async () => {
+        const dataUrl = await thumbnailAsset(assets, key, async () => {
           let bytes = data;
           if (!bytes) {
             const url = normalizeAssetUrl(href, doc);
@@ -2630,8 +2922,8 @@ async function paintThumbnailSvg(art, fonts, assets, context, current, signal) {
             bytes = await response.arrayBuffer();
           }
           return imageDataUrl(new view.Blob([bytes], { type }), view.FileReader);
-        })());
-        return `@font-face { font-family: ${JSON.stringify(family)}; src: url(${JSON.stringify(await assets.get(key))}); }`;
+        });
+        return `@font-face { font-family: ${JSON.stringify(family)}; src: url(${JSON.stringify(dataUrl)}); }`;
       }));
     if (!current()) return false;
     art.setAttribute("width", context.canvas.width);
@@ -2666,7 +2958,7 @@ async function paintThumbnailSvg(art, fonts, assets, context, current, signal) {
   }
 }
 
-export async function createPreviewThumbnail(art, assets, current, signal) {
+export async function createPreviewThumbnail(art, assets, current, signal, width = 768) {
   const doc = art.ownerDocument, view = doc?.defaultView;
   if (!view?.XMLSerializer || art.querySelector("foreignObject")) return;
   if (art.isConnected && clipPixelRefresh.has(art)) {
@@ -2674,16 +2966,15 @@ export async function createPreviewThumbnail(art, assets, current, signal) {
     await new Promise((resolve) => view.requestAnimationFrame(resolve));
   }
   if (!current()) return;
-  const staticArt = art.cloneNode(true);
+  const canvas = doc.createElement("canvas");
+  canvas.width = width;
+  canvas.height = Math.ceil(width * 5 / 8);
+  const context = canvas.getContext("2d");
+  if (!context) return;
+  const staticArt = thumbnailClipsByArt.get(art)?.(canvas.width, canvas.height) ?? art.cloneNode(true);
   const guide = staticArt.querySelector(":scope > [data-fairy-safe-area-guide]");
   guide?.remove();
   const fonts = [...thumbnailFontsByArt.get(art) ?? []];
-  const canvas = doc.createElement("canvas");
-  // shortcut: Cap card backing stores at 768 px wide, use the editor for native-size detail.
-  canvas.width = 768;
-  canvas.height = 480;
-  const context = canvas.getContext("2d");
-  if (!context) return;
   if (!await paintThumbnailSvg(staticArt, fonts, assets, context, current, signal) || !current()) return;
   canvas.setAttribute("role", "img");
   canvas.setAttribute("aria-label", art.getAttribute("aria-label"));
@@ -2753,8 +3044,23 @@ function applyTextColor(style, value) {
   if (gradient) style.gradient = gradient;
 }
 
+const textEntities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0" };
+
+function decodeTextEntities(value) {
+  return value.replace(/&(#x[\da-f]{1,6}|#\d{1,7}|amp|lt|gt|quot|apos|nbsp);/gi, (entity, code) => {
+    const name = code.toLowerCase();
+    if (Object.hasOwn(textEntities, name)) return textEntities[name];
+    const point = name.startsWith("#x") ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+    return point > 0 && point <= 0x10ffff && (point < 0xd800 || point > 0xdfff) ? String.fromCodePoint(point) : entity;
+  });
+}
+
+const htmlTextFormats = new Set(["b", "strong", "i", "em", "u", "strike", "sub", "sup", "font", "a", "br", "img", "p"]);
+const htmlTextBlocks = new Set(["ui", "div", "li"]);
+const htmlHiddenBlocks = new Set(["head", "style", "script", "form"]);
+
 function styledRuns(text, ubb, html, inlineImages = false) {
-  const tokens = /\\([\[\\])|\[img(?:=[^\]]*)?\]([\s\S]*?)\[\/img\]|\[(\/?)(b|i|u|strike|sub|sup|color|size|url|font|align|br)(?:\s*=\s*([^\]\r\n]*))?\s*\]|<(\/?)(b|strong|i|em|u|s|strike|sub|sup|font|a|br|img|p)(?=[\s/>])((?:"[^"]*"|'[^']*'|[^"'<>])*)>/gi;
+  const tokens = /\\([\[\\])|\[img(?:=[^\]]*)?\]([\s\S]*?)\[\/img\]|\[(\/?)(b|i|u|strike|sub|sup|color|size|url|font|align|br)(?:\s*=\s*([^\]\r\n]*))?\s*\]|(<!--[\s\S]*?-->|<![a-z][^>]*>)|<(\/?)([a-z][\w:-]*)(?=[\s/>])((?:"[^"]*"|'[^']*'|[^"'<>])*)>/gi;
   const runs = [];
   const active = [{ tag: "", style: {} }];
   const addImage = (src, width, height) => {
@@ -2763,15 +3069,7 @@ function styledRuns(text, ubb, html, inlineImages = false) {
   };
   const emit = (value, skipNewline = false) => {
     if (!value) return;
-    if (html) {
-      const entities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0" };
-      value = value.replace(/&(#x[\da-f]{1,6}|#\d{1,7}|amp|lt|gt|quot|apos|nbsp);/gi, (entity, code) => {
-        const name = code.toLowerCase();
-        if (Object.hasOwn(entities, name)) return entities[name];
-        const point = name.startsWith("#x") ? parseInt(name.slice(2), 16) : Number(name.slice(1));
-        return point > 0 && point <= 0x10ffff && (point < 0xd800 || point > 0xdfff) ? String.fromCodePoint(point) : entity;
-      });
-    }
+    if (html) value = decodeTextEntities(value);
     if (skipNewline && value.startsWith("\n")) value = value.slice(1);
     if (!value) return;
     const style = active.at(-1).style;
@@ -2781,26 +3079,50 @@ function styledRuns(text, ubb, html, inlineImages = false) {
   };
   let cursor = 0;
   let skipNewline = false;
+  let hiddenDepth = 0;
+  let trimWhitespace = false;
+  const atLineStart = () => !runs.length || !runs.at(-1).image && runs.at(-1).text.endsWith("\n");
+  function emitSegment(end) {
+    if (hiddenDepth) return;
+    const segment = text.slice(cursor, end);
+    emit(trimWhitespace ? segment.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") : segment, skipNewline);
+  }
   for (const token of text.matchAll(tokens)) {
-    emit(text.slice(cursor, token.index), skipNewline);
+    emitSegment(token.index);
     skipNewline = false;
     cursor = token.index + token[0].length;
-    const [, escape, ubbImage, ubbClose, ubbTag, ubbValue, htmlClose, htmlTag, htmlAttrs] = token;
+    const [, escape, ubbImage, ubbClose, ubbTag, ubbValue, declaration, htmlClose, htmlTag, htmlAttrs] = token;
+    const htmlName = htmlTag?.toLowerCase();
+    if (html && htmlHiddenBlocks.has(htmlName)) {
+      if (htmlClose) hiddenDepth = Math.max(0, hiddenDepth - 1);
+      else if (!htmlAttrs.trimEnd().endsWith("/")) hiddenDepth++;
+      continue;
+    }
+    if (hiddenDepth || html && declaration) continue;
     if (ubb && escape) {
       emit(escape);
       continue;
     }
     if (ubbImage !== undefined) {
-      if (ubb) addImage(ubbImage.trim());
+      if (ubb) addImage(html ? decodeTextEntities(ubbImage.trim()) : ubbImage.trim());
       else emit(token[0]);
       continue;
     }
-    if (ubbTag && !ubb || htmlTag && !html || escape) {
+    if (ubbTag && !ubb || (htmlTag || declaration) && !html || escape) {
       emit(token[0]);
       continue;
     }
-    const raw = (ubbTag ?? htmlTag).toLowerCase();
-    if (raw === "s") continue;
+    const raw = htmlName ?? ubbTag.toLowerCase();
+    if (htmlTag) {
+      if (raw === "html" || raw === "body") trimWhitespace = true;
+      if (htmlTextBlocks.has(raw)) {
+        if (htmlClose || htmlAttrs.trimEnd().endsWith("/")) {
+          emit("\n");
+          skipNewline = true;
+        } else if (!atLineStart()) emit("\n");
+      }
+      if (!htmlTextFormats.has(raw)) continue;
+    }
     const tag = raw === "strong" ? "b" : raw === "em" ? "i" : raw === "a" ? "url" : raw === "p" ? "align" : raw;
     if (tag === "align" && htmlTag && htmlAttrs.trimEnd().endsWith("/")) continue;
     if (tag === "br") {
@@ -2811,7 +3133,7 @@ function styledRuns(text, ubb, html, inlineImages = false) {
       if (!htmlClose) {
         const image = {};
         for (const field of htmlAttrs.matchAll(/\s(src|width|height)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
-          image[field[1].toLowerCase()] = field[2] ?? field[3] ?? field[4];
+          image[field[1].toLowerCase()] = decodeTextEntities(field[2] ?? field[3] ?? field[4]);
         }
         addImage(image.src, image.width, image.height);
       }
@@ -2838,21 +3160,21 @@ function styledRuns(text, ubb, html, inlineImages = false) {
     if (tag === "strike") style.strike = true;
     if (tag === "sub" || tag === "sup") style.script = tag;
     if (tag === "color") applyTextColor(style, ubbValue);
-    if (tag === "size" && numeric(ubbValue) > 0) style.size = clamp(numeric(ubbValue), 1, 512);
+    if (tag === "size") style.size = fairyFontSize(ubbValue, style.size);
     if (tag === "font" && ubbTag && ubbValue) style.font = ubbValue.trim().replace(/^("|')(.*)\1$/, "$2");
     if (tag === "font" && htmlTag) {
       for (const attribute of htmlAttrs.matchAll(/\s(color|size|face)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/gi)) {
         const name = attribute[1].toLowerCase();
         const value = attribute[2] ?? attribute[3] ?? attribute[4];
         if (name === "color") applyTextColor(style, value);
-        if (name === "size" && numeric(value) > 0) style.size = clamp(numeric(value), 1, 512);
+        if (name === "size") style.size = fairyFontSize(value, style.size);
         if (name === "face" && value) style.font = value;
       }
     }
     active.push({ tag, style });
-    if (tag === "align" && runs.length && !runs.at(-1).text.endsWith("\n")) emit("\n");
+    if (tag === "align" && !atLineStart()) emit("\n");
   }
-  emit(text.slice(cursor), skipNewline);
+  emitSegment(text.length);
   return runs;
 }
 
@@ -3052,9 +3374,13 @@ export function roundToEven(value) {
 
 function rangeControl(type, values, instance, selection) {
   const declared = nodeOf(instance, type);
-  const min = numeric(attrsOf(declared).min);
-  const max = declared ? numeric(attrsOf(declared).max) : 100;
-  const authored = declared ? numeric(attrsOf(declared).value) : 50;
+  const readRangeValue = (value) => {
+    const number = Number(value);
+    return Number.isFinite(number) ? clamp(number, -2147483648, 2147483647) : 0;
+  };
+  const min = readRangeValue(attrsOf(declared).min);
+  const max = declared ? readRangeValue(attrsOf(declared).max) : 100;
+  const authored = declared ? readRangeValue(attrsOf(declared).value) : 50;
   const value = type === "Slider" && Number.isFinite(selection) ? selection : authored;
   const fraction = (value - min) / (max - min);
   const percent = Math.fround(Number.isNaN(fraction) ? 0 : clamp(fraction, 0, 1));
@@ -3098,7 +3424,8 @@ function extensionProps(root, instance, selected, parentController, props, paren
     const hasLabelInput = Object.keys(labelInput).length > 0;
     if (title != null || values.titleColor || values.titleStrokeColor || values.titleFontSize != null || values.prompt != null || hasLabelInput) {
       content.set("title", { text: title, color: values.titleColor, strokeColor: values.titleStrokeColor,
-        fontSize: values.titleFontSize, prompt: values.prompt, ...(hasLabelInput && { labelInput }) });
+        fontSize: values.titleFontSize, prompt: values.prompt, ...(hasLabelInput && { labelInput }),
+        ...(!(checked && values.selectedTitle != null) && values.textFrame !== undefined && { textFrame: values.textFrame }) });
     }
     if (icon != null) content.set("icon", { icon });
   }
@@ -3118,14 +3445,15 @@ function instancePropertyWrites(root, instance, published) {
   });
 }
 
-function extensionPropertyWrites(root, instance, inspected, props) {
+function extensionPropertyWrites(root, instance, inspected, props, published = false) {
   if (!["Label", "Button"].includes(inspected.type)) return [];
   const source = attrsOf(instance?.tag === "item" ? instance : nodeOf(instance, inspected.type));
-  if ([source.title, source.icon, source.selectedTitle, source.selectedIcon].every((value) => value === undefined)) return [];
+  const fontSize = published && props?.titleFontSize === undefined && source.titleFontSize !== undefined;
+  if ([source.title, source.icon, source.selectedTitle, source.selectedIcon].every((value) => value === undefined) && !fontSize) return [];
   const entries = nodesOf(nodeOf(root, "displayList"));
   const controllers = new Set(nodesOf(root, "controller").map(({ attrs }) => attrs.name));
   const fields = [["title", "text", "gearText", "selectedTitle", "text"], ["icon", "icon", "gearIcon", "selectedIcon", "url"]];
-  return fields.flatMap(([target, field, gear, selectedField, attribute]) => {
+  const writes = fields.flatMap(([target, field, gear, selectedField, attribute]) => {
     const selected = inspected.type === "Button" && inspected.values.mode !== "Common" ? source[selectedField] : undefined;
     if (source[target] === undefined && selected === undefined || props?.[target] !== undefined) return [];
     const node = entries.find(({ attrs }) => attrs.name === target);
@@ -3135,6 +3463,13 @@ function extensionPropertyWrites(root, instance, inspected, props) {
     if (fallback) delete fallback[field];
     return [{ target, field, value: source[target] ?? attrsOf(node)[attribute] ?? "", selected, controller }];
   });
+  if (fontSize) {
+    const fallback = inspected.content.get("title");
+    if (fallback) delete fallback.fontSize;
+    // Setup_AfterAdd applies a nonzero title size once without updating GearFontSize's page records.
+    if (numeric(source.titleFontSize) !== 0) writes.push({ target: "title", field: "fontSize", value: source.titleFontSize });
+  }
+  return writes;
 }
 
 function routeInstanceProperties(content, entries, phases) {
@@ -3147,18 +3482,23 @@ function routeInstanceProperties(content, entries, phases) {
         (dot < 0 ? entries.find(({ attrs }) => attrs.id === name) : undefined);
       if (!child) continue;
       const fields = content.get(child.key) ?? {};
-      if (dot < 0) {
+      if (dot < 0 && field === "fontSize" && child.tag !== "component") {
+        ((fields.propertyValues ??= {}).fontSize ??= []).push({ value, phase: index });
+      } else if (dot < 0 && field !== "fontSize") {
         const gear = field === "text" ? "gearText" : "gearIcon";
         const controller = attrsOf(nodeOf(child, gear)).controller;
         if (controller && state?.has(controller)) {
           const values = ((fields.propertyValues ??= {})[gear] ??= []);
           values.push({ page: live ? page : state.get(controller), value,
             ...(live ? { live, changed } : { phase: index }) });
-        } else fields[field] = value;
+        } else {
+          fields[field] = value;
+          if (field === "text") fields.textFrame = undefined;
+        }
       } else {
         // A parent's actions can change another page before its own property write arrives.
         const descendants = fields.descendants ??= phases.map(({ nestedSteps }) => ({ steps: nestedSteps?.get(child.attrs.id) }));
-        (descendants[index].properties ??= []).push({ target: target.slice(dot + 1), field, value });
+        (descendants[index].properties ??= []).push({ target: dot < 0 ? "title" : target.slice(dot + 1), field, value });
       }
       content.set(child.key, fields);
     }
@@ -3270,7 +3610,9 @@ function fitListLine(items, extent, gap, axis, fixedCross, unityPlay) {
 function paginateList(items, width, height, { columns, rows, colGap, lineGap, resize, unityPlay }) {
   const f = Math.fround;
   const layout = [];
-  const fixedHeight = resize && rows ? Math.max(0, Math.floor(f(f(height - (rows - 1) * lineGap) / rows))) : undefined;
+  // The Editor fits fractional row heights only when the columns are fixed.
+  const rowHeight = resize && rows && (columns || unityPlay) ? f(f(height - (rows - 1) * lineGap) / rows) : undefined;
+  const fixedHeight = rowHeight === undefined ? undefined : Math.max(0, unityPlay ? Math.floor(rowHeight) : rowHeight);
   let page = 0, row = 0, y = 0, tallest = 0;
   function nextPage() {
     page++;
@@ -3326,7 +3668,7 @@ function listPositions(sourceItems, a, width, height, unityPlay, scrollExtent) {
   const colGap = numeric(a.colGap ?? a.columnGap);
   const lineGap = numeric(a.lineGap);
   const mode = a.layout ?? "column";
-  const count = Math.max(0, Math.trunc(numeric(a.lineItemCount)));
+  const count = Math.max(0, Math.trunc(numeric(a[mode === "flow_vt" ? listRowCountAttribute(a) : "lineItemCount"])));
   const rows = Math.max(0, Math.trunc(numeric(a.lineItemCount2)));
   const autoSize = a.autoItemSize ?? a.autoResizeItem;
   const pagination = mode === "pagination" ? paginateList(items, innerW, innerH, {
@@ -3392,7 +3734,7 @@ function listPositions(sourceItems, a, width, height, unityPlay, scrollExtent) {
   return { items: layout, contentSize, alignment: [dx, dy] };
 }
 
-export async function renderPreview({ mount, component, loadComponent, catalog, assetUrl, selection, onSelect, onOpen, measureFrom, assetsFrom, options = {} }) {
+export async function renderPreview({ mount, component, loadComponent, catalog, assetUrl, assetUrls, selection, onSelect, onOpen, measureFrom, assetsFrom, options = {} }) {
   const doc = mount.ownerDocument;
   const token = Symbol();
   renderRequests.set(mount, token);
@@ -3412,6 +3754,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   const observedPositions = new Map(observation?.positions);
   const observedLayouts = new Map(observation?.layouts);
   const observedSafeLayouts = new Map(observation?.safeLayouts);
+  const observedFontSizes = new Map(observation?.fontSizes);
   const observedLoaderSizes = new Map(observation?.loaderSizes);
   const observedOrders = new Map(observation?.orders);
   const observedButtonProperties = new Map(observation?.buttonProperties);
@@ -3550,10 +3893,11 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   const movieEpoch = () => Number.isFinite(doc.defaultView?.performance?.timeOrigin)
     ? Math.floor(doc.defaultView.performance.timeOrigin + movieNow()) : Date.now();
   const movieElapsed = (at) => options.movieAge?.(at) ?? movieEpoch() - at;
-  const urlCache = new Map();
+  const urlCache = assetUrls ?? new Map();
   const fontCache = loadedFonts.get(doc) ?? new Map();
   loadedFonts.set(doc, fontCache);
   const textContext = doc.createElement("canvas").getContext("2d");
+  const measureBrowserText = browserTextMeasure(doc, textContext);
   const glyphWidths = new Map();
   const fontAdvances = new Map();
   const fontCoverage = new Map();
@@ -3585,10 +3929,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   const rectangularClips = new WeakMap();
   const cfg = catalog?.settings ?? {};
   const unityText = catalog?.engine?.toLowerCase() === "unity";
-  const sourceSize = numbers(attrsOf(component?.root).size, [800, 600]).map((n) => Math.max(1, n));
+  const sourceSize = previewSourceSize(component?.root);
   const safeAreaDisabled = options.safeArea === false;
-  const viewport = previewViewport(sourceSize, cfg.Adaptation ?? cfg["Adaptation.json"] ?? {},
-    catalog?.deviceProfiles ?? [], safeAreaDisabled ? { ...options, safeArea: undefined } : options);
+  const viewport = catalogPreviewViewport(sourceSize, catalog, options);
   const { size, safeArea: safeAreaOutline } = viewport;
   const publish = cfg.Publish ?? cfg["Publish.json"] ?? {};
   const densityMask = publishedDensityMask(publish);
@@ -3624,6 +3967,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   });
   const thumbnailFonts = options.staticThumbnail ? new Map() : undefined;
   if (thumbnailFonts) thumbnailFontsByArt.set(art, thumbnailFonts);
+  faceAlphaArtwork.set(art, false);
   previewStage.set(art, metadata);
   const responding = () => current() || art.parentNode === mount;
   art.addEventListener?.("error", ({ target }) => {
@@ -3654,6 +3998,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const previous = !remembered?.path || remembered.path === path && remembered.instanceId === instanceId ? remembered : undefined;
     return { ...instanceOptions, livePages, previousPages: previous?.state, previousInputs: previous?.inputs,
       previousNested: previous?.nested, previousPositions: previous?.positions, previousResponsive: previous?.responsive,
+      previousCaptionLayout: previous?.captionLayout,
       previousGroupLook: previous?.groupLook, previousRadioDepth: previous?.radioDepth,
       previousButtonProperties: previous?.buttonProperties, previousLoaderSizes: previous?.loaderSizes,
       previousLoaderLayout: previous?.loaderLayout, controllerSteps: released ? undefined : controllerSteps.get(scope) };
@@ -4121,6 +4466,11 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         const face = new doc.defaultView.FontFace(fontFamily, source);
         await face.load();
         doc.fonts.add(face);
+        const browserMetrics = browserTextMetrics.get(doc);
+        if (browserMetrics) {
+          browserMetrics.clear();
+          browserMetrics.fontCount = doc.fonts.size;
+        }
         return { family, advance: metrics?.advance, hasGlyph: metrics?.hasGlyph, geometry: metrics?.glyphBounds && metrics,
           glyphSource: metrics?.glyphBounds && source, thumbnailFont: thumbnailFonts && {
             family: fontFamily, href, data: typeof source === "string" ? undefined : source, type: "font/" + extension,
@@ -4938,10 +5288,12 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     if (!scene || !track || !grip || state.extent <= minimum) return null;
     placement.append(scene);
     const start = track.entry.box[axis];
-    const travel = track.entry.box[axis + 2] - grip.entry.box[axis + 2];
+    const f32 = Math.fround;
+    const travel = f32(f32(track.entry.box[axis + 2]) - f32(grip.entry.box[axis + 2]));
     const shift = () => {
-      const percent = state.limit ? clamp(pane.position[axis] / state.limit, 0, 1) : 0;
-      return roundToEven(start + travel * percent);
+      const percent = state.limit ? f32(clamp(f32(pane.position[axis]) / f32(state.limit), 0, 1)) : 0;
+      const position = f32(f32(start) + f32(travel * percent));
+      return unityPlay ? roundToEven(position) : position;
     };
     const thumb = grip.group;
     const moveGrip = () => {
@@ -5176,8 +5528,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const rendered = (await Promise.all(bars.map((bar, axis) => {
       if (!show[axis] || boxes[axis][axis + 2] <= 0) return null;
       const length = contentLength[axis];
+      const fraction = length > 0 ? Math.min(1, Math.fround(Math.fround(extent[axis]) / Math.fround(length))) : 0;
       return drawScrollBar(bar, boxes[axis], axis, {
-        extent: extent[axis], limit: limit[axis], fraction: length > 0 ? Math.min(1, extent[axis] / length) : 0,
+        extent: extent[axis], limit: limit[axis], fraction,
       }, pane, context);
     }))).filter(Boolean);
     if (rendered.length) {
@@ -5508,6 +5861,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const flipX = (flip & 1) !== 0;
     const flipY = (flip & 2) !== 0;
     const smoothing = no(attrs.smoothing) ? "pixelated" : undefined;
+    const f32 = Math.fround;
+    const scaleX = f32(density?.[0] ?? 1), scaleY = f32(density?.[1] ?? 1);
+    const logicalX = (value) => f32(value / scaleX), logicalY = (value) => f32(value / scaleY);
 
     function texture(w, h, x = 0, y = 0) {
       return create("image", {
@@ -5517,15 +5873,21 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       });
     }
 
-    function slice([sourceX, sourceY, sourceW, sourceH], [x, y, w, h], sampled) {
-      const scaleX = sourceW ? w / sourceW : 0, scaleY = sourceH ? h / sourceH : 0;
+    function maskSlice(section, [x, y, w, h]) {
       const id = nextId();
       const mask = create("mask", { id, x: 0, y: 0, width, height, "mask-type": "alpha",
         maskUnits: "userSpaceOnUse", maskContentUnits: "userSpaceOnUse" });
       // Blink antialiases a clipPath even where adjacent Slice quads share a raster edge.
       mask.append(create("rect", { x, y, width: w, height: h, fill: "#fff", "shape-rendering": "crispEdges" }));
       defs.append(mask);
-      const section = create("g", { mask: "url(#" + id + ")" });
+      section.setAttribute("mask", "url(#" + id + ")");
+    }
+
+    function slice([sourceX, sourceY, sourceW, sourceH], target, sampled) {
+      const [x, y, w, h] = target;
+      const scaleX = sourceW ? w / sourceW : 0, scaleY = sourceH ? h / sourceH : 0;
+      const section = create("g");
+      maskSlice(section, target);
       section.append(sampled ? create("image", {
         href: sampled, x: x - sourceX * scaleX, y: y - sourceY * scaleY,
         width: sourceW ? iw * scaleX : w, height: sourceH ? ih * scaleY : h,
@@ -5559,22 +5921,30 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       return slice(fallback, target);
     }
 
-    async function tile(source, [x, y, w, h], tileWidth, tileHeight) {
+    async function tile(source, [px, py, pw, ph], periodX, periodY) {
+      const x = logicalX(px), y = logicalY(py);
+      const w = logicalX(f32(px + pw)) - x, h = logicalY(f32(py + ph)) - y;
+      const tileWidth = logicalX(periodX), tileHeight = logicalY(periodY);
       const id = nextId();
-      const columns = Math.ceil(w / tileWidth), rows = Math.ceil(h / tileHeight);
-      const cell = source ? slice(source, [0, 0, tileWidth, tileHeight]) : texture(tileWidth, tileHeight);
+      const columns = Math.ceil(f32(pw / periodX)), rows = Math.ceil(f32(ph / periodY));
+      const tileCell = () => source ? slice(source, [0, 0, tileWidth, tileHeight]) : texture(tileWidth, tileHeight);
       // Native tiles sample the texture at each logical quad. A browser pattern
       // can rasterize a single cell at a rounded scale and repeat that result.
       if (columns * rows <= 256) {
         const field = create("g");
+        const cell = tileCell();
         cell.setAttribute("id", id);
         defs.append(cell);
         for (let row = 0; row < rows; row++) {
           for (let column = 0; column < columns; column++) {
-            field.append(create("use", { href: "#" + id, x: x + column * tileWidth, y: y + row * tileHeight }));
+            field.append(create("use", { href: "#" + id,
+              x: logicalX(f32(px + f32(column * periodX))), y: logicalY(f32(py + f32(row * periodY))) }));
           }
         }
-        if (w !== columns * tileWidth || h !== rows * tileHeight) clip(field, w, h, x, y);
+        if (pw !== f32(columns * periodX) || ph !== f32(rows * periodY)) {
+          if (source) maskSlice(field, [x, y, w, h]);
+          else clip(field, w, h, x, y);
+        }
         return field;
       }
       const canRasterize = !tilted && urlCache.get(resource.path) === url;
@@ -5583,8 +5953,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       // shortcut: Keep large tilted fields on vector patterns until repeated textures can be sampled under an affine transform.
       if (bitmap) {
         const pixels = source && density ? source.map((value, axis) => value * density[axis % 2]) : source;
-        const tileKey = JSON.stringify([pixels, flip]);
-        if (!bitmap.tiles.has(tileKey)) bitmap.tiles.set(tileKey, tileTexture(doc, bitmap.image, pixels, flip).catch(() => null));
+        const tileKey = JSON.stringify([pixels, flip, smoothing]);
+        if (!bitmap.tiles.has(tileKey)) bitmap.tiles.set(tileKey, tileTexture(doc, bitmap.image, pixels, flip, !smoothing).catch(() => null));
         const image = await bitmap.tiles.get(tileKey);
         if (image) {
           // CSS repeats at the destination scale. The SVG image keeps it drawable through viewport masks and copies.
@@ -5599,24 +5969,26 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         id, x, y, width: tileWidth, height: tileHeight, patternUnits: "userSpaceOnUse",
         viewBox: [0, 0, tileWidth, tileHeight].join(" "), preserveAspectRatio: "none"
       });
-      pattern.append(cell);
+      pattern.append(tileCell());
       defs.append(pattern);
       return create("rect", { x, y, width: w, height: h, fill: "url(#" + id + ")" });
     }
 
     const scale = imageOption(attrs.scale);
-    const fields = csv(attrs.scale9grid ?? attrs.scale9Grid).map((value, axis) => Number(value) / (density?.[axis % 2] ?? 1));
+    const fields = csv(attrs.scale9grid ?? attrs.scale9Grid).map(Number);
     const grid = fields.length === 4 && fields.every(Number.isFinite) && (fields[2] || fields[3]) ? fields : [0, 0, 0, 0];
     const tileMask = Math.max(0, Math.trunc(numeric(attrs.gridTile)));
     if (filled) {
       // A native fill uses its own mesh before resource slicing or tiling.
       result.append(texture(width, height));
     } else if (scale === "tile") {
-      result.append(await tile(null, [0, 0, width, height], iw, ih));
+      result.append(await tile(null, [0, 0, f32(f32(width) * scaleX), f32(f32(height) * scaleY)],
+        f32(iw * scaleX), f32(ih * scaleY)));
     } else if (scale === "9grid" && (width !== iw || height !== ih || tileMask !== 0)) {
       const [x, y, w, h] = grid;
-      const { source: sourceX, target: targetX } = sliceAxis(iw, width, x, x + w, flipX);
-      const { source: sourceY, target: targetY } = sliceAxis(ih, height, y, y + h, flipY);
+      const { source: sourceX, target: pixelX, period: periodX } = sliceAxis(iw, width, x, w, flipX, scaleX);
+      const { source: sourceY, target: pixelY, period: periodY } = sliceAxis(ih, height, y, h, flipY, scaleY);
+      const targetX = pixelX.map(logicalX), targetY = pixelY.map(logicalY);
       const parts = [];
       for (let row = 0; row < 3; row++) {
         for (let col = 0; col < 3; col++) {
@@ -5629,9 +6001,13 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           const target = [targetX[col], targetY[row], destW, destH];
           const tiled = (tileMask & tiledSliceBits[row * 3 + col]) !== 0;
           if (tiled) {
-            const tileWidth = col === 1 ? sourceW : destW;
-            const tileHeight = row === 1 ? sourceH : destH;
-            if (tileWidth > 0 && tileHeight > 0) parts.push(tile(source, target, tileWidth, tileHeight));
+            const pixelWidth = f32(pixelX[col + 1] - pixelX[col]);
+            const pixelHeight = f32(pixelY[row + 1] - pixelY[row]);
+            const tileWidth = col === 1 ? periodX : pixelWidth;
+            const tileHeight = row === 1 ? periodY : pixelHeight;
+            if (tileWidth > 0 && tileHeight > 0) {
+              parts.push(tile(source, [pixelX[col], pixelY[row], pixelWidth, pixelHeight], tileWidth, tileHeight));
+            }
           } else parts.push(sourceW && sourceH ? slice(source, target) : sliceAtConstantUV(source, target));
         }
       }
@@ -5645,20 +6021,28 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   }
 
   function clipImageFill(node, a, method, amount, width, height) {
-    const origin = imageOption(a.fillOrigin).replace(/[-_\s]/g, "");
-    if (method === "hz") {
-      const fromRight = origin === "right" || origin === "1" || origin === "3";
-      const fillWidth = width * amount;
-      clip(node, fillWidth, height, fromRight ? width - fillWidth : 0, 0);
-    } else if (method === "vt") {
-      const fromBottom = origin === "bottom" || origin === "1";
-      const fillHeight = height * amount;
-      clip(node, width, fillHeight, 0, fromBottom ? height - fillHeight : 0);
+    const origin = readXmlInt32(a.fillOrigin) ?? 0;
+    if (amount === 0) return clip(node, 0, 0);
+    if (method === "hz" || method === "vt") {
+      const f32 = Math.fround;
+      const ratio = f32(amount);
+      if (ratio === 1) return;
+      const horizontal = method === "hz";
+      const extent = f32(horizontal ? width : height);
+      const fromEnd = origin === 1;
+      const span = f32(extent * ratio);
+      const start = fromEnd ? f32(extent - span) : 0;
+      // Match the Rect's far edge after FairyGUI adds the span in single precision.
+      const length = f32(start + span) - start;
+      if (horizontal) clip(node, length, f32(height), start, 0);
+      else clip(node, f32(width), length, 0, start);
     } else {
-      const id = nextId();
-      const path = create("clipPath", { id, clipPathUnits: "userSpaceOnUse" });
       const clockwise = !no(imageOption(a.fillClockwise));
       const points = radialFillPoints(method, origin, amount, clockwise, width, height);
+      if (!points.length) return clip(node, 0, 0);
+      if (amount === 1) return;
+      const id = nextId();
+      const path = create("clipPath", { id, clipPathUnits: "userSpaceOnUse" });
       path.append(create("polygon", { points: points.map((point) => point.join(",")).join(" ") }));
       defs.append(path);
       node.setAttribute("clip-path", "url(#" + id + ")");
@@ -5697,40 +6081,43 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     });
   }
 
-  function fitLoader(a, width, height, natural) {
-    const fill = imageOption(a.fill);
+  function fitLoader(a, width, height, natural, skeleton = false) {
+    // The Editor stretches unknown XML fill names, while the Unity publisher writes FillType.None.
+    const fill = skeleton ? skeletonFillModes.get(imageOption(a.fill)) ?? "none" : loaderFillModes.includes(a.fill) ? a.fill :
+      a.fill === undefined || unityPlay ? "none" : "scaleFree";
+    const enabled = skeleton ? flag : readXmlBoolean;
     const f32 = Math.fround;
     width = f32(width);
     height = f32(height);
     const [iw, ih] = natural.map((value) => f32(Math.max(0, value)));
-    if (flag(a.autoSize) && width === (iw || 50) && height === (ih || 30)) {
+    if (enabled(a.autoSize) && width === (iw || 50) && height === (ih || 30)) {
       return { x: 0, y: 0, width, height, scaleX: 1, scaleY: 1 };
     }
     const rw = iw > 0 ? f32(width / iw) : 1;
     const rh = ih > 0 ? f32(height / ih) : 1;
     let scaleX = 1;
     let scaleY = 1;
-    if (fill === "scale" || fill === "1") scaleX = scaleY = iw && ih ? Math.min(rw, rh) : iw ? rw : rh;
-    else if (fill === "scalematchheight" || fill === "2") scaleX = scaleY = rh;
-    else if (fill === "scalematchwidth" || fill === "3") scaleX = scaleY = rw;
-    else if (fill === "scalefree" || fill === "4") {
+    if (fill === "scale") scaleX = scaleY = iw && ih ? Math.min(rw, rh) : iw ? rw : rh;
+    else if (fill === "scaleMatchHeight") scaleX = scaleY = rh;
+    else if (fill === "scaleMatchWidth") scaleX = scaleY = rw;
+    else if (fill === "scaleFree") {
       scaleX = rw;
       scaleY = rh;
-    } else if (fill === "scalenoborder" || fill === "5") scaleX = scaleY = iw && ih ? Math.max(rw, rh) : iw ? rw : rh;
-    if (flag(a.shrinkOnly)) {
+    } else if (fill === "scaleNoBorder") scaleX = scaleY = iw && ih ? Math.max(rw, rh) : iw ? rw : rh;
+    if (enabled(a.shrinkOnly)) {
       scaleX = Math.min(1, scaleX);
       scaleY = Math.min(1, scaleY);
     }
     const drawnWidth = f32(iw * scaleX);
     const drawnHeight = f32(ih * scaleY);
-    const align = imageOption(a.align);
-    const vAlign = imageOption(a.vAlign);
+    const align = skeleton ? imageOption(a.align) : a.align;
+    const vAlign = skeleton ? imageOption(a.vAlign) : a.vAlign;
     const remainingX = f32(width - drawnWidth);
     const remainingY = f32(height - drawnHeight);
     // FairyGUI Editor floors centered offsets. Unity GLoader preserves fractional positions.
     const center = playing ? f32 : Math.floor;
-    const x = align === "center" || align === "1" ? center(remainingX / 2) : align === "right" || align === "2" ? remainingX : 0;
-    const y = vAlign === "middle" || vAlign === "1" ? center(remainingY / 2) : vAlign === "bottom" || vAlign === "2" ? remainingY : 0;
+    const x = align === "center" || skeleton && align === "1" ? center(remainingX / 2) : align === "right" || skeleton && align === "2" ? remainingX : 0;
+    const y = vAlign === "middle" || skeleton && vAlign === "1" ? center(remainingY / 2) : vAlign === "bottom" || skeleton && vAlign === "2" ? remainingY : 0;
     return { x, y, width: drawnWidth, height: drawnHeight, scaleX, scaleY };
   }
 
@@ -5753,11 +6140,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const visual = create("g", { transform });
     if (!movie.frames.length || !w || !h) return { visual };
     const method = loader && imageFillMethod(a.fillMethod);
-    if (method) {
-      const amount = clamp(numeric(a.fillAmount, 100) / 100, 0, 1);
-      if (amount === 0) clip(visual, 0, 0);
-      else if (amount < 1) clipImageFill(visual, a, method, amount, w, h);
-    }
+    if (method) clipImageFill(visual, a, method, imageFillRatio(a.fillAmount), w, h);
     const authoredFrame = a.frame === undefined ? undefined : clamp(Math.trunc(numeric(a.frame)), 0, movie.frames.length - 1);
     const useClock = animate && !movieSeek;
     const session = playing ? options.playSession ?? true : false;
@@ -5873,7 +6256,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const { a, skeleton, natural, resource, animationSeek } = entry;
     const { model, pages } = skeleton;
     const imageShader = usesImageShader(resource);
-    const { x, y, scaleX, scaleY } = natural.every((axis) => axis > 0) ? fitLoader(a, width, height, natural)
+    const { x, y, scaleX, scaleY } = natural.every((axis) => axis > 0) ? fitLoader(a, width, height, natural, true)
       : { x: 0, y: 0, scaleX: 1, scaleY: 1 };
     const inner = create("g", { transform: "translate(" + numbers(resource.attrs?.anchor, [0, 0]).join(" ") + ")" });
     const result = create("g", {
@@ -6135,11 +6518,16 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     if (extra.icon !== undefined) effective[tag === "image" ? "customPreviewIcon" : "url"] = extra.icon;
   }
 
-  function useTransitionTracks(attrs, tracks, node, zone) {
+  function useTransitionTracks(attrs, tracks, node, zone, textScope) {
     let shakeX = 0, shakeY = 0;
-    for (const { items, time, active, began, manual } of tracks ?? []) {
+    let textFrame;
+    for (const { name, items, time, active, began, manual } of tracks ?? []) {
       sampleTransition(attrs, items, time, (item) => issue("transition-preview", t("Geçiş yaklaşık veya desteklenmiyor: ", "Transition item is approximated or unsupported: ") + item.type, node), {
         ...zone, shakeSeed: manual ? 0 : Math.floor((began ?? 0) * 1e3),
+        // A Text keyframe makes a single write per playback pass, including same-value writes.
+        onText: textScope === undefined ? undefined : (order) => {
+          textFrame = JSON.stringify([textScope, name, manual ? null : Math.round((began ?? 0) * 1e6), order]);
+        },
       });
       if (active && attrs.shakeOffset) {
         shakeX += attrs.shakeOffset[0];
@@ -6149,6 +6537,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     }
     if (shakeX || shakeY) attrs.shakeOffset = [shakeX, shakeY];
     else delete attrs.shakeOffset;
+    return textFrame;
   }
 
   function inputValueText(value, password, template = false) {
@@ -6174,8 +6563,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       const href = resource && (resource.kind === "image" || imageTypes.has(fileExtension(resource))) ? hrefFor(resource, node) : "";
       const natural = href ? await imageSize(resource, node) : [0, 0];
       if (image.src && !href) issue("rich-image-resource", t("Metin içi görsel bulunamadı: ", "Inline image unavailable: ") + image.src, node);
-      const width = Math.max(0, Math.trunc(numeric(image.width, natural[0])) || 5);
-      const height = Math.max(0, Math.trunc(numeric(image.height, natural[1])) || 10);
+      const width = inlineImageExtent(image.width, natural[0], 5);
+      const height = inlineImageExtent(image.height, natural[1], 10);
       const visual = drawImages && href && natural.every(Boolean) && width && height
         ? await picture(await pictureTexture(resource, natural, node), width, height, {}) : null;
       Object.assign(image, { visual, width, height });
@@ -6194,17 +6583,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       }
     }
     for (const { value } of propertyValues ?? []) variants.add(inputValueText(value, false));
-    if (!context.previousCaptionText) {
-      context.previousCaptionText = new Map();
-      for (const [event, values] of context.previousResponsive?.events ?? []) if (event === null && Array.isArray(values)) {
-        for (const [key, { text, view, value: written }] of values) {
-          const value = view ? view.prompt : text ?? written;
-          if (typeof value !== "string") continue;
-          if (!context.previousCaptionText.has(key)) context.previousCaptionText.set(key, new Set());
-          context.previousCaptionText.get(key).add(value);
-        }
-      }
-    }
+    context.previousCaptionText ??= responsiveHistory(context.previousResponsive).captions;
     for (const value of context.previousCaptionText.get(node.key) ?? []) variants.add(value);
     if (shownRuns) variants.delete(shown);
     else variants.add(shown);
@@ -6231,17 +6610,15 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       measure(character, pixels, style) {
         const family = style.family ?? font;
         const key = canvasFont(family, pixels, style.bold || flag(attrs.bold), style.italic || flag(attrs.italic));
-        if (!glyphWidths.has(key)) glyphWidths.set(key, new Map());
-        const widths = glyphWidths.get(key);
-        if (!widths.has(character)) {
-          const exact = fontAdvances.get(family)?.(character.codePointAt(0), pixels);
-          if (exact !== undefined) widths.set(character, exact);
-          else if (textContext) {
-            textContext.font = key;
-            widths.set(character, textContext.measureText(character).width);
-          } else widths.set(character, pixels * .54);
+        const advance = fontAdvances.get(family);
+        if (advance) {
+          if (!glyphWidths.has(key)) glyphWidths.set(key, new Map());
+          const widths = glyphWidths.get(key);
+          if (!widths.has(character)) widths.set(character, advance(character.codePointAt(0), pixels));
+          const width = widths.get(character);
+          if (width !== undefined) return width;
         }
-        return widths.get(character);
+        return measureBrowserText?.(key, character).width ?? pixels * .54;
       },
     });
   }
@@ -6337,7 +6714,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     let hasSizeDriver = false;
     if (instanceOptions.instance?.tag === "component" && instanceAttrs.size) {
       const gearTargets = entries.filter(({ node }) => nodeOf(node, "gearSize"));
-      hasSizeDriver = gearTargets.length > 0 || entries.some(({ caption }) => caption?.propertyValues?.gearText);
+      hasSizeDriver = gearTargets.length > 0 || entries.some(({ caption }) => caption?.propertyValues?.gearText || caption?.propertyValues?.fontSize);
       if (gearTargets.length) {
         const variables = cfg.CustomProperties ?? {};
         const bindings = instanceControllerBindings(instanceOptions.instance, root);
@@ -6359,7 +6736,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         if (!entry.text) continue;
         const props = objectProperties(inspected.content, entry.node);
         const changedText = props?.text !== undefined && props.text !== entry.raw.text;
-        const changedFontSize = props?.fontSize !== undefined && numeric(props.fontSize) !== numeric(entry.raw.fontSize ?? common.fontSize);
+        const changedFontSize = props?.fontSize !== undefined && numeric(props.fontSize) !== numeric(entry.raw.fontSize ?? common.fontSize) ||
+          props?.propertyValues?.fontSize?.some(({ value }) => numeric(value) !== numeric(entry.raw.fontSize ?? common.fontSize));
         if (!changedText && !changedFontSize) continue;
         const mode = entry.a.autoSize || "both";
         if (mode === "both" || mode === "height") constructionSizes.set(entry.raw.id, {
@@ -6369,9 +6747,11 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     }
     const measured = new Map();
     const requests = new Map();
-    const eventDriven = entries.some(({ caption, node, raw }) => caption || node.tag === "group" && groupLayoutAxis(raw) !== null);
-    const measuredAxes = new Set(nodesOf(root, "relation").filter(({ attrs }) => attrs.target).flatMap(({ attrs }) =>
-      csv(attrs.sidePair).map((pair) => responsiveRelationRule(pair)?.axis)));
+    const sizingRules = nodesOf(root, "relation").filter(({ attrs }) => attrs.target).flatMap(relation =>
+      relationRuleList(relation).rules.filter(Boolean));
+    const eventDriven = sizingRules.some(trailingContainerEdge) ||
+      entries.some(({ caption, node, raw }) => caption || node.tag === "group" && groupLayoutAxis(raw) !== null);
+    const measuredAxes = new Set(sizingRules.map(({ axis }) => axis));
     const observedSize = new Map(observedLayouts.get(instanceOptions.scrollKey)).get(root.key)?.slice(2);
     function measure(extent, fixedSize = [], duringConstruction = false) {
       const constructed = duringConstruction && constructionSizes.size ? constructionSizes : undefined;
@@ -6473,13 +6853,16 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const fallbackProps = objectProperties(content, node);
     const propertyValues = fallbackProps?.propertyValues;
     const { effective: a, shown } = gearAppearance(node, context.state, raw, motion, groupLook, propertyValues);
-    const captionMode = a.autoSize || "both";
     const input = inputText(node, a);
+    // The Editor keeps InputText's authored box in Both mode. The published input can auto-size.
+    if (input && !playing && (!a.autoSize || a.autoSize === "both")) a.autoSize = "none";
+    const captionMode = a.autoSize || "both";
     const autoCaption = textTags.has(node.tag) && ["height", "both"].includes(captionMode);
     const inputTemplate = input && !playing && flag(a.vars);
     const normalize = (value) => inputValueText(value, input && flag(a.password), inputTemplate);
     const readCaption = (attr) => ({ text: normalize(attr.text), fontSize: numeric(attr.fontSize, numeric(common.fontSize, 12)) });
-    const controlledCaption = autoCaption && readCaption(a);
+    const trackedCaption = autoCaption || textTags.has(node.tag) && propertyValues?.fontSize?.length;
+    const controlledCaption = trackedCaption && readCaption(a);
     const gearLayout = { size: a.size, xy: a.xy, pivot: a.pivot, anchor: a.anchor };
     const skeletonLoader = isSkeletonLoader(node.tag);
     const loaderGear = isFittedLoader(node.tag) ? gearLayout : null;
@@ -6502,25 +6885,29 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const positionMotionBase = playing && isRoot && tracks?.length && !a.positionPercent ? { xy: a.xy } : undefined;
     const sourceFrame = a.frame;
     const sourcePlaying = a.playing;
-    useTransitionTracks(a, tracks, node, { ownerSize, targetType: node.tag });
+    const textScope = input || node.tag === "component" ? context.scrollKey : undefined;
+    const transitionTextFrame = useTransitionTracks(a, tracks, node, { ownerSize, targetType: node.tag }, textScope);
     if (groupLook) a.alpha = groupLook.sample[0];
     const sampleValues = context.construction ? {} : options.sampleValues ?? {};
     const namedSample = Object.hasOwn(sampleValues, name) ? sampleValues[name] : undefined;
     const keyedSample = isRoot && Object.hasOwn(sampleValues, key) ? sampleValues[key] : undefined;
     setProps(a, namedSample, node.tag);
     setProps(a, keyedSample, node.tag);
-    const programmaticCaption = autoCaption && readCaption(a);
-    const assignText = input && (fallbackProps?.text !== undefined || namedSample?.text !== undefined || keyedSample?.text !== undefined);
+    const programmaticCaption = trackedCaption && readCaption(a);
+    const sampledText = namedSample?.text !== undefined || keyedSample?.text !== undefined;
+    const textFrame = sampledText ? undefined : transitionTextFrame ?? fallbackProps?.textFrame;
+    const assignText = input && (fallbackProps?.text !== undefined || sampledText || textFrame !== undefined);
     let typed, editing = false, reassigned = false;
     if (playing && !context.construction && input) {
       const inputKey = context.scrollKey + "/" + key;
       const textPage = context.state.get(attrsOf(nodeOf(node, "gearText")).controller);
       const assignedPage = propertyValues?.gearText?.some(({ page }) => page === textPage);
       const programmed = assignText || assignedPage ? String(a.text ?? "") : undefined;
-      reassigned = !observation && priorInputAssignments && programmed !== priorInputAssignments.get(inputKey);
+      const previous = priorInputAssignments?.get(inputKey);
+      reassigned = !observation && priorInputAssignments && (programmed !== previous?.value || textFrame !== previous?.textFrame);
       // Compare the actual value locally, including password assignments with the same rendered length.
       if (!context.transient && !context.measuringGears) {
-        if (programmed !== undefined) inputAssignments.set(inputKey, programmed);
+        if (programmed !== undefined) inputAssignments.set(inputKey, { value: programmed, textFrame });
         else inputAssignments.delete(inputKey);
       }
       const edited = options.interactions?.get(inputKey);
@@ -6544,7 +6931,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const child = node.tag === "loader" && resource?.kind === "component" ? await readComponent(resource, node) : instanceDefinition;
     const componentProps = child && node.tag === "component" ? {
       title: a.text, icon: a.url, titleColor: a.color, titleStrokeColor: a.strokeColor,
-      titleFontSize: a.fontSize, prompt: a.prompt, grayed: a.grayed, labelInput: fallbackProps?.labelInput
+      titleFontSize: a.fontSize, prompt: a.prompt, grayed: a.grayed, labelInput: fallbackProps?.labelInput, textFrame
     } : undefined;
     if (!current()) return null;
     const image = !skeletonLoader && resource && (imageTypes.has(fileExtension(resource)) || resource.kind === "image");
@@ -6571,8 +6958,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     // The editor uses a placeholder for a nonempty Loader3D URL it cannot measure.
     const skeletonAutoSize = knownSkeletonSize ? natural : skeletonLoader && a.url && !playing ? [50, 30] : undefined;
     const knownLoaderContent = child || movie || skeletonAutoSize || image && natural.every((axis) => axis > 0);
-    const loadedAutoSize = Boolean(loaderGear && flag(a.autoSize) && knownLoaderContent);
-    const autoSize2D = node.tag === "loader" && flag(raw.autoSize);
+    const loadedAutoSize = Boolean(loaderGear && (skeletonLoader ? flag(a.autoSize) : readXmlBoolean(a.autoSize)) && knownLoaderContent);
+    const autoSize2D = node.tag === "loader" && readXmlBoolean(raw.autoSize);
     const signature = autoSize2D && JSON.stringify([raw.url, raw.size, raw.restrictSize]);
     const previousSize = autoSize2D && context.previousLoaderSizes?.get(key);
     const originalResourceSize = autoSize2D && raw.url && (raw.url === override
@@ -6679,7 +7066,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       if (!current()) return null;
       a.color ??= common.textColor;
       text = textGeometry(node, a, box, font, textRuns);
-      if (autoCaption) {
+      if (trackedCaption) {
         const formatted = !input && (flag(a.ubb) || node.tag === "richtext");
         const variables = !input && flag(a.vars);
         const shownPrompt = input && !normalize(a.text) && !editing ? textRuns : undefined;
@@ -6691,7 +7078,10 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           propertyValues,
           format: [font, formatted, variables || inputTemplate, a.ubb, a.leading, a.letterSpacing, a.bold, a.italic, a.singleLine, input && flag(a.password)],
           override: assignText || programmaticCaption.text !== controlledCaption.text || programmaticCaption.fontSize !== controlledCaption.fontSize
-            ? { ...programmaticCaption, ...(assignText && { assignText }) } : undefined,
+            ? !propertyValues?.fontSize ? { ...programmaticCaption, ...(assignText && { assignText }) }
+            : { ...(assignText || programmaticCaption.text !== controlledCaption.text ? { text: programmaticCaption.text } : {}),
+              ...(programmaticCaption.fontSize !== controlledCaption.fontSize && { fontSize: programmaticCaption.fontSize }),
+              ...(assignText && { assignText }) } : undefined,
           ...(input && { normalize, reassigned, baseView: { prompt: inputValueText(raw.prompt, false) },
             view: { text: typed, prompt: inputValueText(a.prompt, false), editing } }),
           measure(content, [width, height], view) {
@@ -6714,37 +7104,51 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       caption, containerFit, positionMotionBase, attached, groupVisibility, shown: attached && !no(a.visible) };
   }
 
+  function safeObjectPlacement(a, [x, y, width, height], mode) {
+    const [ox, oy, rx, ry] = safeArea;
+    const [scaleX, scaleY] = numbers(a.scale, [1, 1]);
+    const [pivotX, pivotY] = numbers(a.pivot, [0, 0]);
+    const scale = Math.min(rx * scaleX, ry * scaleY);
+    return [mode === 3 ? x : ox * size[0] + x * rx - pivotX * width * (1 - scale),
+      mode === 2 ? y : oy * size[1] + y * ry - pivotY * height * (1 - scale), scale];
+  }
+
+  function safeDisplayBox(a, box) {
+    const { matrix, sx, sy } = objectGeometry(a, box, undefined, true);
+    const [px, py] = numbers(a.pivot, [0, 0]);
+    return [matrix[4] - px * box[2] * (1 - sx), matrix[5] - py * box[3] * (1 - sy), box[2], box[3]];
+  }
+
   function applySafeArea(entries, byId, saved, shared) {
     if (!safeAreaActive) return;
-    const original = new Map(entries.map((entry) => [entry, entry.box.slice()]));
     const [ox, oy, rx, ry] = safeArea;
-    const members = Map.groupBy(entries, (entry) => entry.raw.group);
+    let members;
     function groupMembers(entry, seen = new Set()) {
       if (!entry.raw.id || seen.has(entry.raw.id)) return [];
       seen.add(entry.raw.id);
+      members ??= Map.groupBy(entries, (entry) => entry.raw.group);
       return (members.get(entry.raw.id) ?? []).flatMap((member) => member.node.tag === "group" ?
         groupMembers(member, seen) : [member]);
     }
 
-    function place(move, groupPosition, start = original) {
-      for (const entry of entries) {
-        const { mode, children } = safeMode(entry.a);
+    const targets = [];
+    for (const entry of entries) {
+      const { mode, children } = safeMode(entry.a);
+      const group = entry.node.tag === "group";
+      if (!group) entry.safeChildren = children && entry.attached;
+      if (mode !== 1 && mode !== 2 && mode !== 3) continue;
+      if (group ? groupMembers(entry).some((member) => member.attached) : entry.attached) targets.push([entry, mode]);
+    }
+
+    function place(move, groupPosition, start) {
+      for (const [entry, mode] of targets) {
         if (entry.node.tag === "group") {
-          if (![1, 2, 3].includes(mode)) continue;
           const [x, y] = groupPosition(entry);
-          if (groupMembers(entry).some((member) => member.attached)) {
-            move(entry, [mode === 3 ? 0 : ox * size[0] + x * (rx - 1), mode === 2 ? 0 : oy * size[1] + y * (ry - 1)], true);
-          }
+          move(entry, [mode === 3 ? 0 : ox * size[0] + x * (rx - 1), mode === 2 ? 0 : oy * size[1] + y * (ry - 1)], true);
         } else {
-          entry.safeChildren = children && entry.attached;
-          if (![1, 2, 3].includes(mode) || !entry.attached) continue;
-          const [x, y, width, height] = start.get(entry);
-          const [scaleX, scaleY] = numbers(entry.a.scale, [1, 1]);
-          const [pivotX, pivotY] = numbers(entry.a.pivot, [0, 0]);
-          const scale = Math.min(rx * scaleX, ry * scaleY);
+          const [x, y, scale] = safeObjectPlacement(entry.a, start ? start.get(entry) : entry.box, mode);
           entry.safeScale = scale;
-          move(entry, [mode === 3 ? x : ox * size[0] + x * rx - pivotX * width * (1 - scale),
-            mode === 2 ? y : oy * size[1] + y * ry - pivotY * height * (1 - scale)]);
+          move(entry, [x, y]);
         }
         entry.safePlacement = [mode === 3 ? 1 : rx, mode === 2 ? 1 : ry];
       }
@@ -6774,15 +7178,16 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       return result;
     }
 
+    if (!targets.length) return;
     // The Editor extension's display-only move applies its positional relations.
+    const original = new Map(entries.map((entry) => [entry, entry.box.slice()]));
     const followers = new Map();
     for (const entry of entries) for (const relation of nodesOf(entry.node, "relation")) {
-      const { target, sidePair } = attrsOf(relation);
+      const { target } = attrsOf(relation);
       const source = byId.get(target);
       if (!source || source === entry) continue;
       let mask = 0;
-      for (const pair of csv(sidePair)) {
-        const rule = responsiveRelationRule(pair);
+      for (const rule of relationRuleList(relation).rules) {
         if (rule && !rule.extension && !rule.sizing) mask |= 1 << rule.axis;
       }
       if (!mask) continue;
@@ -6822,7 +7227,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         const excluded = new Set(leaves);
         translate(entry, dx, dy);
         for (const member of leaves) if (member.attached) translate(member, dx, dy);
-        for (const member of leaves) propagate(member, dx, dy, chain, excluded);
+        // A direct Editor Safe Area pass starts from the group's display objects.
+        for (const member of leaves) if (chain || member.attached) propagate(member, dx, dy, chain, excluded);
         propagate(entry, dx, dy, chain, excluded);
       }
 
@@ -6855,17 +7261,23 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       return touched;
     }
 
-    projectPositions(original, new Map(entries.map((entry) => [entry, entry.box])));
+    let displayPositions = new Map(entries.map((entry) => [entry, entry.box]));
+    let touched = projectPositions(original, displayPositions);
     // The Editor plugin starts with the already drawn position and removes the authored pivot offset.
-    const displayStart = new Map(entries.map((entry) => {
-      const box = original.get(entry);
-      if (entry.node.tag === "group" || !entry.attached) return [entry, box];
-      const { matrix, sx, sy } = objectGeometry(entry.a, box, undefined, true);
-      const [px, py] = numbers(entry.a.pivot, [0, 0]);
-      return [entry, [matrix[4] - px * box[2] * (1 - sx), matrix[5] - py * box[3] * (1 - sy), box[2], box[3]]];
-    }));
-    const displayPositions = new Map([...displayStart].map(([entry, box]) => [entry, box.slice()]));
-    for (const entry of projectPositions(displayStart, displayPositions)) {
+    let displayStart;
+    for (const [entry, box] of original) {
+      if (entry.node.tag === "group" || !entry.attached) continue;
+      const displayed = safeDisplayBox(entry.a, box);
+      if (!Object.is(box[0], displayed[0]) || !Object.is(box[1], displayed[1])) {
+        displayStart ??= new Map(original);
+        displayStart.set(entry, displayed);
+      }
+    }
+    if (displayStart) {
+      displayPositions = new Map([...displayStart].map(([entry, box]) => [entry, box.slice()]));
+      touched = projectPositions(displayStart, displayPositions);
+    }
+    for (const entry of touched) {
       if (entry.node.tag === "group") continue;
       const [x, y, width, height] = displayPositions.get(entry);
       const [sx, sy] = entry.safeScale === undefined ? numbers(entry.a.scale, [1, 1]) : [entry.safeScale, entry.safeScale];
@@ -6893,8 +7305,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     const key = `${font.atlas ? "native" : "canvas"}:${rasterSize}:${character}`;
     if (tiles.has(key)) return tiles.get(key);
     try {
-      const raster = font.atlas?.glyph(font.glyphSource, character, rasterSize);
       const [x, y, outlineWidth, outlineHeight] = externalGlyphRasterBounds(quad);
+      if (outlineWidth * outlineHeight > 65536) return;
+      const raster = font.atlas?.glyph(font.glyphSource, character, rasterSize);
       const width = raster?.width ?? outlineWidth;
       const height = raster?.height ?? outlineHeight;
       if (!(width > 0 && height > 0) || width * height > 65536) return;
@@ -7019,8 +7432,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
 
   function measuredStencilQuad(character, family, rasterSize, scale, { editor, bold, italic }) {
     // shortcut: Browser ink bounds approximate system font control boxes until native outline metrics are available.
-    textContext.font = canvasFont(family, rasterSize, !editor && bold, !editor && italic);
-    const { actualBoundingBoxLeft, actualBoundingBoxAscent, actualBoundingBoxRight, actualBoundingBoxDescent } = textContext.measureText(character);
+    const font = canvasFont(family, rasterSize, !editor && bold, !editor && italic);
+    const { actualBoundingBoxLeft, actualBoundingBoxAscent, actualBoundingBoxRight, actualBoundingBoxDescent } = measureBrowserText(font, character);
     const bounds = [-actualBoundingBoxLeft, -actualBoundingBoxAscent, actualBoundingBoxRight, actualBoundingBoxDescent];
     if (!bounds.every(Number.isFinite)) return;
     if (editor) return bounds.map((value) => Math.fround(value * scale));
@@ -7331,7 +7744,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         }
         if (run.image) {
           if (run.image.visual) {
-            const position = [run.x, y - run.ascent].map((value) => unityPlay ? value : Math.trunc(value));
+            const position = [run.x, Math.fround(y - run.ascent)].map((value) => unityPlay ? value : Math.trunc(value));
             const icon = create("g", {
               transform: "translate(" + position.join(" ") + ")", opacity: vertexOpacity(255, opacity),
             });
@@ -7345,11 +7758,11 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         const style = run.style;
         const tile = tileFor(style.gradient);
         if (tile && textContext) {
-          textContext.font = canvasFont(style.family ?? entry.font, run.size, flag(a.bold) || style.bold, flag(a.italic) || style.italic);
+          const font = canvasFont(style.family ?? entry.font, run.size, flag(a.bold) || style.bold, flag(a.italic) || style.italic);
           let index = 0;
           for (const character of run.text) {
             const x = run.positions[index++];
-            const bounds = textContext.measureText(character);
+            const bounds = measureBrowserText(font, character);
             const left = bounds.actualBoundingBoxLeft ?? 0, right = bounds.actualBoundingBoxRight ?? bounds.width;
             const ascent = bounds.actualBoundingBoxAscent ?? run.size, descent = bounds.actualBoundingBoxDescent ?? 0;
             const width = left + right, height = ascent + descent;
@@ -7363,7 +7776,10 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       if (span) label.append(span);
     }
     const result = !label || bitmap || images.length || effects || drawDecorations ? create("g") : label;
-    if (fallback) result.setAttribute("data-fairy-face-alpha", key);
+    if (fallback) {
+      faceAlphaArtwork.set(art, true);
+      result.setAttribute("data-fairy-face-alpha", key);
+    }
     if (!observation && entry.shown && (prior || opacity !== 1 || translucent)) {
       hasDrawnTextMeshes = true;
       result.setAttribute("data-fairy-text-mesh", "");
@@ -7564,7 +7980,8 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     control.readOnly = !writable;
     if (following && password) control.tabIndex = -1;
     const maxLength = Math.trunc(numeric(a.maxLength));
-    const keyboard = { 3: "url", 4: "numeric", 5: "tel", 7: "email", 10: "search", 11: "decimal" }[a.keyboardType];
+    // Unity opens NamePhonePad for 6, which has no dedicated HTML input mode.
+    const keyboard = { 3: "url", 4: "numeric", 5: "tel", 6: "text", 7: "email", 10: "search", 11: "decimal" }[a.keyboardType];
     if (keyboard) control.inputMode = keyboard;
     control.autocomplete = "off";
     control.spellcheck = false;
@@ -7651,12 +8068,12 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       control.style.letterSpacing = text.spacing + "px";
       control.style.lineHeight = line + "px";
       if (textContext && text.lines.length) {
-        textContext.font = [control.style.fontStyle, control.style.fontWeight, control.style.fontSize, entry.font].join(" ");
+        const font = [control.style.fontStyle, control.style.fontWeight, control.style.fontSize, entry.font].join(" ");
         if (password) {
           // Match the browser's password caret advance to the rendered asterisks.
-          control.style.letterSpacing = text.spacing + text.passwordAdvance - textContext.measureText("•").width + "px";
+          control.style.letterSpacing = text.spacing + text.passwordAdvance - measureBrowserText(font, "•").width + "px";
         }
-        const { fontBoundingBoxAscent: ascent, fontBoundingBoxDescent: descent } = textContext.measureText("M");
+        const { fontBoundingBoxAscent: ascent, fontBoundingBoxDescent: descent } = measureBrowserText(font, "M");
         const firstLine = text.lines[0];
         const baseline = firstLine.y + (firstLine.runs.length ? 0 : text.fontSize);
         const offset = baseline - (ascent + (line - ascent - descent) / 2 + (multiline ? 0 : (displayedHeight - line) / 2));
@@ -7929,13 +8346,14 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       row.visible = Boolean(item && (!row.parent || row.parent.visible && row.parent.expanded));
       return row.visible;
     });
-    const selected = visible[controllerSelection]?.order ?? -1;
-    const initialRows = selected < 0 ? [] : [selected];
+    const controllerItem = visible[controllerSelection];
+    const selected = controllerItem?.order ?? -1;
+    const initialRows = controllerItem?.button && !controllerItem.common ? [selected] : [];
     const rowsForPage = (state) => !controllerPages || state?.controllerPage === controllerPage ? state?.rows : undefined;
     const selectedRows = new Set(rowsForPage(listState) ?? initialRows);
     const multiple = a.selectionMode?.startsWith("multiple");
     const allowInteraction = context.allowInteraction && !no(a.touchable);
-    const canSelect = allowInteraction && a.selectionMode !== "none";
+    const canSelect = allowInteraction && a.selectionMode !== "none" && items.some((item) => item?.button && !item.common);
     if (hierarchy && allowInteraction) {
       content.setAttribute("role", "tree");
       content.setAttribute("aria-label", a.name || t("Ağaç listesi", "Tree list"));
@@ -7961,6 +8379,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       const rowEnabled = allowInteraction && touchable;
       const row = hierarchy?.[item.order];
       const noteKey = noteRows && noteRowKey(item.item);
+      const safeRow = entry.safeChildren && safeMode(attrsOf(item.instance));
       const instanceOptions = {
         instance: item.instance,
         props: item.props,
@@ -7969,7 +8388,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         selected: itemSelected,
         buttonState: rowEnabled && item.button ? liveButtonState(item.contents.root, rowKey, !item.common && itemSelected, undefined, item.contents.path) : undefined,
         scrollKey: rowKey,
-        safeChildren: entry.safeChildren,
+        safeChildren: safeRow?.children,
         allowInteraction: rowEnabled,
         allowHit: context.allowHit && touchable,
         ancestorAlpha: context.alpha,
@@ -8007,13 +8426,14 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       }
       const measure = hidden && fold ? null : await prepareContainerMeasure(item.contents, item.size, context.lineage, instanceOptions);
       if (measure) instanceOptions.containerMeasured = true;
-      return { ...item, rowKey, itemSelected, rowEnabled: rowEnabled && !hidden, hidden, measure, instanceOptions };
+      return { ...item, rowKey, itemSelected, rowEnabled: rowEnabled && !hidden, hidden, measure, instanceOptions, safeRow };
     });
     if (!measured || !current()) return group;
     const scrollLayout = await scroll;
     if (!current()) return group;
     const { items: laidOut, contentSize, alignment } = listPositions(measured, a, width, height, unityPlay, scrollLayout?.extent);
     const [top, bottom, left, right] = numbers(a.margin, [0, 0, 0, 0]);
+    const rowOrigin = [left + alignment[0], top + alignment[1]];
     if ((scrollLayout?.flags & 4) && !no(a.autoItemSize ?? a.autoResizeItem)) {
       const axis = a.layout === "row" ? 1 : !a.layout || a.layout === "column" ? 0 : -1;
       const hiddenBar = scrollLayout.thickness[axis];
@@ -8057,15 +8477,33 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       return (event.isTrusted ? treeClickCount(treeClick, art, event) : event.detail) === 2;
     }
     const folded = fold ? measured.filter(({ hidden }) => hidden) : [];
+    function rowTransform(item) {
+      const mode = item.safeRow?.mode;
+      if (![1, 2, 3].includes(mode) || item.hidden) return `translate(${item.x} ${item.y})`;
+      const a = attrsOf(item.contents.root);
+      const [width, height] = [item.width, item.height];
+      const [px, py] = numbers(a.pivot, [0, 0]);
+      const anchor = Number(flag(a.anchor));
+      const box = [item.x - rowOrigin[0] - anchor * px * width, item.y - rowOrigin[1] - anchor * py * height, width, height];
+      const [x, y, scale] = safeObjectPlacement(a, playing ? box : safeDisplayBox(a, box), mode);
+      // Keep the list's settled extent. FairyGUI moves the row within its content container.
+      item.x = x + rowOrigin[0] + anchor * px * width;
+      item.y = y + rowOrigin[1] + anchor * py * height;
+      const display = playing ? undefined : [x + px * width * (1 - scale), y + py * height * (1 - scale)];
+      const { matrix } = objectGeometry(a, [x, y, width, height], scale, false, undefined, display);
+      matrix[4] += rowOrigin[0];
+      matrix[5] += rowOrigin[1];
+      return svgMatrix(matrix);
+    }
     const children = await mapListRows([...folded, ...laidOut], async (item, index) => {
       if (index < folded.length) return drawComponent(item.contents, item.size, context.lineage, item.instanceOptions);
       const size = [item.width, item.height];
       const { rowKey, itemSelected, rowEnabled, instanceOptions } = item;
       instanceOptions.containerRequest = item.measure?.requests.get(size.join(","));
-      const selectable = rowEnabled && item.button && !item.common && canSelect;
+      const selectable = rowEnabled && item.button && canSelect;
       const child = await drawComponent(item.contents, size, context.lineage, instanceOptions);
       if (!child) return null;
-      const transform = "translate(" + item.x + " " + item.y + ")";
+      const transform = rowTransform(item);
       if (combo && rowEnabled) {
         const row = create("g", { transform });
         const label = attrsOf(item.item).title || t("Liste öğesi ", "List item ") + (item.order + 1);
@@ -8110,10 +8548,10 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
               for (const candidate of range) if (candidate.button && !candidate.common) rows.add(candidate.order);
             } else if (multiple && (event.ctrlKey || event.metaKey || a.selectionMode === "multipleSingleClick")) {
               if (rows.has(item.order)) rows.delete(item.order);
-              else rows.add(item.order);
+              else if (!item.common) rows.add(item.order);
             } else if (event.button !== 2 || !rows.has(item.order)) {
               rows.clear();
-              rows.add(item.order);
+              if (!item.common) rows.add(item.order);
             }
             const page = rows.has(item.order) ? controllerPages?.[index]?.id : undefined;
             const selection = toggled ? expansion(item.order, nextExpanded, rows) : { rows: [...rows] };
@@ -8146,7 +8584,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           row.removeAttribute("aria-pressed");
           if (treeNode.folder) row.setAttribute("aria-expanded", treeNode.expanded);
           if (treeNode.folder && clickMode === 2) row.setAttribute("data-fairy-tree-double-click", "");
-          if (selectable) row.setAttribute("aria-selected", String(itemSelected));
+          if (selectable && !item.common) row.setAttribute("aria-selected", String(itemSelected));
           treeElements.set(item.order, { row, item });
           row.addEventListener("keydown", (event) => {
             if (event.target !== row || !responding() || event.defaultPrevented ||
@@ -8177,7 +8615,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         return row;
       }
       child.setAttribute("transform", transform);
-      if (rowNavigation && item.resource !== listTemplate) {
+      if (rowNavigation) {
         child.setAttribute("data-fairy-list-item", item.item.key);
         child.prepend(hitRectangle(...size, child));
       }
@@ -9029,14 +9467,14 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       }
     } else if (node.tag === "loader" && entry.child) {
       const fitted = fitLoader(a, width, height, entry.natural);
-      const resize = flag(a.useResize);
+      const resize = readXmlBoolean(a.useResize);
       const childAttrs = attrsOf(entry.child.root);
       const loaderLayout = { url: a.url, published: unityPlay,
         request: resize ? [fitted.width, fitted.height] : !unityPlay ? entry.natural : undefined,
         key: JSON.stringify([a.size, width, height, a.fill, a.align, a.vAlign, a.shrinkOnly, a.autoSize, resize, entry.natural]) };
       const [sx, sy] = resize ? [1, 1] : [fitted.scaleX, fitted.scaleY];
       const child = await drawComponent(entry.child, entry.natural, context.lineage, {
-        scrollKey: key, safeChildren: entry.safeChildren, allowInteraction, allowHit, ancestorAlpha: alpha,
+        scrollKey: key, allowInteraction, allowHit, ancestorAlpha: alpha,
         budget: context.budget, transient: context.transient, stageOnly: context.stageOnly, stageSounds: context.stageSounds, tilted, noteScope, loaderLayout,
       });
       if (child) {
@@ -9056,13 +9494,13 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       const { x, y, width: w, height: h } = node.tag === "loader" ? fitLoader(a, width, height, entry.natural)
         : { x: 0, y: 0, width, height };
       const method = imageFillMethod(a.fillMethod);
-      const amount = clamp(numeric(a.fillAmount, 100) / 100, 0, 1);
+      const amount = imageFillRatio(a.fillAmount);
       if (w > 0 && h > 0 && (!method || amount > 0)) {
         const texture = await pictureTexture(resource, entry.natural, node);
         async function placedPicture(url, straight) {
           const positioning = create("g", { transform: "translate(" + [x, y].join(" ") + ")" });
           positioning.append(await picture({ ...texture, url }, w, h, a, Boolean(method), tilted, straight ? 1 : alpha, straight));
-          if (method && amount < 1) clipImageFill(positioning, a, method, amount, w, h);
+          if (method) clipImageFill(positioning, a, method, amount, w, h);
           return positioning;
         }
         group.append(await placedPicture(texture.url, false));
@@ -9216,12 +9654,17 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       if (id !== undefined) inputs.set("button", id);
     }
     for (const [name, id] of instanceOptions.livePages ?? []) inputs.set(name, id);
+    const treeBindings = unityPlay && instanceOptions.treeRow ? [] : undefined;
     if (instanceOptions.treeRow) {
       const { expanded, folder } = instanceOptions.treeRow;
       for (const [name, index] of [["expanded", Number(expanded)], ["leaf", Number(!folder)]]) {
         const controller = nodesOf(root, "controller").find((node) => attrsOf(node).name === name);
-        const id = [...pairMap(attrsOf(controller).pages).keys()][index];
+        const pages = [...pairMap(attrsOf(controller).pages).keys()];
+        const id = pages[index];
         if (id !== undefined && (!inputs.has(name) || name === "expanded" && folder)) inputs.set(name, id);
+        // Unity initializes the cell before GList.SetupItem applies row overrides.
+        const initial = pages[name === "expanded" ? Number(folder) : index];
+        if (treeBindings && initial !== undefined) treeBindings.push([name, initial]);
       }
     }
     if (["Slider", "ProgressBar"].includes(inspected.type) && (!top || playing)) {
@@ -9244,15 +9687,17 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         instanceOptions.controllerOverrides, cfg.CustomProperties ?? {}, !instanceOptions.transient ? instanceOptions.controllerSteps : undefined,
         instanceOptions.previousNested, !instanceOptions.transient && !instanceOptions.construction ? instanceOptions.parentControllerSteps : undefined,
         !top || options.publishedControllerHomes, bindings);
+    context.componentInstance = instance?.tag === "component";
     const properties = instancePropertyWrites(root, instance, unityPlay);
-    const extensionWrites = extensionPropertyWrites(root, instance, inspected, instanceOptions.props);
+    const extensionWrites = extensionPropertyWrites(root, instance, inspected, instanceOptions.props, unityPlay);
     const inherited = instanceOptions.descendantProperties ?? [];
     if (properties.length || extensionWrites.length || inherited.length) {
       const variables = cfg.CustomProperties ?? {};
       const empty = new Map();
       const earlyExtension = extensionWrites.length && (!unityPlay || instance?.tag === "item");
+      const initialBindings = earlyExtension ? treeBindings ?? [] : treeBindings ? treeBindings.concat(bindings) : bindings;
       const initial = controllerState(root, empty, branch, undefined, undefined, undefined, variables,
-        undefined, undefined, undefined, true, earlyExtension ? [] : bindings);
+        undefined, undefined, undefined, true, initialBindings);
       const phases = [{ ...initial, properties: earlyExtension ? extensionWrites : properties }];
       const addPhase = (writes, steps) => {
         const before = phases.at(-1).state;
@@ -9350,16 +9795,20 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   function transitionTracks(own) {
     const tracks = new Map();
     for (const { transition, time, active, began, manual, movieTime, movieOrder, stoppedAt } of own) {
-      const byTarget = new Map();
-      for (const item of transition.items) {
-        if (item.cue) continue;
-        const target = item.target ?? "";
-        if (!byTarget.has(target)) byTarget.set(target, []);
-        byTarget.get(target).push(item);
+      let byTarget = transitionTargets.get(transition.items);
+      if (!byTarget) {
+        byTarget = new Map();
+        for (const item of transition.items) {
+          if (item.cue) continue;
+          const target = item.target ?? "";
+          if (!byTarget.has(target)) byTarget.set(target, []);
+          byTarget.get(target).push(item);
+        }
+        transitionTargets.set(transition.items, byTarget);
       }
       for (const [target, items] of byTarget) {
         if (!tracks.has(target)) tracks.set(target, []);
-        tracks.get(target).push({ time, items, active, began, manual, movieTime, movieOrder, stoppedAt,
+        tracks.get(target).push({ name: transition.name, time, items, active, began, manual, movieTime, movieOrder, stoppedAt,
           locked: Boolean(active && transition.ignoreDisplayController) });
       }
     }
@@ -9547,15 +9996,19 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     let ownerMotion;
     if (ownerTracks) {
       ownerMotion = { ...attrsOf(root), alpha: ownAlpha, size: viewSize.join(","), xy: "0,0" };
-      useTransitionTracks(ownerMotion, ownerTracks, root, { ownerSize: viewSize, ownerTarget: true, ownerBasePosition: [0, 0], targetType: "component" });
+      const captionExtension = ["Button", "Label", "ComboBox"].includes(inspected.type);
+      const textFrame = useTransitionTracks(ownerMotion, ownerTracks, root,
+        { ownerSize: viewSize, ownerTarget: true, ownerBasePosition: [0, 0], targetType: "component" },
+        captionExtension ? context.scrollKey : undefined);
       viewSize = limitedSize(numbers(ownerMotion.size, viewSize), ownerMotion.restrictSize);
-      if (["Button", "Label", "ComboBox"].includes(inspected.type)) {
+      if (captionExtension) {
         const writes = [["title", "text", ownerMotion.text, inspected.values.selectedTitle],
           ["icon", "icon", ownerMotion.url, inspected.values.selectedIcon]];
         for (const [role, field, value, selected] of writes) {
           if (value === undefined || (inspected.checked && selected != null)) continue;
           const target = children.find((entry) => attrsOf(entry).name === role);
-          if (target) inspected.content.set(target.key, { ...objectProperties(inspected.content, target), [field]: value });
+          if (target) inspected.content.set(target.key, { ...objectProperties(inspected.content, target), [field]: value,
+            ...(field === "text" && { textFrame }) });
         }
       }
     }
@@ -9588,6 +10041,11 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     saved.responsive = observation || hasContainerRelations && !replayOwner ? undefined
       : controllerResponsiveRelations(entries, source, requestedSize, context, playing,
         fromOtherRuntime ? undefined : componentOptions.previousResponsive, replayOwner, playTime);
+    if (!observation && !saved.responsive && entries.some(({ caption }) => caption?.propertyValues?.fontSize)) {
+      // A measured instance keeps its owner's geometry but still replays its one-time title formatting.
+      saved.captionLayout = controllerResponsiveRelations(entries, source, requestedSize, context, playing,
+        fromOtherRuntime ? undefined : componentOptions.previousCaptionLayout, undefined, playTime);
+    }
     const responsive = new Map(observation ? observedLayouts.get(context.scrollKey) : saved.responsive?.boxes);
     if (responsive.has(root.key)) viewSize = responsive.get(root.key).slice(2);
     else if (!instanceOptions.containerMeasured && hasContainerRelations && !(loaderLayout?.request && loaderLayout.changed)) {
@@ -9600,12 +10058,26 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       loaderLayout.size = viewSize.slice();
       loaderLayout.retained = !loaderLayout.request && viewSize.some((extent, axis) => extent !== source[axis]);
     }
+    let formats = observedFontSizes.has(context.scrollKey) ? new Map(observedFontSizes.get(context.scrollKey)) : undefined;
+    if (observation && !observation.fontSizes) for (const entry of entries) {
+      const write = entry.caption?.propertyValues?.fontSize?.at(-1);
+      if (write) (formats ??= new Map()).set(entry.node.key, fairyFontSize(Math.max(1, Math.trunc(numeric(write.value))), 12));
+    }
+    if (saved.captionLayout) {
+      const trackedFonts = new Set(entries.filter(({ caption }) => caption?.propertyValues?.fontSize).map(({ node }) => node.key));
+      for (const [key, frame] of saved.captionLayout.records) {
+        if (frame.content && trackedFonts.has(key)) (formats ??= new Map()).set(key, fairyFontSize(Math.max(1, Math.trunc(frame.content.fontSize)), 12));
+      }
+    }
     if (saved.responsive) {
       if (!playing && controllerView && !context.transient) nextEditObservation.set(context.scrollKey, saved);
       metadata.animating ||= saved.responsive.animating;
       const tracked = new Map(saved.responsive.records);
       for (const entry of entries) {
         const frame = tracked.get(entry.node.key);
+        if (entry.caption?.propertyValues?.fontSize?.length && frame?.content) {
+          (formats ??= new Map()).set(entry.node.key, fairyFontSize(Math.max(1, Math.trunc(frame.content.fontSize)), 12));
+        }
         if (!frame?.sizeGear) continue;
         entry.a.scale = frame.actualScale.join(",");
         if (!playing || context.transient || context.detached || !frame.sizeMotion) continue;
@@ -9615,11 +10087,21 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           displayLock: visibleGears.get(key)?.displayLock ?? false });
       }
     }
+    if (formats?.size) saved.fontSizes = [...formats];
+    for (const entry of entries) if (entry.text && formats?.has(entry.node.key)) {
+      entry.a.fontSize = formats.get(entry.node.key);
+      entry.text = textGeometry(entry.node, entry.a, entry.box, entry.font, entry.text.sourceRuns, true);
+    }
     const { range } = inspected;
     const bars = range && ["bar", "bar_v"].map((name) => entries.find((entry) => entry.a.name === name));
     if (range?.type === "Slider") context.rangeGrip = entries.find((entry) => entry.a.name === "grip");
-    const movieIndicator = range?.type === "ProgressBar" && entries.find((entry) => entry.node.tag === "movieclip" && entry.a.name === "ani");
-    if (movieIndicator) movieIndicator.a.frame = roundToEven(Math.fround(range.percent * 100));
+    const indicator = range?.type === "ProgressBar" ? entries.find(({ a }) => a.name === "ani") : undefined;
+    if (indicator?.node.tag === "movieclip" || indicator?.node.tag === "jta") {
+      const frame = roundToEven(Math.fround(range.percent * 100));
+      indicator.a.frame = frame;
+      if (indicator.moviePlayback) indicator.moviePlayback.frame = frame;
+      if (indicator.movieSeek) indicator.movieSeek.frame = frame;
+    }
     const barTravel = bars?.map((bar, axis) => bar && Math.max(0, bar.source[axis + 2] + viewSize[axis] - source[axis]));
     const resizeBar = range && ((entry) => {
       const axis = bars.indexOf(entry);
@@ -9711,7 +10193,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         grip.shown = grip.attached && state.fraction > 0 && state.fraction < 1;
         if (!flag(attrsOf(nodeOf(root, "ScrollBar")).fixedGripSize)) {
           const size = grip.box.slice(2);
-          size[axis] = Math.floor(state.fraction * track.box[axis + 2]);
+          size[axis] = Math.floor(Math.fround(state.fraction * Math.fround(track.box[axis + 2])));
           resizeBox(grip.node, grip.a, grip.box, limitedSize(size, grip.a.restrictSize));
         }
       }
@@ -9759,7 +10241,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         return {
           key: entry.node.key, id: entry.raw.id ?? "", name: entry.raw.name ?? "",
           tag: entry.node.tag, visible: entry.shown, bounds: { x, y, width, height },
-          ...(entry.node.tag === "loader" && { resourcePath: entry.resource?.path ?? null }),
+          ...(entry.node.tag === "loader" && { resourcePath: entry.resource?.path ?? null, resourceId: entry.resource?.id ?? null }),
           ...(entry.node.tag === "group" && { attached: entry.attached }),
           ...(entry.intrinsicSize ? { intrinsicSize: entry.intrinsicSize.slice() } : {}),
           ...(layout && entry.node.tag === "group" && entry.raw.id && {
@@ -9864,15 +10346,12 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         visual.removeAttribute("transform");
         group.append(visual);
         const [, , width, height] = entry.box;
-        const childRoot = attrsOf(entry.child?.root);
-        const type = entry.node.tag === "component" ? childRoot.extention ?? childRoot.extension ?? "Component" :
-          inputText(entry.node, entry.a) ? "InputText" : isTreeList(entry.node) ? "GTree" : ({
-          list: "GList", tree: "GTree", group: "Group", image: "Image", loader: "Loader", loader3d: "Loader3D", loader3D: "Loader3D",
-          text: "Text", richtext: "RichText", movieclip: "MovieClip", jta: "MovieClip", graph: "Graph",
-        })[entry.node.tag] ?? entry.node.tag;
+        const templateType = entry.child ? fairyObjectType(entry.child.root) : entry.resource?.extension;
+        const type = fairyObjectType(entry.node, templateType, entry.a);
         group.setAttribute("data-fairy-key", key);
         if (entry.raw.id) group.setAttribute("data-fairy-object-id", entry.raw.id);
         group.setAttribute("data-fairy-type", type);
+        if (no(entry.a.touchable)) group.setAttribute("data-fairy-untouchable", "");
         if (context.alpha * entry.alpha === 0) group.setAttribute("data-fairy-alpha-zero", "");
         if (selected) group.setAttribute("data-fairy-selected", "");
         group.style.cursor = "pointer";
@@ -9884,11 +10363,15 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           if (componentHitClips.has(visual)) visual.setAttribute("pointer-events", "none");
           group.prepend(hit);
         }
-        group.addEventListener("click", (event) => { if (current()) onSelect(key, event.shiftKey); });
+        group.addEventListener("click", (event) => {
+          if (current()) onSelect(editCanvasHit(event).closest("[data-fairy-key]").dataset.fairyKey, event.shiftKey);
+        });
         group.addEventListener("dblclick", (event) => {
           if (!current() || event.shiftKey || event.altKey) return;
-          const row = event.target.closest?.("[data-fairy-list-item]");
-          onOpen?.(row && group.contains(row) ? row.dataset.fairyListItem : key);
+          const hit = editCanvasHit(event);
+          const layer = hit.closest("[data-fairy-key]");
+          const row = hit.closest("[data-fairy-list-item]");
+          onOpen?.(row && layer.contains(row) ? row.dataset.fairyListItem : layer.dataset.fairyKey);
         });
         group.addEventListener("keydown", (event) => {
           if (current() && [" ", "Enter"].includes(event.key)) {
@@ -10393,8 +10876,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         fill: "none", stroke: "#ffd36c", "stroke-width": 2, "stroke-dasharray": "6 4", "vector-effect": "non-scaling-stroke", "pointer-events": "none",
         "data-fairy-preview-chrome": "", "data-fairy-safe-area-guide": ""
       });
-      if (comboPopup?.element.parentNode === art) art.insertBefore(safeAreaGuide, comboPopup.element);
-      else art.append(safeAreaGuide);
+      const container = art.querySelector?.(":scope > [data-fairy-live-frame]") ?? art;
+      if (comboPopup?.element.parentNode === container) container.insertBefore(safeAreaGuide, comboPopup.element);
+      else container.append(safeAreaGuide);
     }
     if (safeAreaGuide) safeAreaGuide.style.display = show ? "" : "none";
   };
@@ -10463,6 +10947,23 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       function enablePixelRefresh() {
         if (clipPixelRefresh.has(art)) return;
         art.setAttribute("data-fairy-pixel-clips", "");
+        if (options.staticThumbnail) thumbnailClipsByArt.set(art, (width, height) => {
+          const screen = lastClipPixels;
+          if (!screen) return;
+          const box = art.viewBox.baseVal;
+          const scale = Math.min(width / box.width, height / box.height);
+          const bitmap = { a: scale, b: 0, c: 0, d: scale,
+            e: (width - box.width * scale) / 2 - box.x * scale,
+            f: (height - box.height * scale) / 2 - box.y * scale };
+          const clips = [...viewportClips.keys()].map((target) => rectangularClips.get(target)).filter((layout) => layout?.paintPixels);
+          // Round to the output bitmap's pixels independently of the card's location.
+          try {
+            for (const layout of clips) layout.paintPixels(bitmap, 1);
+            return art.cloneNode(true);
+          } finally {
+            for (const layout of clips) layout.paintPixels(screen.matrix, screen.ratio);
+          }
+        });
         clipPixelRefresh.set(art, () => {
           if (!initialClipObservers.has(art)) queueClipPixelRefresh(view, readClipPixels);
         });

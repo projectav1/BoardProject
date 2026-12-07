@@ -7,14 +7,14 @@ import test from 'node:test';
 import { crc32 } from 'node:zlib';
 import { inspectProject, parseXml } from '../lib/fairy-project.mjs';
 import { openFairyStore } from '../lib/fairy-store.mjs';
-import { prepareResourcePackage, readResourcePackage } from '../lib/fairy-transfer.mjs';
+import { prepareResourcePackage, readResourcePackage, readZipMember } from '../lib/fairy-transfer.mjs';
 import { sourceZip } from '../lib/fairy-zip.mjs';
 import { createServer } from '../server.mjs';
 
 test('resource package import accepts the empty native publish name alongside atlas settings', async () => {
-  async function archive(publish) {
+  async function archive(publish, folder = '') {
     const contents = {
-      'package.xml': '<packageDescription id="native01"><resources><component id="view" name="View.xml"/></resources>' +
+      'package.xml': '<packageDescription id="native01"><resources><component id="view" name="View.xml"/>' + folder + '</resources>' +
         publish + '</packageDescription>',
       'View.xml': '<component size="80,60"/>',
     };
@@ -34,6 +34,15 @@ test('resource package import accepts the empty native publish name alongside at
 
   for (const invalidOption of ['name="../Outside"', 'name="" path="../Outside"']) {
     const invalid = await archive('<publish ' + invalidOption + '/>');
+    assert.throws(() => readResourcePackage(invalid, 'Native.fairypackage'), { status: 422 });
+  }
+  for (const [publish, folder] of [
+    ['<publish><atlas index="1" compression="invalid"/></publish>', ''],
+    ['', '<folder name="Art" id="/Another/" path="/"/>'],
+    ['', '<folder name="Art" id="/../Art/" path="/../"/>'],
+    ['', '<folder name="Art" id="/Art/"/><folder name="Art" id="/Art/"/>'],
+  ]) {
+    const invalid = await archive(publish, folder);
     assert.throws(() => readResourcePackage(invalid, 'Native.fairypackage'), { status: 422 });
   }
 });
@@ -200,7 +209,54 @@ test('component transfer closes cross-package references without colliding ids o
   assertReference(nested[1], 'Dependencies/Third/Art/Icon.png');
 });
 
-test('component transfer preserves SVG, stage sounds and atlas options', async (t) => {
+test('project scrollbar defaults can be created, exported and restored with the Common file revision', async (t) => {
+  const temp = await realpath(tmpdir());
+  const directory = await mkdtemp(join(temp, 'fairy-common-settings-'));
+  const store = openFairyStore(directory, { inMemory: true });
+  const server = createServer({ store });
+  t.after(async () => {
+    server.closeAllConnections();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    const target = await realpath(directory);
+    assert.equal(dirname(target), temp);
+    await rm(target, { recursive: true });
+  });
+  const entry = 'Settings.fairy';
+  const workspace = store.create({ entry, name: 'Settings', author: 'Test', files: [{
+    path: entry, ...store.put(Buffer.from('<projectDescription id="settings" type="Unity" version="5.0"/>')),
+  }] });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/api/workspaces/${workspace.id}`;
+  const path = 'settings/Common.json';
+  const read = () => fetch(`${base}/file?path=${encodeURIComponent(path)}`);
+  const write = (route, body) => fetch(`${base}/${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const settings = { fileName: 'Common', scrollBars: { defaultDisplay: 'auto', vertical: '', horizontal: '' } };
+  const text = JSON.stringify(settings);
+  const create = { baseRevision: 1, mutationId: 'create-common', files: [{ path, hash: null, operations: [{ type: 'replace-json', text }] }] };
+
+  assert.equal((await read()).status, 404);
+  assert.equal((await write('edits', { ...create, files: [{ ...create.files[0], path: 'settings/Other.json' }] })).status, 400);
+  const response = await write('edits', create);
+  assert.equal(response.status, 200);
+  const saved = await response.json();
+  assert.equal(saved.revision, 2);
+  assert.equal((await write('edits', { ...create, mutationId: 'stale-common' })).status, 409);
+  assert.deepEqual(await (await read()).json(), settings);
+  const zip = await fetch(`${base}/export?rev=2`);
+  assert.equal(zip.status, 200);
+  assert.equal(readZipMember(Buffer.from(await zip.arrayBuffer()), path, 4096)?.toString(), text);
+
+  const restore = async (mutationId, baseRevision, sourceRevision, hash) => write('restore', {
+    mutationId, baseRevision, sourceRevision, files: [{ path, hash }],
+  });
+  assert.equal((await restore('undo-common', 2, 1, saved.files[0].hash)).status, 200);
+  assert.equal((await read()).status, 404);
+  assert.equal((await restore('redo-common', 3, 2, null)).status, 200);
+  assert.deepEqual(await (await read()).json(), settings);
+});
+
+test('component transfer preserves SVG, stage sounds, folder atlases and compression options', async (t) => {
   const temp = await realpath(tmpdir());
   const directory = await mkdtemp(join(temp, 'fairy-svg-resource-'));
   const store = openFairyStore(directory, { inMemory: true });
@@ -215,7 +271,7 @@ test('component transfer preserves SVG, stage sounds and atlas options', async (
   const entry = 'VectorFixture.fairy';
   const registryPath = 'assets/VectorFixture/package.xml';
   const componentPath = 'assets/VectorFixture/View.xml';
-  const vectorPath = 'assets/VectorFixture/Art/Vector.svg';
+  const vectorPath = 'assets/VectorFixture/Art/Nested/Vector.svg';
   const guidePath = 'assets/VectorFixture/Art/Guide.svg';
   const footerPath = 'assets/VectorFixture/RefreshFooter.xml';
   const enterPath = 'assets/VectorFixture/Enter.wav';
@@ -224,15 +280,18 @@ test('component transfer preserves SVG, stage sounds and atlas options', async (
   const source = {
     [entry]: '<projectDescription id="fixture" type="Unity" version="5.0"/>',
     [registryPath]: '<packageDescription id="vector12"><resources><component id="view" name="View.xml" exported="true"/>' +
-      '<image id="vectorImage" name="Vector.svg" path="/Art/" width="32" height="20"/>' +
-      '<image id="designGuide" name="Guide.svg" path="/Art/" width="40" height="25"/>' +
+      '<folder id="/Art/" name="Art" path="/" atlas="2"/><folder id="/Art/Nested/" name="Nested" path="/Art/" favorite="true"/>' +
+      '<folder id="/Unused/" name="Unused" path="/" atlas="1"/>' +
+      '<image id="vectorImage" name="Vector.svg" path="/Art/Nested/" width="32" height="20" scale="9grid" ' +
+      'scale9grid="4,5,24,10" gridTile="16" smoothing="false" duplicatePadding="true" disableTrim="true" qualityOption="custom" quality="89"/>' +
+      '<image id="designGuide" name="Guide.svg" path="/Art/" width="40" height="25" atlas="0"/>' +
       '<sound id="enter" name="Enter.wav"/><sound id="exit" name="Exit.wav"/>' +
       '<component id="refreshFooter" name="RefreshFooter.xml"/></resources>' +
       '<publish path="../Publish" genCode="true" codePath="../Code" maxAtlasSize="4096" sizeOption="mof" square="true" ' +
       'rotation="false" multiPage="true" extractAlpha="false" maxAtlasIndex="10">' +
-      '<atlas name="Primary" index="0"/><atlas name="Unused" index="1"/></publish></packageDescription>',
+      '<atlas name="Primary" index="0"/><atlas name="Unused" index="1"/><atlas index="2" compression="true"/></publish></packageDescription>',
     [componentPath]: '<component size="40,25" designImage="ui://vector12designGuide" showSound="ui://vector12enter" hideSound="ui://vector12exit"><displayList>' +
-      '<image id="shape" src="vectorImage" fileName="Art/Vector.svg" xy="4,2"/>' +
+      '<image id="shape" src="vectorImage" fileName="Art/Nested/Vector.svg" xy="4,2"/>' +
       '<list id="feed" size="32,20" overflow="scroll" ptrRes=",ui://vector12refreshFooter"/></displayList></component>',
     [vectorPath]: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="20"><rect x="1" y="1" width="30" height="18" fill="#25799f"/></svg>',
     [guidePath]: '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="25"><path d="M0 0L40 25" stroke="blue"/></svg>',
@@ -273,13 +332,14 @@ test('component transfer preserves SVG, stage sounds and atlas options', async (
   }
   const registry = parseXml(await (await read(registryPath)).text());
   assert.equal(registry.attrs.id, 'vector12');
-  assert.deepEqual(registry.children[0], parseXml(source[registryPath]).children[0]);
+  assert.deepEqual(registry.children[0].children.map(({ tag, attrs }) => [tag, attrs]),
+    parseXml(source[registryPath]).children[0].children.filter(({ attrs }) => attrs.id !== '/Unused/').map(({ tag, attrs }) => [tag, attrs]));
   const published = registry.children.find(({ tag }) => tag === 'publish');
   assert.deepEqual(published.attrs, {
     maxAtlasSize: '4096', sizeOption: 'mof', square: 'true', rotation: 'false', multiPage: 'true',
     extractAlpha: 'false', maxAtlasIndex: '10',
   });
-  assert.deepEqual(published.children.map(({ attrs }) => attrs), [{ name: 'Primary', index: '0' }]);
+  assert.deepEqual(published.children.map(({ attrs }) => attrs), [{ name: 'Primary', index: '0' }, { index: '2', compression: 'true' }]);
   assert.equal(await (await read(componentPath)).text(), source[componentPath]);
 });
 

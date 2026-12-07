@@ -1,9 +1,9 @@
-import { cancelPreviewRender, createPreviewThumbnail, refreshPreviewClips, renderPreview, setPreviewClipMounts } from "./fairy-preview.mjs";
+import { cancelPreviewRender, createPreviewThumbnail, previewDeviceKey, refreshPreviewClips, renderPreview, setPreviewClipMounts } from "./fairy-preview.mjs";
 import { readPreviewColorSpace } from "./fairy-blend.mjs";
 import { installMiddlePan } from "./fairy-viewport.mjs";
 import { initLanguage, locale, t } from "./fairy-i18n.mjs";
 import { matchesYouTrackSubject, youTrackSessionError } from "./fairy-youtrack-session.mjs";
-import { installControllerMatrix } from "./fairy-matrix.mjs";
+import { createMatrixArtworkImageIndex, installControllerMatrix, matrixArtworkSignature } from "./fairy-matrix.mjs";
 import { createMatrixScenes, matrixHostPackages } from "./fairy-matrix-scenarios.mjs";
 
 initLanguage();
@@ -24,7 +24,7 @@ const rendering = new Map();
 let project, catalog, packageName, branch, observer, youTrackSession, colorSpace;
 let revision, zoom = 1, groupCount = 0;
 let matrixAssetsFrom;
-let matrixThumbnailAssets = new Map();
+let readyMatrixThumbnails;
 let detachedArtwork = new WeakMap();
 let wheelZoom, wheelZoomFrame;
 let sessionProblem, sessionCheck, sessionCheckQueued = false, sessionGeneration = 0;
@@ -73,7 +73,10 @@ const boardWorkspaceId = () => project?.id ?? params.get("workspace");
 function pauseBoardSession(error) {
   const first = !sessionProblem;
   sessionProblem = error;
-  if (first) resetCardQueue();
+  if (first) {
+    readyMatrixThumbnails = undefined;
+    resetCardQueue();
+  }
   $("board-session-title").textContent = error.message;
   $("board-session-notice").hidden = false;
   board.inert = $("board-editor").inert = true;
@@ -161,6 +164,7 @@ function openInEditor(event) {
     subject: headers.get("X-Atolye-Subject"),
     matrixView: url.searchParams.get("matrixView"),
   };
+  if (request.matrixView) request.sourceRevision = revision;
   try {
     if (editorWindow && !editorWindow.closed && editorWindow.location.origin === location.origin &&
         !editorWindow.dispatchEvent(new CustomEvent("atolye:open-component", { detail: request, cancelable: true }))) {
@@ -190,19 +194,72 @@ function loadComponent(path, atRevision = revision) {
   return components.get(key);
 }
 
+function copyCardThumbnail(mount, { canvas, guide }) {
+  const copy = canvas.cloneNode();
+  const context = copy.getContext("2d");
+  if (!context) return false;
+  context.drawImage(canvas, 0, 0);
+  mount.replaceChildren(copy, ...(guide ? [guide.cloneNode(true)] : []));
+  return true;
+}
+
+function cardThumbnailWidth(mount, width = mount.clientWidth) {
+  // shortcut: Cap card backing stores at 768 px wide, use the editor for native-size detail.
+  const pixels = width * (mount.ownerDocument?.defaultView?.devicePixelRatio || 1);
+  return pixels > 0 ? Math.min(768, Math.ceil(pixels / 64) * 64) : 768;
+}
+
+function cardRasterReady(mount, target) {
+  const canvas = mount.firstElementChild;
+  return target.rasterized && canvas?.localName === "canvas" && canvas.width >= (target.thumbnailWidth ?? cardThumbnailWidth(mount));
+}
+
+function restoreCardThumbnail(mount, { thumbnails, viewportKey, finished, thumbnailWidth = cardThumbnailWidth(mount) }) {
+  const cached = thumbnails?.get(viewportKey);
+  if (!cached || cached.canvas.width < thumbnailWidth ||
+      (finished && cached.signature === undefined) || !copyCardThumbnail(mount, cached)) return false;
+  detachedArtwork.delete(mount);
+  thumbnails.delete(viewportKey);
+  thumbnails.set(viewportKey, cached);
+  mount.parentElement.querySelector("small").textContent = cached.label;
+  finished?.(cached.signature);
+  return true;
+}
+
 async function renderCard(mount, target) {
   const job = rendering.get(mount);
   const current = () => job && rendering.get(mount) === job && mount.isConnected;
   const atRevision = revision;
   const load = (path) => current() ? loadComponent(path, atRevision) : undefined;
+  let releaseThumbnail;
   try {
+    const { thumbnails, pendingThumbnails, finished, resource, variant, options: { component: scene, ...previewOptions } = {} } = target;
     let art = target.artwork;
+    let component;
     if (!art) {
-      const { resource, variant, options: { component: scene, ...previewOptions } = {}, finished } = target;
-      const component = scene ?? await load(resource.path);
+      component = scene ?? await load(resource.path);
       if (!current()) return;
+      if (thumbnails && target.viewportKey === undefined) {
+        target.viewportKey = JSON.stringify([variant, target.sceneKey, previewDeviceKey(component.root, catalog, previewOptions)]);
+      }
+    }
+    const key = target.viewportKey;
+    if (thumbnails && key) {
+      if (restoreCardThumbnail(mount, target)) return;
+      const pending = pendingThumbnails.get(key);
+      if (pending) return { waitingForThumbnail: pending };
+      const { promise, resolve } = Promise.withResolvers();
+      pendingThumbnails.set(key, promise);
+      releaseThumbnail = () => {
+        if (pendingThumbnails.get(key) === promise) pendingThumbnails.delete(key);
+        resolve();
+      };
+      job.signal.addEventListener("abort", releaseThumbnail, { once: true });
+    }
+    if (!art) {
       const pending = renderPreview({
         mount, component, catalog, loadComponent: load, assetsFrom: matrix ? matrixAssetsFrom : undefined,
+        assetUrls: target.assetUrls,
         assetUrl: (path) => apiPath("file", path, atRevision),
         options: { branch: variant, animateMovies: false, colorSpace,
           ...(matrix && { showSafeArea: true, staticThumbnail: true }), ...previewOptions },
@@ -211,27 +268,52 @@ async function renderCard(mount, target) {
       const result = await pending;
       if (!current()) return;
       if (!result.committed) throw new Error(t("Önizleme hazırlanamadı.", "Could not prepare the preview."));
-      mount.parentElement.querySelector("small").textContent = (matrix ? result.size : result.sourceSize).map((axis) => dimensions.format(axis)).join(" × ");
+      target.label = (matrix ? result.size : result.sourceSize).map((axis) => dimensions.format(axis)).join(" × ");
+      mount.parentElement.querySelector("small").textContent = target.label;
       target.artwork = art = mount.firstElementChild;
-      finished?.(art);
+      if (thumbnails && finished) target.signature = matrixArtworkSignature(art, target.imageIndex);
+      finished?.(target.signature);
     }
     if (!current()) return;
+    let rasterWidth;
     if (matrix && art?.localName === "svg") {
-      const thumbnail = await createPreviewThumbnail(art, matrixThumbnailAssets, current, job.signal);
+      const width = target.thumbnailWidth ?? cardThumbnailWidth(mount);
+      const thumbnail = await createPreviewThumbnail(art, target.assets, current, job.signal, width);
       if (!current()) return;
       if (thumbnail) {
+        rasterWidth = width;
         detachedArtwork.delete(mount);
-        mount.replaceChildren(thumbnail);
+        const canvas = thumbnail.localName === "canvas" ? thumbnail : thumbnail.firstElementChild;
+        const entry = thumbnails && { canvas, guide: canvas.nextElementSibling, label: target.label, signature: target.signature };
+        if (!entry || !copyCardThumbnail(mount, entry)) mount.replaceChildren(thumbnail);
+        else {
+          // Keep the reusable source detached so it never retains a replaced grid.
+          thumbnails.delete(target.viewportKey);
+          thumbnails.set(target.viewportKey, entry);
+          if (thumbnails.size > 32) thumbnails.delete(thumbnails.keys().next().value);
+        }
       }
     }
     if (!visibleMounts.has(mount)) detachCardArtwork(mount);
+    return { rasterWidth };
   } catch (error) {
     if (current() && !sessionProblem) mount.replaceChildren(el("span", "muted", error.message));
+  } finally {
+    if (releaseThumbnail) {
+      job.signal.removeEventListener("abort", releaseThumbnail);
+      releaseThumbnail();
+    }
   }
 }
 
 function detachCardArtwork(mount) {
   const artwork = matrix && mount.firstElementChild;
+  if (artwork?.localName === "canvas" && targets.get(mount)?.rasterized) {
+    // The shared thumbnail remains in the bounded cache.
+    artwork.width = artwork.height = 0;
+    mount.replaceChildren();
+    return;
+  }
   if (artwork?.localName !== "svg") return;
   detachedArtwork.set(mount, artwork);
   artwork.remove();
@@ -245,60 +327,132 @@ function cancelCardRender(mount) {
   cancelPreviewRender(mount);
 }
 
+const viewportMounts = new Set();
+let viewportObserver, thumbnailResizeObserver, matrixScrollTimer;
+
 function resetCardQueue() {
   observer?.disconnect();
+  viewportObserver?.disconnect();
+  thumbnailResizeObserver?.disconnect();
   observer = undefined;
+  viewportObserver = undefined;
+  thumbnailResizeObserver = undefined;
   matrixAssetsFrom = undefined;
-  matrixThumbnailAssets = new Map();
   detachedArtwork = new WeakMap();
   scheduled.clear();
   visibleMounts.clear();
+  viewportMounts.clear();
+  if (matrixScrollTimer !== undefined) {
+    clearTimeout(matrixScrollTimer);
+    matrixScrollTimer = undefined;
+  }
   for (const mount of rendering.keys()) cancelCardRender(mount);
 }
 
-let matrixScrollTimer;
-
 function drain() {
-  if (matrixScrollTimer !== undefined) return;
-  while (!sessionProblem && rendering.size < 2 && scheduled.size) {
-    const mount = scheduled.values().next().value;
+  const scrolling = matrixScrollTimer !== undefined;
+  if (!sessionProblem && scrolling) for (const mount of rendering.keys()) {
+    if (viewportMounts.has(mount)) continue;
+    cancelCardRender(mount);
+    if (visibleMounts.has(mount)) scheduled.add(mount);
+  }
+  const concurrency = scrolling ? 1 : 2;
+  while (!sessionProblem && scheduled.size && rendering.size < concurrency) {
+    let foreground;
+    for (const mount of scheduled) {
+      if (viewportMounts.has(mount)) { foreground = mount; break; }
+    }
+    if (scrolling && !foreground) return;
+    const mount = foreground ?? scheduled.values().next().value;
     scheduled.delete(mount);
     const target = targets.get(mount);
-    if (!target || !mount.isConnected || rendering.has(mount)) continue;
+    if (!target || !mount.isConnected || target.waitingForThumbnail || rendering.has(mount) || cardRasterReady(mount, target)) continue;
     const job = new AbortController();
     rendering.set(mount, job);
-    renderCard(mount, target).finally(() => {
+    renderCard(mount, target).then(({ waitingForThumbnail, rasterWidth } = {}) => {
       if (rendering.get(mount) !== job) return;
-      targets.delete(mount);
       rendering.delete(mount);
+      if (waitingForThumbnail) {
+        target.waitingForThumbnail = waitingForThumbnail;
+        void waitingForThumbnail.then(() => {
+          target.waitingForThumbnail = undefined;
+          if (targets.get(mount) !== target || !visibleMounts.has(mount) || !mount.isConnected) return;
+          scheduled.add(mount);
+          drain();
+        });
+      } else if (target.thumbnails && mount.firstElementChild?.localName === "canvas") {
+        target.rasterized = true;
+        delete target.finished;
+        // A zoom during decoding can rerasterize the same artwork before releasing it.
+        if (target.thumbnailWidth > rasterWidth && !cardRasterReady(mount, target)) scheduled.add(mount);
+        else delete target.artwork;
+      } else {
+        targets.delete(mount);
+        thumbnailResizeObserver?.unobserve(mount);
+      }
       drain();
     });
   }
 }
 
 function settleMatrixScroll() {
+  const started = matrixScrollTimer === undefined;
   clearTimeout(matrixScrollTimer);
   matrixScrollTimer = setTimeout(() => {
     matrixScrollTimer = undefined;
     drain();
   }, 120);
+  if (started) drain();
 }
 
 function observeCards() {
+  const resizeBox = typeof ResizeObserverEntry === "function" && "devicePixelContentBoxSize" in ResizeObserverEntry.prototype
+    ? { box: "device-pixel-content-box" } : undefined;
+  if (matrix) {
+    if (typeof ResizeObserver === "function") {
+      const resizedCards = new ResizeObserver((entries) => {
+        if (thumbnailResizeObserver !== resizedCards) return;
+        for (const { target: mount, contentRect } of entries) {
+          const target = targets.get(mount);
+          if (!target || !mount.isConnected || !visibleMounts.has(mount)) continue;
+          target.thumbnailWidth = cardThumbnailWidth(mount, contentRect.width);
+          if (target.rasterized && !rendering.has(mount) && !cardRasterReady(mount, target) &&
+              !restoreCardThumbnail(mount, target)) scheduled.add(mount);
+        }
+        drain();
+      });
+      thumbnailResizeObserver = resizedCards;
+    }
+    const viewportCards = new IntersectionObserver((entries) => {
+      if (viewportObserver !== viewportCards) return;
+      for (const { target: mount, isIntersecting } of entries) {
+        if (isIntersecting && mount.isConnected && targets.has(mount)) viewportMounts.add(mount);
+        else viewportMounts.delete(mount);
+      }
+      drain();
+    }, { root: scroll });
+    viewportObserver = viewportCards;
+  }
   const visibleCards = new IntersectionObserver((entries) => {
     if (observer !== visibleCards) return;
-    for (const { target: mount, isIntersecting } of entries) {
+    for (const { target: mount, isIntersecting, boundingClientRect } of entries) {
       if (!isIntersecting || !mount.isConnected) {
         visibleMounts.delete(mount);
+        viewportMounts.delete(mount);
         scheduled.delete(mount);
+        thumbnailResizeObserver?.unobserve(mount);
         if (matrix) cancelCardRender(mount);
         if (mount.isConnected) detachCardArtwork(mount);
         continue;
       }
       const entered = !visibleMounts.has(mount);
       visibleMounts.add(mount);
-      if (targets.has(mount) && !rendering.has(mount)) scheduled.add(mount);
+      const target = targets.get(mount);
+      if (entered && target?.thumbnails) target.thumbnailWidth = cardThumbnailWidth(mount, boundingClientRect?.width);
+      if (target && !rendering.has(mount) && (!target.rasterized ||
+          !cardRasterReady(mount, target) && !restoreCardThumbnail(mount, target))) scheduled.add(mount);
       if (entered) {
+        if (target) thumbnailResizeObserver?.observe(mount, resizeBox);
         const artwork = detachedArtwork.get(mount);
         if (artwork) {
           detachedArtwork.delete(mount);
@@ -335,27 +489,46 @@ function renderGroups(preserveView = false) {
   resetCardQueue();
   const visibleCards = observeCards();
   if (matrix) {
+    if (readyMatrixThumbnails?.catalog !== catalog || readyMatrixThumbnails.revision !== revision ||
+        readyMatrixThumbnails.generation !== sessionGeneration ||
+        readyMatrixThumbnails.colorSpace !== colorSpace) {
+      readyMatrixThumbnails = { catalog, revision, generation: sessionGeneration, colorSpace,
+        thumbnails: new Map(), pendingThumbnails: new Map(), assets: new Map(), assetUrls: new Map(),
+        imageIndex: createMatrixArtworkImageIndex() };
+    }
+    const cache = readyMatrixThumbnails;
+    const { thumbnails, pendingThumbnails, assets, assetUrls, imageIndex } = cache;
     const query = $("board-search").value.trim().toLocaleLowerCase(locale);
     const deviceProfiles = [...catalog.settings?.Adaptation?.devices ?? [], ...catalog.deviceProfiles ?? []];
-    const related = groups().flatMap(([, resources]) => resources);
     const atRevision = revision;
-    const context = createMatrixScenes(catalog, packageName, branch, (path) => loadComponent(path, atRevision));
-    const linked = catalog.resources.find(({ path }) => path === params.get("component"));
+    if (cache.packageName !== packageName || cache.branch !== branch) {
+      cache.packageName = packageName;
+      cache.branch = branch;
+      cache.context = createMatrixScenes(catalog, packageName, branch, (path) => loadComponent(path, atRevision));
+    }
+    const context = cache.context;
+    const related = context?.resources ?? groups().flatMap(([, resources]) => resources);
+    const linkedPath = params.get("component");
+    const linked = linkedPath && catalog.resources.find(({ path }) => path === linkedPath);
     const preferredComponent = linked && related.find(({ id, packageId }) => id === linked.id && packageId === linked.packageId)?.path;
     return matrix.render({ workspace: project.id, packageName, query, branch, deviceProfiles, preferredComponent, preferredDevice: params.get("device"),
       host: context?.host, scenes: context?.scenes,
       resources: context?.resources ?? related.filter((resource) => resource.path === preferredComponent || !resource.extension || resource.extension === "Component"),
-      schedule(mount, resource, options, finished) {
+      schedule(mount, resource, options, finished, sceneKey) {
         if (observer !== visibleCards) return;
-        targets.set(mount, { resource, variant: branch, options, finished });
+        targets.set(mount, { resource, variant: branch, options, finished, sceneKey, thumbnails, pendingThumbnails, assets, assetUrls, imageIndex });
+        viewportObserver?.observe(mount);
         visibleCards.observe(mount);
       },
       cancelCards(section) {
         for (const mount of section.querySelectorAll(".board-art")) {
           scheduled.delete(mount);
           visibleMounts.delete(mount);
+          viewportMounts.delete(mount);
           targets.delete(mount);
           detachedArtwork.delete(mount);
+          viewportObserver?.unobserve(mount);
+          thumbnailResizeObserver?.unobserve(mount);
           visibleCards.unobserve(mount);
           cancelCardRender(mount);
         }

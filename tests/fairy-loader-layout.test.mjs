@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { parseXml } from "../lib/fairy-project.mjs";
 import { pixelHitPath, pixelHitRuns } from "../widgets/studio/fairy-hit-test.mjs";
-import { controllerKey, previewObservation, renderPreview } from "../widgets/studio/fairy-preview.mjs";
+import { controllerKey, fairyObjectType, fairyObjectTypes, indexResources, previewObservation, renderPreview } from "../widgets/studio/fairy-preview.mjs";
 import { applyJtaPlayCommands, createJtaPlayback, createJtaTimelinePlayback, restoreJtaPlayback } from "../widgets/studio/fairy-jta.mjs";
 import { toLinearColor, toLinearVertexColor, toScreenColor } from "../widgets/studio/fairy-blend.mjs";
 import { canCombineSkeletonPatches, readSkeletonAsset, skeletonChoices, skeletonColorMatrix, skeletonFrameTime, skeletonPatches,
@@ -150,14 +152,32 @@ function skeletonPreview({ playing = false, editing = false, components = [], sc
   const mount = Object.assign(element("div"), { ownerDocument });
   const catalog = { engine: "Unity", settings, resources: [texture, dragonAtlas, spineAtlas, dragon, spine, spineImage, ...components] };
   return { mount, requests, frames, time: (ms) => { now = ms; frames.shift()(); },
-    draw: (xml, extra = {}, controllers = "", rootAttrs = "", { target = mount, assetsFrom, revision = 1 } = {}) => renderPreview({
-      mount: target, assetsFrom, component: { path: "assets/Test/Rig.xml", revision,
-      root: parseXml(`<component size="200,200" ${rootAttrs}>${controllers}<displayList>${xml}</displayList></component>`) }, catalog, assetUrl,
+    draw: (xml, extra = {}, controllers = "", rootAttrs = "", { target = mount, assetsFrom, assetUrls, revision = 1, fileUrl = assetUrl } = {}) => renderPreview({
+      mount: target, assetsFrom, assetUrls, component: { path: "assets/Test/Rig.xml", revision,
+      root: parseXml(`<component size="200,200" ${rootAttrs}>${controllers}<displayList>${xml}</displayList></component>`) }, catalog, assetUrl: fileUrl,
       loadComponent: (path) => components.find((component) => component.path === path),
       onSelect: editing ? () => {} : undefined,
       options: playing ? { onInteraction() {}, ...extra } : extra }),
   };
 }
+
+test("matrix device renders share normalized asset URLs without sharing device geometry", async () => {
+  const view = skeletonPreview();
+  const assetUrls = new Map();
+  const paths = [];
+  const fileUrl = (path) => { paths.push(path); return assetUrl(path) + "?rev=1"; };
+  const xml = '<image id="paint" src="paint" size="16,16"/>';
+  for (const size of [[280, 160], [510, 220]]) {
+    const result = await view.draw(xml, { size }, "", "", { assetUrls, fileUrl });
+    assert.deepEqual(result.size, size);
+    assert.deepEqual(result.diagnostics, []);
+    const image = [...descendants(view.mount)].find((node) => node.getAttribute("href")?.includes("rig.png"));
+    assert.equal(image?.getAttribute("href"), assetUrl(texture.path) + "?rev=1");
+  }
+  assert.deepEqual(paths, [texture.path]);
+  await view.draw(xml, {}, "", "", { assetUrls: new Map(), revision: 2, fileUrl: (path) => assetUrl(path) + "?rev=2" });
+  assert.ok([...descendants(view.mount)].some((node) => node.getAttribute("href") === assetUrl(texture.path) + "?rev=2"));
+});
 
 test("Loader3D and legacy JTA use canonical Edit type labels without adding Preview or Play chrome", async () => {
   const xml = `<loader id="loader" size="70,70"/>
@@ -182,6 +202,40 @@ test("Loader3D and legacy JTA use canonical Edit type labels without adding Prev
     assert.equal((await preview.draw(xml)).committed, true);
     assert.equal([...descendants(preview.mount)].some((node) => node.hasAttribute("data-type-outline")), false);
   }
+});
+
+test("Edit outlines and Hierarchy resolve the same branch and unsaved component types", async () => {
+  const template = { path: "assets/Test/Controls/Cell.xml", packageName: "Test", packageId: "test",
+    id: "cell", name: "Cell.xml", kind: "component", extension: "Button",
+    root: parseXml('<component size="30,20" extention="Button"/>') };
+  const mobile = { ...template, path: "assets_Mobile/Test/Controls/Cell.xml", branch: "Mobile",
+    root: parseXml('<component size="30,20" extention="Label"/>') };
+  const xml = `<component id="file" fileName="Controls/Cell.xml" size="30,20"/>
+    <component id="id" src="cell" size="30,20"/>
+    <component id="typed" src="cell" extention="Slider" size="30,20"/>
+    <text id="input" input="1" size="30,20"/><list id="tree" treeView="true" size="30,20"/>`;
+  const nodes = parseXml("<displayList>" + xml + "</displayList>").children;
+  const owner = { path: "assets/Test/Rig.xml", kind: "component", packageId: "test", packageName: "Test", name: "Rig.xml", id: "rig" };
+  const branch = { value: "Mobile" };
+  const state = { $: () => branch, catalog: { resources: [owner, template, mobile] }, indexResources, fairyObjectType, types: fairyObjectTypes,
+    current: { path: owner.path, revision: 3 }, openComponents: new Map([[mobile.path, { revision: 3, componentType: "Label" }]]) };
+  const editor = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8");
+  runInNewContext(editor.slice(editor.indexOf("function currentResource("), editor.indexOf("function titleOf(")), state);
+  assert.equal(state.referencedComponent(nodes[0]).path, mobile.path);
+  const view = skeletonPreview({ editing: true, components: [owner, template, mobile] });
+  for (const [selected, expected] of [["Mobile", "Label"], ["", "Button"]]) {
+    branch.value = selected;
+    assert.equal((await view.draw(xml, { branch: selected })).committed, true);
+    const outlineTypes = [...descendants(view.mount)].filter(node => node.hasAttribute("data-fairy-type"))
+      .map(node => node.getAttribute("data-fairy-type"));
+    assert.deepEqual(outlineTypes, [expected, expected, "Slider", "InputText", "GTree"]);
+    assert.deepEqual(nodes.map(node => state.typeOf(node)), outlineTypes);
+  }
+
+  const prefix = "Project/";
+  const catalog = { entry: prefix + "Project.fairy", resources: [owner, template, mobile].map(asset => ({ ...asset, path: prefix + asset.path })) };
+  assert.equal(indexResources(catalog, "Mobile").source(nodes[0].attrs, prefix + owner.path).path, prefix + mobile.path);
+  assert.equal(indexResources(catalog, "main").source(nodes[0].attrs, prefix + owner.path).path, prefix + template.path);
 });
 
 test("verified PNG dimensions lay out images and loaders before decoding their textures", async () => {
@@ -367,8 +421,101 @@ test("Slice maps the full flipped texture through shared crisp edges and keeps p
   const tiledNodes = [...descendants(tiled.mount)];
   const uses = tiledNodes.filter(({ tag }) => tag === "use");
   assert.deepEqual(uses.map((node) => measures(node, ["x", "y"])), [[4, 0], [12, 0], [20, 0]]);
-  const partialClip = tiledNodes.find((node) => `url(#${node.id})` === uses[0].parentNode.getAttribute("clip-path"));
-  assert.deepEqual(measures(partialClip.firstElementChild, ["x", "width"]), [4, 19]);
+  const partial = uses[0].parentNode;
+  const sharedBoundary = tiledNodes.find((node) => `url(#${node.id})` === partial.getAttribute("mask"));
+  assert.ok(sharedBoundary, "the tiled region must use the same hard edge as its neighboring stretch slices");
+  assert.equal(sharedBoundary.firstElementChild.getAttribute("shape-rendering"), "crispEdges");
+  assert.deepEqual(measures(sharedBoundary.firstElementChild, ["x", "width"]), [4, 19]);
+  const neighbors = tiledNodes.filter((node) => node.tag === "mask" && node !== sharedBoundary);
+  assert.ok(neighbors.some((mask) => measures(mask.firstElementChild, ["x", "width"]).join() === "23,4"));
+
+  const plain = skeletonPreview({ components: [skeletonAsset("image", "plain", "plain.png", { attrs: { scale: "tile" } })] });
+  await plain.draw('<image id="plain" src="plain" size="27,16"/>');
+  const plainTile = [...descendants(plain.mount)].find((node) => node.tag === "use");
+  assert.ok(plainTile.parentNode.hasAttribute("clip-path"), "the outer edge of a plain Tile still uses ordinary clipping");
+
+  const decor = skeletonAsset("image", "overlayDecor2", "overlayDecor2.png", {
+    pixelSize: [592, 19], attrs: { scale: "9grid", scale9grid: "28,0,20,19", gridTile: "12" },
+  });
+  const lobby = skeletonPreview({ components: [decor] });
+  await lobby.draw('<image id="headerTextDecor" src="overlayDecor2" size="630,45.5"/>');
+  const lobbyNodes = [...descendants(lobby.mount)];
+  const sides = new Set(lobbyNodes.filter(({ tag }) => tag === "use").map(({ parentNode }) => parentNode));
+  assert.deepEqual([...sides].map((side) => {
+    const mask = lobbyNodes.find((node) => `url(#${node.id})` === side.getAttribute("mask"));
+    return measures(mask.firstElementChild, ["x", "y", "width", "height"]);
+  }), [[0, 0, 28, 45.5], [86, 0, 544, 45.5]]);
+});
+
+test("large Slice tile fields retain resource smoothing when rasterizing and reusing fractional cells", async () => {
+  const resource = skeletonAsset("image", "tiledSlice", "tiledSlice.png", {
+    pixelSize: [16, 16], attrs: { scale: "9grid", scale9grid: "2.5,2.5,7.5,7.5", gridTile: "16", smoothing: "false" },
+  });
+  const view = skeletonPreview({ components: [resource] });
+  const doc = view.mount.ownerDocument, createElement = doc.createElement;
+  const samples = [];
+  doc.createElement = (tag) => {
+    if (tag !== "canvas") return createElement(tag);
+    const context = {
+      translate() {}, scale() {}, getImageData: () => ({ data: [255, 255, 255, 255] }),
+      drawImage(image, ...rectangles) {
+        if (image.src.endsWith("tiledSlice.png")) samples.push([this.imageSmoothingEnabled, ...rectangles]);
+      },
+    };
+    return { getContext: () => context, toDataURL: () => "data:image/png;base64,AAAA" };
+  };
+  const xml = '<image id="image" src="tiledSlice" size="200,200"/>' +
+    '<loader id="loader" url="ui://fixture1tiledSlice" size="200,200" fill="scaleFree"/>';
+  await view.draw(xml);
+  const elements = [...descendants(view.mount)];
+  assert.equal(elements.filter((node) => node.hasAttribute("data-fairy-tile-image")).length, 2);
+  assert.equal(elements.filter((node) => node.tag === "mask").length, 16, "raster tiles do not create an unused SVG cell mask");
+  assert.deepEqual(samples, [[false, 2.5, 2.5, 7.5, 7.5, 0, 0, 8, 8]]);
+  resource.attrs.smoothing = "true";
+  await view.draw(xml);
+  assert.deepEqual(samples, [
+    [false, 2.5, 2.5, 7.5, 7.5, 0, 0, 8, 8],
+    [true, 2.5, 2.5, 7.5, 7.5, 0, 0, 8, 8],
+  ]);
+  resource.attrs.smoothing = "false";
+  await view.draw(xml);
+  assert.equal(samples.length, 2, "returning to the prior smoothing mode reuses its own cell");
+});
+
+test("Slice and Tile use the native texture-space precision for compressed borders and tile counts", async () => {
+  const source = (id, name, pixelSize, attrs = {}) => skeletonAsset("image", id, name, { pixelSize, attrs });
+  const slice = { scale: "9grid", scale9grid: "2,1,4,4" };
+  const components = [source("slice", "slice.png", [9, 6], slice),
+    source("density", "density.png", [9, 6]),
+    source("density2", "density@2x.png", [17, 13], { ...slice, scale9grid: "4,3,9,8" }),
+    source("repeat", "repeat.png", [9, 6], { ...slice, gridTile: "16" }),
+    source("edge", "edge.png", [9, 6], { ...slice, scale9grid: "3,4,6,2" }),
+    source("plain", "plain.png", [9, 6], { scale: "tile" })];
+  const settings = { Adaptation: { designResolutionX: 200, designResolutionY: 200 }, Publish: { include2x: true } };
+  const view = skeletonPreview({ components, settings });
+  const edges = () => {
+    const masks = [...descendants(view.mount)].filter(node => node.tag === "mask");
+    const boxes = masks.map(node => measures(node.firstElementChild, ["x", "y", "width", "height"]));
+    return [new Set(boxes.flatMap(([x, , w]) => [x, x + w])), new Set(boxes.flatMap(([, y, , h]) => [y, y + h]))]
+      .map(values => [...values].sort((a, b) => a - b));
+  };
+  await view.draw('<image id="narrow" src="slice" size="3.7,1.4"/>');
+  assert.deepEqual(edges(), [[0, 1.4799998998641968, 3.700000047683716], [0, 0.699999988079071, 1.399999976158142]]);
+  await view.draw('<image id="flip" src="slice" size="3.7,1.4" flip="hz"/>');
+  assert.equal(edges()[0][1], 2.2200000286102295);
+  await view.draw('<image id="density" src="density" size="6.83,3.54" flip="vt"/>',
+    { device: { resolutionX: 400, resolutionY: 400 }, safeArea: false });
+  assert.deepEqual(edges(), [[0, 2.117647171020508, 4.712352752685547, 6.829999923706055],
+    [0, 0.923076868057251, 2.1553845405578613, 3.5399999618530273]]);
+
+  await view.draw('<image id="repeated" src="repeat" size="20.0000001,14.0000001"/>');
+  const tiles = [...descendants(view.mount)].filter(node => node.tag === "use");
+  assert.equal(tiles.length, 12);
+  assert.deepEqual(measures(tiles.at(-1), ["x", "y"]), [14, 9]);
+  await view.draw('<image id="edge" src="edge" size="1,1"/>');
+  assert.equal([...descendants(view.mount)].filter(node => node.tag === "image").length, 0);
+  await view.draw('<loader id="plainTile" url="ui://fixture1plain" size="18.0000001,12.0000001" fill="scaleFree"/>');
+  assert.equal([...descendants(view.mount)].filter(node => node.tag === "use").length, 4);
 });
 
 test("Image and Loader sample collapsed 9-grid regions at the native constant texture coordinates", async () => {
@@ -594,7 +741,7 @@ test("None uses straight RGB through image fill and loader fit while stencils ke
   }
 });
 
-function movieFixture(options = {}) {
+function movieFixture({ components = [], ...options } = {}) {
   const shorts = (...values) => {
     const data = Buffer.alloc(values.length * 2);
     values.forEach((value, index) => data.writeInt16BE(value, index * 2));
@@ -607,8 +754,51 @@ function movieFixture(options = {}) {
     shorts(0, -1, 4, 4, 2, 0), shorts(0, 3, 6, 4, 2, 0), shorts(0, 0, 0, 0, 0, -1),
     shorts(1), shorts(0, hiddenRgbPng.length), hiddenRgbPng,
   ]);
-  return skeletonPreview({ components: [movie], bitmaps: new Map([[movie.path, clip]]), ...options });
+  return skeletonPreview({ components: [movie, ...components], bitmaps: new Map([[movie.path, clip]]), ...options });
 }
+
+test("ProgressBar drives its MovieClip indicator in Play and shares the selected frame", async () => {
+  const meter = { ...skeletonAsset("component", "meter", "Meter.xml"), root: parseXml(`<component size="24,20" extention="ProgressBar">
+    <displayList><movieclip id="clip" name="ani" src="film" size="24,20" frame="0" playing="false"/></displayList>
+    <ProgressBar/>
+    <transition name="indicator" frameRate="10">
+      <item time="0" type="Animation" target="clip" value="-,s"/>
+      <item time="2" type="Animation" target="clip" value="0,s"/>
+    </transition>
+  </component>`) };
+  const create = (playing) => movieFixture({ playing, components: [meter], screenMatrix: () => screenMatrix(1, 0, 0, 1, 0, 0) });
+  const instance = (value) => `<component id="meter" src="meter">
+    <ProgressBar min="10" max="110" value="${value}"/>
+  </component>`;
+  const draw = (view, value, observation) => view.draw(instance(value), { playSession: "meter", observation });
+  const frame = ({ mount }) => {
+    const indicator = [...descendants(mount)].find(({ tag }) => tag === "image");
+    return indicator.getAttribute("visibility") === "hidden" ? "blank" : Number(indicator.getAttribute("x"));
+  };
+  const edit = create(false), presenter = create(true), watcher = create(true);
+  await draw(edit, 11);
+  assert.equal(frame(edit), 10);
+  await draw(presenter, 11);
+  assert.equal(frame(presenter), 10);
+  const observation = () => JSON.parse(JSON.stringify(previewObservation(presenter.mount)));
+  assert.equal(observation().movies[0][1].frame, 1);
+  await draw(watcher, 11, observation());
+  assert.equal(frame(watcher), 10);
+  for (const [value, expected, index] of [[12, "blank", 2], [10, 2, 0]]) {
+    await draw(presenter, value);
+    assert.equal(frame(presenter), expected);
+    assert.equal(observation().movies[0][1].frame, index);
+    await draw(watcher, value, observation());
+    assert.equal(frame(watcher), expected);
+  }
+  const timeline = `<transition name="outer" frameRate="10">
+    <item time="0" type="Transition" target="meter" value="indicator,1"/>
+  </transition>`;
+  for (const [time, expected] of [[.1, 10], [.2, 2]]) {
+    await edit.draw(instance(11), { transition: { name: "outer", time } }, timeline);
+    assert.equal(frame(edit), expected, "timeline reads the range frame before applying any explicit key");
+  }
+});
 
 test("Team View staging reuses the MovieClip asset but starts with its own playback clock", async () => {
   const view = movieFixture({ playing: true, screenMatrix: () => screenMatrix(1, 0, 0, 1, 0, 0) });
@@ -911,6 +1101,45 @@ test("RichText captures inline images in order with image alpha before applying 
   assert.equal(unfiltered.hasAttribute("filter"), false);
   assert.ok(unfiltered.hasAttribute("clip-path"));
   assert.equal([...descendants(unfiltered)].filter(node => node.tag === "image").length, 1);
+});
+
+test("RichText resolves percentages and native integer fallback for inline image sizes", async () => {
+  for (const playing of [false, true]) {
+    const odd = skeletonAsset("image", "odd", "odd.png", { pixelSize: [73, 41] });
+    const { draw, mount } = skeletonPreview({ playing, editing: !playing, components: [odd] });
+    const text = '<img src="ui://fixture1o&#100;d" width="&#51;3%" height="25%"/>' +
+      '<img src="ui://fixture1odd" width="12.5" height="0x10"/>' +
+      '<img src="ui://fixture1odd" width="0%" height="0"/>';
+    const encoded = text.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const { elements, diagnostics } = await draw(`<richtext id="sample" autoSize="both" text="${encoded}"/>`);
+    assert.deepEqual(diagnostics, []);
+    const pictures = [...descendants(mount)].filter((node) => node.tag === "image");
+    assert.deepEqual(pictures.map((node) => measures(node)), [[25, 11], [73, 41], [5, 10]]);
+    assert.equal(elements[0].bounds.width, 113, "the three native image extents and spacing drive the field width");
+  }
+});
+
+test("RichText HTML block flow measures like the corresponding explicit line breaks", async () => {
+  const html = '<html><head><style>hidden style</style><!-- hidden comment --></head><body>' +
+    '<div> Alpha </div>\n<ui><li>Beta</li><li><span>Gamma</span></li></ui>' +
+    '<form>hidden form</form><script>hidden script</script>After</body></html>';
+  const encode = (text) => text.replaceAll("&", "&amp;").replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\n", "&#xA;");
+  for (const playing of [false, true]) {
+    const { draw, mount } = skeletonPreview({ playing, editing: !playing });
+    async function scene(content) {
+      const { elements } = await draw(`<richtext id="caption" size="180,8" autoSize="height" text="${encode(content)}"/>` +
+        '<graph id="follower" xy="4,15" size="8,8" type="rect"><relation target="caption" sidePair="top-bottom"/></graph>');
+      const glyphs = [...descendants(mount)].filter((node) => node.tag === "tspan" && node.textContent)
+        .map((node) => node.textContent).join("");
+      return { caption: elements[0].bounds, follower: elements[1].bounds, glyphs };
+    }
+    const plain = await scene("Alpha\nBeta\nGamma\n\nAfter");
+    assert.equal(plain.glyphs, "AlphaBetaGammaAfter");
+    assert.deepEqual(await scene(html), plain);
+    assert.deepEqual(await scene("One<div>Two</div>\nThree"), await scene("One\nTwo\nThree"));
+    assert.equal((await scene("&lt;div&gt;Literal&lt;/div&gt;")).glyphs, "<div>Literal</div>");
+  }
 });
 
 test("an input's capture intersects the world rectangles before projecting onto a rotated source", () => {
@@ -1455,26 +1684,33 @@ test("Loader3D shares an authored Spine clipping contour through its inclusive e
   assert.deepEqual(imageSlots.map(slot => slot.getAttribute("clip-path")), [null, null]);
 });
 
-test("an unsupported skeletal pose leaves the other Play animation running", async () => {
-  const invalidRig = skeletonAsset("spine", "bad", "collapsed.json", { attrs: spine.attrs, dependencies: spine.dependencies });
+test("a collapsed Loader3D pose renders in Play and a later invalid curve leaves its neighbor running", async () => {
+  const invalidRig = skeletonAsset("spine", "bad", "bad-curve.json", { attrs: spine.attrs, dependencies: spine.dependencies });
   skeletonFiles.set(invalidRig.path, JSON.stringify({ skeleton: { spine: "4.2.22" },
-    bones: [{ name: "root" }, { name: "upper", parent: "root", length: 10, scaleX: 0, scaleY: 0 },
+    bones: [{ name: "root" }, { name: "upper", parent: "root", length: 10, scaleX: 1, scaleY: 0 },
       { name: "lower", parent: "upper", x: 10, length: 10 }, { name: "target", parent: "root", x: 10, y: 15 }],
     slots: [{ name: "box", bone: "lower", attachment: "box" }],
     ik: [{ name: "collapse", bones: ["upper", "lower"], target: "target" }],
     skins: [{ name: "default", attachments: { box: { box: {} } } }],
+    animations: { malformed: { bones: { upper: { scale: [
+      { x: 1, y: 1, curve: [.2, 1, .7, 1] }, { time: 1, x: 1, y: 0 },
+    ] } } } },
   }));
   const view = skeletonPreview({ playing: true, components: [invalidRig] });
-  const result = await view.draw('<loader3D id="bad" size="20,20" url="ui://fixture1bad"/>' +
+  const result = await view.draw('<loader3D id="bad" size="20,20" url="ui://fixture1bad" animation="malformed"/>' +
     '<loader3D id="working" size="20,20" url="ui://fixture1spn" animation="move"/>');
   assert.equal(result.committed, true);
-  assert.deepEqual(result.diagnostics.map(({ code }) => code), ["skeleton-pose"]);
-  assert.match(result.diagnostics[0].message, /zero Spine two-bone IK scale/);
-  const image = [...descendants(view.mount)].find(node => node.tag === "image");
+  assert.deepEqual(result.diagnostics, []);
+  const [collapsed, working] = [...descendants(view.mount)].filter(node => node.hasAttribute("data-fairy-skeleton"));
+  const collapsedImage = [...descendants(collapsed)].find(node => node.tag === "image");
+  assert.ok(collapsedImage?.getAttribute("transform")?.slice(7, -1).split(" ").map(Number).every(Number.isFinite));
+  const image = [...descendants(working)].find(node => node.tag === "image");
   assert.ok(image);
   const before = image.getAttribute("transform");
   view.mount.children[0].isConnected = true;
   view.time(250);
+  assert.deepEqual(result.diagnostics.map(({ code }) => code), ["skeleton-pose"]);
+  assert.match(result.diagnostics[0].message, /Incomplete Spine 4.2 channel curve/);
   assert.notEqual(image.getAttribute("transform"), before);
 });
 
@@ -1837,9 +2073,10 @@ test("Loader reports the resource used for the painted controller page, includin
   const xml = `<loader id="icon" size="100,80" url="ui://fixture1paint">
     <gearIcon controller="icon" pages="1,2,3" default="ui://fixture1paint" values="ui://fixture1part||ui://fixture1missing"/>
   </loader>`;
-  for (const [page, expected] of [["0", texture.path], ["1", part.path], ["2", null], ["3", null]]) {
+  for (const [page, resource] of [["0", texture], ["1", part], ["2", null], ["3", null]]) {
     const frame = await view.draw(xml, { pages: { icon: page } }, controller);
-    assert.equal(frame.elements[0].resourcePath, expected);
+    assert.equal(frame.elements[0].resourcePath, resource?.path ?? null);
+    assert.equal(frame.elements[0].resourceId, resource?.id ?? null);
   }
 });
 
@@ -2364,19 +2601,21 @@ test("a checked Button writes its Text and Icon on the active Gear page and shar
   await check(newMount(), { ...play, observation: previewObservation(mount) }, ["Normal", "right"]);
 });
 
-async function fixture(playing) {
+async function fixture(playing, { fillMethod = "hz", fillOrigin, fillAmount = 50 } = {}) {
   const resources = Object.keys(imageSizes).map((id) => ({
     packageId: "fixture1", packageName: "Test", id, path: pixelPath(id), name: id + ".png", kind: "image",
   }));
   resources.push({ packageId: "fixture1", packageName: "Test", id: "content", path: fixturePart.path,
     name: "Content.xml", kind: "component" });
+  const originAttr = fillOrigin === undefined ? "" : `fillOrigin="${fillOrigin}"`;
+  const fillAttrs = `fillMethod="${fillMethod}" fillAmount="${fillAmount}" ${originAttr}`;
   const component = { path: "assets/Test/Loader.xml", root: parseXml(`<component size="900,500"><displayList>
-    <loader id="odd" size="100,60" url="ui://fixture1odd" align="center" vAlign="middle" fillMethod="hz" fillAmount="50"/>
+    <loader id="odd" size="100,60" url="ui://fixture1odd" align="center" vAlign="middle" ${fillAttrs}/>
     <loader id="cover" xy="130,0" size="100,100" url="ui://fixture1cover" fill="scaleNoBorder" align="center" vAlign="middle"/>
     <loader id="right" xy="260,0" size="100,100" url="ui://fixture1right" fill="scaleMatchHeight" align="right"/>
     <loader id="bottom" xy="390,0" size="100,60" url="ui://fixture1bottom" fill="scaleMatchWidth" vAlign="bottom" alpha=".81"/>
     <loader id="resize" xy="520,0" size="100,60" url="ui://fixture1content" fill="scaleMatchWidth" align="center" vAlign="middle" useResize="true" alpha=".5"/>
-    <image id="divider" xy="640,0" src="divider" alpha=".467"/>
+    <image id="divider" xy="640,0" src="divider" alpha=".467" ${originAttr && fillAttrs}/>
     <loader id="square" xy="720,0" size="92,92" url="ui://fixture1square" fill="scaleFree" align="center" vAlign="middle"/>
   </displayList></component>`) };
   const ownerDocument = {
@@ -2400,6 +2639,168 @@ async function fixture(playing) {
   assert.deepEqual(result.diagnostics, []);
   return [...descendants(mount)];
 }
+
+test("Loader layout reads authored XML like FairyGUI Editor and its Unity publisher", async () => {
+  const child = { kind: "component", id: "box", packageId: "fixture1", packageName: "Test",
+    path: "assets/Test/Box.xml", name: "Box.xml", root: parseXml(`<component size="80,24"><displayList>
+      <graph id="shape" size="80,24" type="rect" lineSize="0" fillColor="#345678">
+        <relation sidePair="width-width,height-height"/>
+      </graph>
+    </displayList></component>`) };
+  const original = [10, 23, 80, 24, 1, 1];
+  const stretch = [0, 0, 80, 24, 1.25, Math.fround(70 / 24)];
+  const natural = [0, 0, 80, 24, 1, 1];
+  const samples = [
+    ...["1", "Scale", " scale ", "", "unrecognized"].map((fill) => [`fill="${fill}" align="center" vAlign="middle"`, stretch, original]),
+    ['fill="scale" align="center" vAlign="middle"', [0, 20, 80, 24, 1.25, 1.25]],
+    ['fill="none" align="2" vAlign="Middle"', natural],
+    ['align="right" vAlign="bottom"', [20, 46, 80, 24, 1, 1]],
+    ['fill="scaleFree" shrinkOnly="1"', stretch],
+    ['fill="scaleFree" shrinkOnly=" True " align="center" vAlign="middle"', original],
+    ['fill="scaleFree" useResize="1"', stretch],
+    ['fill="scaleFree" useResize="True"', [0, 0, 100, 70, 1, 1]],
+    ['fill="scaleFree" autoSize="1"', stretch],
+    ['fill="scaleFree" autoSize=" TRUE "', natural],
+  ];
+  const placementPattern = /^translate\(([^)]*)\)(?: scale\(([^)]*)\))?$/;
+  for (const playing of [false, true]) {
+    const view = skeletonPreview({ playing, editing: !playing, components: [child] });
+    const result = await view.draw(samples.map(([attrs], i) =>
+      `<loader id="v${i}" size="100,70" url="ui://fixture1box" ${attrs}/>`).join(""));
+    assert.deepEqual(result.diagnostics, []);
+    const shapes = [...descendants(view.mount)].filter((node) => node.getAttribute("fill") === "rgba(52,86,120,1)");
+    assert.equal(shapes.length, samples.length);
+    for (const [i, [attrs, edit, play = edit]] of samples.entries()) {
+      const shape = shapes[i];
+      let layer = shape.parentNode;
+      while (layer && !placementPattern.test(layer.getAttribute("transform"))) layer = layer.parentNode;
+      assert.ok(layer, attrs);
+      const [, position, scale = "1 1"] = placementPattern.exec(layer.getAttribute("transform"));
+      assert.deepEqual([...position.split(" ").map(Number), ...measures(shape), ...scale.split(" ").map(Number)],
+        playing ? play : edit, `${playing ? "Play" : "Edit"} ${attrs}`);
+    }
+  }
+});
+
+function fixtureFillClip(art, id) {
+  let layer = art.find((node) => node.tag === "image" && node.getAttribute("href") === assetUrl(pixelPath(id)));
+  while (layer && !layer.hasAttribute("clip-path")) layer = layer.parentNode;
+  return art.find((node) => node.tag === "clipPath" && `url(#${node.id})` === layer?.getAttribute("clip-path"))?.firstElementChild;
+}
+
+test("horizontal Image and Loader fill use the native left edge for a stale radial origin", async () => {
+  for (const playing of [false, true]) {
+    for (const origin of ["1", "3", "-1"]) {
+      const art = await fixture(playing, { fillOrigin: origin });
+      for (const [id, halfWidth, height] of [["odd", 36.5, 41], ["divider", 16, 1]]) {
+        const clip = fixtureFillClip(art, id);
+        assert.ok(clip, id);
+        assert.deepEqual(measures(clip, ["x", "y", "width", "height"]),
+          [origin === "1" ? halfWidth : 0, 0, halfWidth, height]);
+      }
+    }
+  }
+});
+
+test("linear Image and Loader fill match FairyGUI's single-precision mesh edges", async () => {
+  const divider = skeletonAsset("image", "divider", "divider.png", {
+    pixelSize: [1002, 19], attrs: { scale: "9grid", scale9grid: "455,0,125,19" },
+  });
+  const cases = [
+    ["hz", [1002, 19], 56, 0, [0, 0, 561.1199951171875, 19]],
+    ["hz", [1002, 19], 56, 1, [440.8800048828125, 0, 561.1199951171875, 19]],
+    ["vt", [33, 349], 23, 0, [0, 0, 33, 80.27000427246094]],
+    ["vt", [33, 349], 23, 1, [0, 268.72998046875, 33, 80.27001953125]],
+  ];
+  for (const playing of [false, true]) {
+    const view = skeletonPreview({ components: [divider], playing });
+    for (const [tag, resource] of [["image", 'src="divider" flip="hz"'], ["loader", 'url="ui://fixture1divider" fill="scaleFree"']]) {
+      for (const [method, size, amount, origin, expected] of cases) {
+        await view.draw(`<${tag} ${resource} size="${size}" fillMethod="${method}" fillAmount="${amount}" fillOrigin="${origin}"/>`);
+        const clip = fixtureFillClip([...descendants(view.mount)], "divider");
+        assert.ok(clip, tag);
+        assert.deepEqual(measures(clip, ["x", "y", "width", "height"]), expected);
+      }
+    }
+  }
+});
+
+test("Image and Loader read source fills as integer percentages and clamp them like the Editor", async () => {
+  const divider = skeletonAsset("image", "divider", "divider.png", { pixelSize: [100, 70] });
+  const cases = [
+    ["01", "30", [70, 0, 30, 70]], ["1.0", "30", [0, 0, 30.000001907348633, 70]],
+    ["right", "30", [0, 0, 30.000001907348633, 70]], ["0", "-7", "empty"],
+    ["0", "47.5", undefined], ["1", "120", undefined],
+  ];
+  for (const playing of [false, true]) {
+    const view = skeletonPreview({ components: [divider], playing });
+    for (const [tag, resource] of [["image", 'src="divider"'], ["loader", 'url="ui://fixture1divider" fill="scaleFree"']]) {
+      for (const [origin, amount, expected] of cases) {
+        await view.draw(`<${tag} ${resource} size="100,70" fillMethod="hz" fillOrigin="${origin}" fillAmount="${amount}"/>`);
+        const art = [...descendants(view.mount)];
+        const painted = art.some(node => node.tag === "image" && node.getAttribute("href") === assetUrl(pixelPath("divider")));
+        const clip = fixtureFillClip(art, "divider");
+        assert.deepEqual(painted ? clip && measures(clip, ["x", "y", "width", "height"]) : "empty", expected, `${tag} ${origin} ${amount}`);
+      }
+      for (const method of ["horizontal", "1", "Hz"]) {
+        await view.draw(`<${tag} ${resource} size="100,70" fillMethod="${method}" fillAmount="30"/>`);
+        assert.equal(fixtureFillClip([...descendants(view.mount)], "divider"), undefined);
+      }
+    }
+  }
+});
+
+test("ProgressBar retains a fractional runtime fill after loading its integer authored fill", async () => {
+  const divider = skeletonAsset("image", "divider", "divider.png", { pixelSize: [100, 70] });
+  const meter = { ...skeletonAsset("component", "meter", "Meter.xml"), root: parseXml(`<component size="100,70" extention="ProgressBar">
+    <displayList><image name="bar" id="bar" src="divider" size="100,70" fillMethod="hz" fillAmount="80"/></displayList>
+    <ProgressBar/>
+  </component>`) };
+  const view = skeletonPreview({ components: [meter, divider], playing: true });
+  await view.draw('<component id="meter" src="meter" size="100,70"><ProgressBar min="0" max="8" value="3"/></component>');
+  const clip = fixtureFillClip([...descendants(view.mount)], "divider");
+  assert.ok(clip);
+  assert.deepEqual(measures(clip, ["x", "y", "width", "height"]), [0, 0, 37.5, 70]);
+});
+
+test("radial Image and Loader fill use FairyGUI's measured sweep endpoint", async () => {
+  const divider = skeletonAsset("image", "divider", "divider.png", { pixelSize: [1002, 19] });
+  const cases = [
+    ["image", 'src="divider"', [137, 83], "radial90", 0, true, 23, [137, 51.76799011230469]],
+    ["image", 'src="divider"', [137, 83], "radial180", 1, false, 50, [68.5, 0]],
+    ["loader", 'url="ui://fixture1divider" fill="scaleFree"', [53, 149], "radial180", 0, true, 50, [26.4999942779541, 149]],
+    ["loader", 'url="ui://fixture1divider" fill="scaleFree"', [53, 149], "radial360", 2, true, 25, [26.500003814697266, 0]],
+  ];
+  for (const playing of [false, true]) {
+    const view = skeletonPreview({ components: [divider], playing });
+    for (const [tag, resource, size, method, origin, clockwise, amount, endpoint] of cases) {
+      await view.draw(`<${tag} ${resource} size="${size}" fillMethod="${method}" fillOrigin="${origin}"
+        fillClockwise="${clockwise}" fillAmount="${amount}"/>`);
+      const polygon = fixtureFillClip([...descendants(view.mount)], "divider");
+      assert.deepEqual(polygon.getAttribute("points").split(" ").at(-1).split(",").map(Number), endpoint);
+    }
+  }
+});
+
+test("radial Image and Loader fill use the native empty mesh for an invalid 180 or 360 origin", async () => {
+  for (const playing of [false, true]) {
+    for (const fillMethod of ["radial180", "radial360"]) for (const fillAmount of [45, 100]) {
+      const art = await fixture(playing, { fillMethod, fillOrigin: "4", fillAmount });
+      for (const id of ["odd", "divider"]) {
+        const clip = fixtureFillClip(art, id);
+        assert.equal(clip?.tag, "rect");
+        assert.deepEqual(measures(clip), [0, 0]);
+      }
+    }
+    const quarterPoints = async (fillOrigin) => {
+      const art = await fixture(playing, { fillMethod: "radial90", fillOrigin });
+      return ["odd", "divider"].map((id) => fixtureFillClip(art, id)?.getAttribute("points"));
+    };
+    const defaultPoints = await quarterPoints("0");
+    assert.ok(defaultPoints.every(Boolean));
+    assert.deepEqual(await quarterPoints("4"), defaultPoints);
+  }
+});
 
 for (const mode of ["Edit", "Play"]) {
   const playing = mode === "Play";

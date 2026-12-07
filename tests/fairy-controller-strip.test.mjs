@@ -26,6 +26,11 @@ function fixture() {
     };
   }
   const strip = element("strip");
+  let hidden = true;
+  Object.defineProperty(strip, "hidden", {
+    get: () => hidden,
+    set(value) { strip.writes++; hidden = value; },
+  });
   const root = parseXml('<component><controller name="mode" pages="0,Home,1,Details,2,Confirm"/></component>');
   const selected = [];
   const state = {
@@ -53,8 +58,10 @@ test("controller selection preserves buttons and focus, and handlers use their c
   assert.equal(state.document.activeElement, before[1]);
   assert.deepEqual(before.map(choice => choice.getAttribute("aria-pressed")), ["false", "true", "false"]);
   const writes = before.map(choice => choice.writes);
+  const stripWrites = strip.writes;
   state.renderStates();
   assert.deepEqual(before.map(choice => choice.writes), writes);
+  assert.equal(strip.writes, stripWrites);
   before[1].click();
   assert.equal(selected.length, 0);
   before[0].click();

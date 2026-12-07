@@ -124,6 +124,47 @@ test('rotation does not revive old cookies or trust the previous secret for laun
   assert.equal(oldBearer.body.error, 'forbidden');
 });
 
+test('a verified viewer grant revokes only that account and project’s outstanding editor grants', async t => {
+  const f = await fixture(t);
+  const oldEditor = await login(f.server, f.secret);
+  const secondEditor = await login(f.server, f.secret);
+  const otherProject = await login(f.server, f.secret, person, 'SECOND');
+  const otherAccount = await login(f.server, f.secret, { ...person, id: 'another-verified-account' });
+  const launch = role => send(f.server, '/api/youtrack/launch', { body: { ...person, role, projectId: 'FIRST' },
+    headers: { Authorization: 'Bearer ' + f.secret } });
+  const exchange = ({ body: { url } }) => send(f.server, '/api/youtrack/session', {
+    body: { ticket: new URL(url).hash.slice(1) }, headers: { Origin: origin },
+  });
+  const list = (workspace, Cookie) => send(f.server, scoped(workspace), { headers: { Cookie } });
+  assert.equal((await list(first, oldEditor)).body.youTrack.role, 'editor');
+  const pendingEditor = await launch('editor');
+  const viewer = await launch('viewer');
+  assert.equal(viewer.status, 201);
+
+  const edit = { baseRevision: 1, mutationId: 'viewer-transition', files: [{ path: 'assets/Test/Main.xml', hash: 'a'.repeat(64),
+    operations: [{ type: 'set', key: '0', attribute: 'size', value: '100,80' }] }] };
+  const write = Cookie => send(f.server, '/api/workspaces/' + first + '/edits', { headers: { Cookie }, body: edit });
+  assert.equal((await write(oldEditor)).status, 401, 'the other browser loses editor access as soon as YouTrack verifies the new role');
+  assert.equal((await write(secondEditor)).status, 401);
+  assert.equal((await exchange(pendingEditor)).status, 403);
+  const session = await exchange(viewer);
+  assert.equal(session.status, 200);
+  const viewerCookie = session.headers['set-cookie'][0].split(';')[0];
+  assert.equal((await write(viewerCookie)).status, 403);
+  assert.deepEqual(f.writes, []);
+  const view = Cookie => send(f.server, '/api/workspaces/' + first + '/view', { headers: { Cookie } });
+  assert.equal((await view(oldEditor)).status, 401);
+  assert.equal((await view(viewerCookie)).body.role, 'viewer');
+  assert.equal((await view(otherAccount)).body.role, 'editor');
+
+  assert.equal((await list(first, otherAccount)).body.youTrack.role, 'editor');
+  assert.equal((await list(second, otherProject)).body.youTrack.role, 'editor');
+  const newerEditor = await login(f.server, f.secret);
+  assert.equal((await view(newerEditor)).body.role, 'editor');
+  assert.equal((await list(first, newerEditor)).body.youTrack.role, 'editor');
+  assert.equal((await list(first, viewerCookie)).body.youTrack.role, 'viewer');
+});
+
 test('same-account rotation retains independent roles across authorized project workspace cookies', async t => {
   const f = await fixture(t), legacy = oldSession(f.previousSecret);
   const firstCookie = await login(f.server, f.secret);

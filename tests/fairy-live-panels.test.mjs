@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { installFairyLivePanels } from "../widgets/studio/fairy-live-panels.mjs";
+import { runInNewContext } from "node:vm";
+import { installFairyLivePanels, panelPopupCursorAt, panelPopupCursorControl } from "../widgets/studio/fairy-live-panels.mjs";
+import { validLivePopupScroll } from "../widgets/studio/fairy-live-scene.mjs";
 
 function panelNode(localName, attributes = {}, childNodes = []) {
   return {
@@ -28,6 +31,202 @@ function libraryPanels(scroller) {
     querySelector: selector => selector === "#packages-panel" ? library : undefined,
   } });
 }
+
+test("repainting unchanged component tabs avoids mutations and shared panel captures", () => {
+  let records = [], observeTabs, scheduled = 0, copies = 0;
+  function tabNode(tag, children = []) {
+    const attributes = {};
+    const node = panelNode(tag, attributes, children);
+    const setAttribute = node.setAttribute;
+    node.setAttribute = (name, value) => {
+      if (node.tracked) records.push({ attributeName: name });
+      setAttribute(name, value);
+    };
+    node.removeAttribute = name => {
+      if (!node.hasAttribute(name)) return;
+      if (node.tracked) records.push({ attributeName: name });
+      delete attributes[name];
+    };
+    node.toggleAttribute = (name, enabled) => {
+      if (enabled && !node.hasAttribute(name)) node.setAttribute(name, "");
+      else if (!enabled) node.removeAttribute(name);
+    };
+    for (const name of ["hidden", "disabled"]) Object.defineProperty(node, name, {
+      get: () => node.hasAttribute(name),
+      set: (value) => value ? node.setAttribute(name, "") : node.removeAttribute(name),
+    });
+    return Object.defineProperties(node, {
+      title: { get: () => node.getAttribute("title") ?? "", set: value => node.setAttribute("title", value) },
+      firstElementChild: { get: () => children[0] },
+      lastElementChild: { get: () => children.at(-1) },
+    });
+  }
+  const rows = Array.from({ length: 24 }, (_, number) => {
+    const open = tabNode("button", [tabNode("span")]);
+    open.dataset.label = "Component " + number;
+    const row = tabNode("div", [open, tabNode("button")]);
+    row.dataset.path = number + ".xml";
+    for (const node of [row, open, open.lastElementChild, row.lastElementChild]) node.tracked = true;
+    return row;
+  });
+  const tabs = tabNode("nav", rows);
+  tabs.children = rows;
+  const panels = installFairyLivePanels({
+    document: {
+      defaultView: { crypto, addEventListener() {}, MutationObserver: class {
+        constructor(callback) { this.callback = callback; }
+        observe(node) { if (node === tabs) observeTabs = this.callback; }
+      } },
+      getElementById() {}, querySelector: selector => selector === "#component-tabs" ? tabs : undefined,
+      createElement(tag) { copies++; return tabNode(tag); }, addEventListener() {},
+    },
+    onPublish() { scheduled++; },
+  });
+  const source = readFileSync(new URL("../widgets/studio/fairy-editor.mjs", import.meta.url), "utf8");
+  const state = { $: () => tabs, current: { path: "0.xml" }, dirty: false, busy: false, opening: false,
+    unsavedChanges: "Unsaved", hasDraft: () => state.dirty, tabHasDraft: () => false, openComponents: new Map() };
+  runInNewContext(source.slice(source.indexOf("function paintComponentTabs("), source.indexOf("function renderComponentTabs(")), state);
+  function paint() {
+    state.paintComponentTabs();
+    if (records.length) observeTabs(records);
+    records = [];
+    return panels.snapshot();
+  }
+  const initial = paint();
+  scheduled = copies = 0;
+  for (let index = 0; index < 100; index++) assert.equal(paint(), initial);
+  assert.deepEqual({ scheduled, copies }, { scheduled: 0, copies: 0 });
+
+  state.dirty = true;
+  state.opening = true;
+  const edited = paint();
+  assert.match(edited.tabs, /aria-label="Component 0 · Unsaved"/);
+  assert.equal(rows[0].firstElementChild.lastElementChild.hidden, false);
+  assert.ok(rows.every(row => row.firstElementChild.disabled && row.lastElementChild.disabled));
+  state.current = { path: "1.xml" };
+  state.opening = false;
+  const switched = paint();
+  assert.match(switched.tabs, /aria-label="Component 1 · Unsaved" aria-current="page"/);
+  assert.equal(rows[0].firstElementChild.getAttribute("aria-current"), null);
+  assert.ok(rows.every(row => !row.firstElementChild.disabled && !row.lastElementChild.disabled));
+  assert.equal(scheduled, 2);
+});
+
+test("a locally opened mirrored dropdown settles without another panel or canvas update", () => {
+  const source = readFileSync(new URL("../widgets/studio/fairy-live-panels.mjs", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("  function toggle(binding)"), source.indexOf('  document.addEventListener("pointerdown"'));
+  const snapshots = [], timers = [];
+  const state = {
+    menu: undefined, dismissedPopup: undefined, pendingOpen: undefined, presentedPanels: { inspector: "current" },
+    openMenu() {}, send() {}, show: (payload) => snapshots.push(payload),
+    win: { setTimeout(callback, delay) { assert.equal(delay, 1500); timers.push(callback); } },
+  };
+  const toggle = runInNewContext(code + "\ntoggle", state);
+  const binding = { control: panelNode("select"), mirror: {}, key: "edit-test-1" };
+  toggle(binding);
+  assert.equal(state.pendingOpen?.key, binding.key);
+  timers.shift()();
+  assert.equal(state.pendingOpen, undefined);
+  assert.deepEqual(snapshots, [state.presentedPanels]);
+  toggle(binding);
+  state.pendingOpen = undefined;
+  timers.shift()();
+  assert.equal(snapshots.length, 1, "the accepted menu no longer needs its local fallback");
+});
+
+test("popup rows resolve by their original option index and explicit dismissal reaches only the matching menu", () => {
+  const source = readFileSync(new URL("../widgets/studio/fairy-live-panels.mjs", import.meta.url), "utf8");
+  const key = "edit-test-1";
+  const root = { matches: () => true, querySelector: (selector) => selector.endsWith('="' + key + '"]') ? control : null };
+  const group = { localName: "optgroup" };
+  const control = Object.assign(panelNode("select"), {
+    options: [{ label: "Shown", parentElement: group, selected: true }, { label: "Hidden", parentElement: { hidden: true } },
+      { label: "Other", parentElement: group }],
+    closest: () => ({ dataset: { fairyLivePanel: "inspector" } }), isConnected: true,
+    focus() {}, removeAttribute() {}, getBoundingClientRect: () => ({ left: 100, top: 40, bottom: 68, width: 180, height: 28 }),
+  });
+  function element(tag) {
+    const node = panelNode(tag);
+    node.events = new Map();
+    node.addEventListener = (name, action) => node.events.set(name, action);
+    node.closest = (selector) => selector === ".fairy-live-select-popup" ? (tag === "div" ? node : popup)
+      : selector === "[data-fairy-panel-popup-index]" && tag === "button" ? node : null;
+    node.contains = (other) => node.childNodes.includes(other);
+    node.querySelector = (selector) => node.childNodes.find(row => selector.endsWith('="' + row.dataset.fairyPanelPopupIndex + '"]'));
+    node.focus = node.scrollIntoView = () => {};
+    node.remove = () => { if (popup === node) popup = undefined; };
+    node.offsetWidth = 180;
+    node.offsetTop = 0;
+    node.scrollHeight = node.offsetHeight = 60;
+    return node;
+  }
+  let popup;
+  const document = { createElement: element, documentElement: { clientWidth: 1000, clientHeight: 800 },
+    body: { append(node) { popup = node; } }, querySelector: () => popup };
+  root.ownerDocument = document;
+  const sent = [], timers = new Map();
+  let timerId = 0;
+  const state = {
+    document, menu: undefined, authorPopup: undefined, dismissedPopup: undefined, pendingOpen: undefined, validLivePopupScroll,
+    win: { setTimeout(fn) { timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); } },
+    tokens: new Map([[control, { part: { name: "inspector" } }]]), onPublish() {}, onPopupLayout() {},
+    send: action => sent.push({ ...action }), canEdit: () => true, t: (_tr, en) => en,
+  };
+  const start = source.indexOf("  function apply(interaction");
+  const end = source.indexOf("  function bindingAt(");
+  runInNewContext(source.slice(source.indexOf("const tokenPattern ="), source.indexOf("const stateCursorPattern =")) +
+    source.slice(start, end), state);
+
+  state.openMenu(control, key, "mirror");
+  const option = popup.childNodes[1];
+  assert.equal(panelPopupCursorAt(option).key, "popup:edit-test-1:2");
+  assert.equal(panelPopupCursorControl(root, "popup:edit-test-1:2").control, option);
+  assert.equal(panelPopupCursorControl(root, "popup:edit-test-1:1"), undefined);
+  assert.equal(panelPopupCursorControl(root, "popup:edit-different:2"), undefined);
+  popup.events.get("keydown")({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(sent, [{ kind: "close", key }]);
+  assert.equal(popup, undefined);
+
+  state.openMenu(control, "edit-test-2", "author");
+  assert.equal(state.apply(sent[0]), false);
+  assert.equal(state.authorPopup, "edit-test-2");
+  assert.equal(state.apply({ kind: "close", key: "edit-test-2" }), true);
+  assert.equal(state.authorPopup, undefined);
+  assert.equal(popup, undefined);
+
+  state.openMenu(control, key, "author");
+  Object.assign(popup.childNodes[1], { offsetTop: 33, offsetHeight: 60 });
+  popup.scrollTop = 63;
+  popup.events.get("scroll")();
+  const published = Array.from(state.menu.scrollAnchor);
+  assert.deepEqual(published, [2, .5]);
+  state.closeMenu();
+  state.openMenu(control, key, "mirror");
+  Object.assign(popup.childNodes[1], { offsetTop: 80, offsetHeight: 100 });
+  state.syncPopupScroll({ popup: key, popupScroll: published });
+  assert.equal(popup.scrollTop, 130);
+  popup.events.get("scroll")();
+  assert.equal(timers.size, 0, "applying the shared offset does not echo");
+  popup.scrollTop = 145;
+  popup.events.get("scroll")();
+  popup.scrollTop = 155;
+  popup.events.get("scroll")();
+  state.syncPopupScroll({ popup: key, popupScroll: published });
+  assert.equal(popup.scrollTop, 155, "an older frame does not interrupt local scrolling");
+  assert.equal(timers.size, 1);
+  const [id, sendLatest] = timers.entries().next().value;
+  timers.delete(id);
+  sendLatest();
+  const scroll = sent.at(-1);
+  assert.deepEqual({ ...scroll, value: Array.from(scroll.value) }, { kind: "popup-scroll", key, value: [2, .75] });
+
+  state.closeMenu();
+  state.openMenu(control, key, "author");
+  Object.assign(popup.childNodes[1], { offsetTop: 33, offsetHeight: 60 });
+  assert.equal(state.apply(scroll), true);
+  assert.equal(popup.scrollTop, 78);
+  assert.deepEqual(Array.from(state.menu.scrollAnchor), [2, .75]);
+});
 
 test("the shared library keeps derived TGA thumbnails and admits only expected image query parameters", () => {
   const file = "/api/workspaces/12345678-1234-1234-1234-123456789012/file?";

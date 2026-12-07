@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { inflateSync } from "node:zlib";
 import { inspectProject, parseXml } from "../lib/fairy-project.mjs";
-import { loadFontAtlas } from "../widgets/studio/fairy-font-atlas.mjs";
+import { createFontAtlas, loadFontAtlas } from "../widgets/studio/fairy-font-atlas.mjs";
 import { readOpenTypeFont, trueTypeSubpixelScale } from "../widgets/studio/fairy-font.mjs";
 import { renderPreview } from "../widgets/studio/fairy-preview.mjs";
 
@@ -41,6 +41,8 @@ function fontFixture({ cff = false, variable = false, zeroAdvance = false, alter
     [-1, -59, -34, 454, 736].forEach((value, index) => composite.writeInt16BE(value, index * 2));
     if (components) components.copy(composite, 10);
     else [3, 1, -32, 16].forEach((value, index) => composite.writeInt16BE(value, 10 + index * 2));
+    tables.hmtx.writeInt16BE(-27, 6);
+    tables.hmtx.writeInt16BE(-59, 12);
     tables.glyf = Buffer.concat([simple, empty, composite]);
     tables.loca = Buffer.alloc(outlineFormat ? 20 : 10);
     const offsets = [0, 0, simple.length, simple.length + empty.length, tables.glyf.length];
@@ -195,7 +197,7 @@ test("TrueType points expand packed deltas, component transforms and point attac
   const { glyphBounds, glyphPoints, glyphSubpixels, glyphContours } = readOpenTypeFont(bytes.buffer);
   assert.deepEqual(glyphPoints("A"), [-12, 8, 8, 3, 28, -2]);
   assert.deepEqual(glyphPoints("B"), [-17, 9, -4.5, 9, 8, 9, -2, 14, 8, 9, 18, 4]);
-  assert.equal(glyphSubpixels("B", 2), undefined);
+  assert.deepEqual(glyphSubpixels("B", 100), [-103, 70, -22, 70, 59, 70, -6, 102, 59, 70, 123, 38]);
   bytes.writeUInt16BE(0x00a2, start + 42 + 10);
   assert.deepEqual(glyphSubpixels("B", 2), [-3, 1, 0, 1, 1, 2, -1, 3, 1, 2, 2, 2]);
   assert.deepEqual(glyphContours("B", 2), { points: [-3, 1, 0, 1, 1, 2, -1, 3, 1, 2, 2, 2],
@@ -208,6 +210,69 @@ test("TrueType points expand packed deltas, component transforms and point attac
   bytes[start + 16] = 3;
   assert.equal(glyphPoints("A"), undefined);
   assert.deepEqual(glyphBounds("A"), { xMin: -27, yMin: -50, xMax: 486, yMax: 720 });
+});
+
+test("scaled TrueType component offsets agree with FreeType on both axes after skew", async () => {
+  const atlas = await createFontAtlas(await readFile(new URL("../widgets/studio/fairy-font-atlas.wasm", import.meta.url)));
+  const font = (flags, offset) => {
+    const components = Buffer.alloc(26);
+    [flags, 1, offset, 8192, 4096, -8192, 16384, 0x0041, 1, 2, 1, 8192, 16384]
+      .forEach((value, index) => components.writeUInt16BE(value & 0xffff, index * 2));
+    return fontFixture({ outlineFormat: 1, components });
+  };
+  const scaled = font(0x08a2, 0x926a); // (-110, 106)
+  const unscaled = font(0x10a2, 0x926a);
+  const resolved = font(0x10a2, 0xb26d); // (-78, 109)
+  const scaledFont = readOpenTypeFont(scaled);
+  const resolvedFont = readOpenTypeFont(resolved);
+  const sample = (source, size) => {
+    const glyph = atlas.glyph(source, "B", size);
+    assert.ok(glyph);
+    return [glyph.width, glyph.height, Buffer.from(glyph.alpha)];
+  };
+  for (const size of [12, 25, 71, 100, 143]) {
+    assert.deepEqual(scaledFont.glyphContours("B", size), resolvedFont.glyphContours("B", size));
+    assert.deepEqual(sample(scaled, size), sample(resolved, size));
+  }
+  assert.notDeepEqual(sample(scaled, 100), sample(unscaled, 100));
+});
+
+test("TrueType USE_MY_METRICS shares the native advance and origin of the last designated component", () => {
+  const font = (records, nestedMetric) => {
+    const components = Buffer.alloc(records.length * 8);
+    records.forEach(([glyph, inherits], index) => {
+      components.writeUInt16BE(3 | (inherits ? 0x0200 : 0) | (index < records.length - 1 ? 0x0020 : 0), index * 8);
+      components.writeUInt16BE(glyph, index * 8 + 2);
+    });
+    const bytes = Buffer.from(fontFixture({ outlineFormat: 1, components }));
+    const hmtx = bytes.readUInt32BE(12 + 3 * 16 + 8);
+    bytes.writeInt16BE(0, hmtx + 6);
+    bytes.writeInt16BE(0, hmtx + 12);
+    if (nestedMetric !== undefined) {
+      const glyph = bytes.readUInt32BE(12 + 5 * 16 + 8);
+      bytes.writeInt16BE(-1, glyph);
+      bytes.writeUInt16BE(0x0203, glyph + 10);
+      bytes.writeUInt16BE(nestedMetric, glyph + 12);
+      bytes.writeUInt32BE(0, glyph + 14);
+    }
+    return readOpenTypeFont(bytes.buffer);
+  };
+  const stored = font([[1, false]]);
+  const delegated = font([[1, true]]);
+  const last = font([[1, true], [0, true]]);
+  const ordinary = font([[1, true], [0, false]]);
+  const nested = font([[1, true]], 0);
+  for (const [size, width] of [[12, 5.75], [25, 11.96875], [71, 34.015625], [100, 47.90625], [143, 68.5]]) {
+    assert.equal(stored.advance(66, size, false), size / 2);
+    assert.equal(delegated.advance(66, size, false), width);
+    assert.equal(last.advance(66, size, false), 0);
+    assert.equal(nested.advance(66, size, false), 0);
+    assert.equal(ordinary.advance(66, size, false), width);
+    assert.deepEqual(delegated.glyphSubpixels("B", size), delegated.glyphSubpixels("A", size));
+    assert.deepEqual(delegated.glyphPoints("B"), stored.glyphPoints("B"));
+  }
+  assert.equal(Math.min(...stored.glyphSubpixels("B", 100).filter((_, i) => i % 2 === 0)), 205);
+  assert.equal(Math.min(...last.glyphSubpixels("B", 100).filter((_, i) => i % 2 === 0)), -173);
 });
 
 test("TrueType collection metrics use face zero and collection-relative table offsets", () => {

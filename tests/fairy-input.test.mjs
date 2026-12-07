@@ -97,7 +97,7 @@ test("input restriction alternatives preserve native leftmost and authored branc
     ["[0-9]{2}-[0-9]{2}", "x12-34y", "12-34"],
   ];
   for (const [pattern, value, expected] of fixtures) assert.equal(inputRestriction(pattern)?.(value), expected, pattern);
-  for (const pattern of ["(a|b)+$", "(a+|b+)$", "a+$|b", "([a-z]|b)(a|b)", "(?=a)|b", "a|[b", "a|b{4,2}",
+  for (const pattern of ["(a|b)+$", "(a+|b+)$", "a+$|b", "(?=a)|b", "a|[b", "a|b{4,2}",
     "a{129}b", "a{129}|b", "a{129,}|b"]) {
     assert.equal(inputRestriction(pattern), undefined, pattern);
   }
@@ -115,6 +115,53 @@ test(".NET absolute restriction anchors distinguish a final LF from the end of i
   assert.equal(inputRestriction("[0-9]+\\Z")("x123\n"), "123\n");
   assert.equal(inputRestriction("\\A[A-Z]{2}[0-9]{4}\\z")("AB1234"), "AB1234");
   assert.equal(inputRestriction("\\\\A[0-9]\\\\z")("x\\A1\\zy"), "\\A1\\z");
+  const suffix = inputRestriction("[0-9]+\\z");
+  assert.equal(inputRestriction("[0-9]+\\z"), suffix);
+  assert.equal(suffix("prefix:789"), "789");
+  assert.equal(suffix("42"), "42");
+});
+
+test("input restrictions combine fixed and bounded variable repeats", () => {
+  const fixtures = [
+    ["^[A-Z]{2}[0-9]+$", "AB123\n", "AB123\n"],
+    ["^ITEM-[0-9]+-[A-Z]{2}$", "ITEM-325-TR", "ITEM-325-TR"],
+    ["^ITEM-[0-9]+-[A-Z]{2}$", "ITEM-325-TR?", ""],
+    ["ID-[0-9]{1,4}-[A-Z]", "X ID-25-T\tID-12345-T ID-9-Y", "ID-25-T\tID-9-Y"],
+    ["^A\\d+?B$", "A234B", "A234B"],
+    ["^A\\d?B$", "AB", "AB"],
+    ["^(?:ID-[0-9]+|REF-[A-F0-9]+)$", "REF-1F", "REF-1F"],
+    ["^[A-Z]{2}\\d{0,4}?[a-z]?$", "AB123x", "AB123x"],
+    ["\\A[^0-9]+-\\d{1,16}\\Z", "text-23\n", "text-23\n"],
+  ];
+  for (const [pattern, value, expected] of fixtures) assert.equal(inputRestriction(pattern)?.(value), expected, pattern);
+  for (const pattern of ["a+b", "^a+b+$", "^a+a{129}b$", "^a{1,129}b{1,129}$", "^[0-9]{5,2}A$", "^a{1,2147483648}b$"]) {
+    assert.equal(inputRestriction(pattern), undefined, pattern);
+  }
+});
+
+test("input restrictions keep authored group alternatives when followed by another atom", () => {
+  const cases = [
+    ["^(AB|CD)[0-9]+$", "AB123\n", "AB123\n"],
+    ["^(AB|CD)[0-9]+$", "AD123", ""],
+    ["\\A(?:ID|REF)-(?:[A-F]|[0-9]){2,4}\\z", "REF-A0EF", "REF-A0EF"],
+    ["([a-z]|b)(a|b)", "xa!yb", "xayb"],
+    ["(?:a|ab)c", "abcac", "abcac"],
+    ["(?:a|ab)c?", "abac", "aac"],
+    ["^(?:[a-z-[aeiou]]|[0-9]){2}(\\))?$", "b3)", "b3)"],
+    ["(?:ab)+", "xyababzab", "ababab"],
+    ["^(ab)+(xy)?$", "ababxy", "ababxy"],
+    ["(ab){2}$", "zabab\n", "abab\n"],
+    ["(ab)+$", "abxabab\n", "abab\n"],
+    ["(ab){2,3}\\z", "xabababab", "ababab"],
+    ["(?:^ab)+$", "abab", ""],
+    ["(?:\\nA){2,}\\Z", "z\nA\nA\n", "\nA\nA\n"],
+    ["(\\()?(\\))", "A()B)C", "())"],
+    ["(A(?:B|C))(D|E)", "xABD,ACEy", "ABDACE"],
+  ];
+  for (const [pattern, value, expected] of cases) assert.equal(inputRestriction(pattern)?.(value), expected, pattern);
+  for (const pattern of ["^(a+)+$", "^([a-z]|a){128}b$", "(a|aa)(a|aa){7}b", "(?<X>a)b\\k<X>", "^(a|b(cd)$"]) {
+    assert.equal(inputRestriction(pattern), undefined, pattern);
+  }
 });
 
 test("input edits retain the selected range and reject boundaries inside surrogate pairs", () => {
@@ -190,7 +237,7 @@ function* descendants(node) {
   }
 }
 
-async function inputFixture(extra = "", following = false, { text = "Start", diagnostics = [], label, nested = false } = {}) {
+async function inputFixture(extra = "", following = false, { text = "Start", diagnostics = [], label, nested = false, timeline = "" } = {}) {
   const actions = [];
   const ownerDocument = {
     createElement(tag) {
@@ -218,7 +265,7 @@ async function inputFixture(extra = "", following = false, { text = "Start", dia
   };
   const mount = Object.assign(element("div"), { ownerDocument });
   const input = `<text id="entry" size="100,80" name="${label === undefined ? "Message" : "title"}" input="true" autoSize="none" text="${text}" ${extra}/>`;
-  const body = (inner, type = "") => parseXml(`<component size="120,100" ${type}><displayList>${inner}</displayList></component>`);
+  const body = (inner, type = "", transitions = "") => parseXml(`<component size="120,100" ${type}><displayList>${inner}</displayList>${transitions}</component>`);
   const linked = (id, name, payload = "") => `<component id="${name}" name="${name}" src="${id}" size="110,90">${payload}</component>`;
   const models = new Map();
   const resources = [];
@@ -232,12 +279,12 @@ async function inputFixture(extra = "", following = false, { text = "Start", dia
     if (nested) register("wrapper", body(linked("field", "title"), 'extention="Label"'));
   }
   const component = { path: "assets/Test/Input.xml", root: body(label === undefined ? input :
-    linked(nested ? "wrapper" : "field", "Form", `<Label ${label}/>`)) };
+    linked(nested ? "wrapper" : "field", "Form", `<Label ${label}/>`), "", timeline) };
   if (label !== undefined) register("Input", component.root);
   const playSession = Symbol();
-  async function draw(interactions) {
+  async function draw(interactions, playTime) {
     const rendered = await renderPreview({ mount, component, loadComponent: path => models.get(path), catalog: { resources }, options: {
-      playSession, interactions, onInteraction: (action) => actions.push(action),
+      playSession, interactions, playTime, onInteraction: (action) => actions.push(action),
       ...(following && { onSharedInput: (key, value, edit) => actions.push({ key, value, ...(edit && { edit }) }) }),
     } });
     assert.equal(rendered.committed, true);
@@ -247,10 +294,34 @@ async function inputFixture(extra = "", following = false, { text = "Start", dia
     const glyphs = () => [...descendants(mount)].filter(({ tag, textContent }) => tag === "tspan" && textContent)
       .map(({ textContent }) => textContent);
     const key = control.getAttribute("data-fairy-play-key");
-    return { actions, control, glyphs, key, mount, redraw: (value) => draw(new Map([[key, value]])) };
+    return { actions, control, glyphs, key, mount, redraw: (value, at) => draw(new Map([[key, value]]), at) };
   }
-  return draw();
+  return draw(undefined, timeline ? 0 : undefined);
 }
+
+test("Play Text transition frames replace typed input once per keyframe, including nested Label titles", async () => {
+  for (const label of [undefined, ""]) {
+    const target = label === undefined ? "entry" : "Form";
+    const timeline = `<transition name="setText" frameRate="10" autoPlay="true" autoPlayRepeat="2">
+      <item type="Text" target="${target}" time="10" value="Start"/>
+      <item type="Text" target="${target}" time="20" value="Start"/>
+    </transition>`;
+    const initial = await inputFixture('singleLine="true"', false, { label, nested: true, timeline });
+    const { key, actions, redraw } = initial;
+    assert.equal((await redraw("Typed before frame", .5)).control.value, "Typed before frame");
+    assert.equal((await redraw("Typed before frame", 1)).control.value, "Start");
+    assert.deepEqual(actions.splice(0), [{ key, value: null, refresh: false }]);
+    assert.equal((await redraw("Typed after frame", 1.5)).control.value, "Typed after frame");
+    assert.equal((await redraw("Typed after frame", 2)).control.value, "Start");
+    assert.deepEqual(actions.splice(0), [{ key, value: null, refresh: false }]);
+    assert.equal((await redraw("Typed between passes", 2.25)).control.value, "Typed between passes");
+    assert.equal((await redraw("Typed between passes", 3)).control.value, "Start");
+    assert.deepEqual(actions.splice(0), [{ key, value: null, refresh: false }]);
+    assert.equal((await redraw(undefined, 4)).control.value, "Start");
+    assert.equal((await redraw("Typed after end", 4.25)).control.value, "Typed after end");
+    assert.deepEqual(actions, []);
+  }
+});
 
 function typeAt(control, start, end, text, inputType = "insertText") {
   const event = { inputType, data: text, isComposing: false };
@@ -324,6 +395,16 @@ test("Label instance input settings apply to the named title and follow native i
   assert.equal(control.inputMode, "tel");
   typeAt(control, 0, 2, "XYZ");
   assert.equal(control.value, "XY");
+});
+
+test("direct inputs and nested Label titles keep Unity's keyboard hints for published values", async () => {
+  for (const [keyboardType, mode] of [[3, "url"], [4, "numeric"], [5, "tel"], [6, "text"], [7, "email"], [10, "search"], [11, "decimal"], [99, undefined]]) {
+    const attribute = 'keyboardType="' + keyboardType + '"';
+    const direct = await inputFixture(attribute);
+    const inherited = await inputFixture('keyboardType="5"', false, { label: attribute, nested: true });
+    assert.equal(direct.control.inputMode, mode);
+    assert.equal(inherited.control.inputMode, mode);
+  }
 });
 
 test("followed Play input keeps composition and restored focus local until it publishes a new value", async () => {
@@ -457,6 +538,23 @@ test("a grouped restriction with two code formats filters the same pasted edit i
   for (const { edit } of guest.actions) assert.equal(setPreviewInputValue(host.control, edit), true);
   assert.equal(host.control.value, guest.control.value);
   assert.equal(guest.control.selectionStart, 7);
+});
+
+test("a nested Label's code restriction keeps the same filtered replacement for host and guest", async () => {
+  const source = { text: "X______Y", nested: true, label: 'restrict="\\A(?:ID|REF)-[A-F0-9]+\\z"' };
+  const host = await inputFixture('singleLine="true"', false, source);
+  const guest = await inputFixture('singleLine="true"', true, source);
+  assert.equal(host.control.readOnly, false);
+  assert.equal(guest.control.readOnly, false);
+  typeAt(guest.control, 1, 1, "id-25", "insertFromPaste");
+  assert.deepEqual(guest.actions, []);
+  typeAt(guest.control, 1, 7, "REF-12AF", "insertFromPaste");
+  const [{ key, edit, value }] = guest.actions;
+  assert.equal(key, host.key);
+  assert.equal(value, "XREF-12AFY");
+  assert.equal(setPreviewInputValue(host.control, edit), true);
+  assert.equal(host.control.value, value);
+  assert.equal(guest.control.selectionStart, 9);
 });
 
 test("a subtracted class remains writable and filters the same replacement on both sides of Play", async () => {

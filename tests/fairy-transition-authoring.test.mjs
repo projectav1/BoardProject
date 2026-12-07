@@ -241,6 +241,24 @@ test("XY Inspector derives both ratios from the owning component and retains the
   assert.equal(sampleTransition({ xy: "6,8" }, [item], 1, undefined, { ownerSize: [500, 400] }).xy, "300,260");
 });
 
+test("transition samples reuse authored values while projecting the current bounds and accepting edited keyframes", () => {
+  const item = { type: "XY", tween: true, start: 0, length: 2, ease: "Linear",
+    startValue: "10,-,.25,.8", endValue: "30,-,.75,.9" };
+  const items = [item];
+  const attrs = { xy: "6,8" };
+  assert.equal(sampleTransition({ ...attrs }, items, 1, undefined, { ownerSize: [400, 200] }).xy, "200,8");
+  assert.equal(sampleTransition({ ...attrs }, items, 1, undefined, { ownerSize: [700, 400] }).xy, "350,8");
+  assert.equal(sampleTransition({ ...attrs }, items, 1, undefined, { ownerTarget: true }).xy, "26,8");
+
+  item.ease = "Quad.In";
+  item.endValue = "20,-,.5,.9";
+  assert.equal(sampleTransition({ ...attrs }, items, 1, undefined, { ownerSize: [400, 200] }).xy, "125,8");
+  item.endValue = [30, "-", .75, .9];
+  assert.equal(sampleTransition({ ...attrs }, items, 1, undefined, { ownerSize: [400, 200] }).xy, "150,8");
+  item.endValue[2] = 1;
+  assert.equal(sampleTransition({ ...attrs }, items, 1, undefined, { ownerSize: [400, 200] }).xy, "175,8");
+});
+
 test("Size Inspector writes independent width and height without changing an inactive axis in playback", () => {
   const f = axisInspector("Size", { value: "-,42" });
   assert.equal(f.show("value").input(0).disabled, true);

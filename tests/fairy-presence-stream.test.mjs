@@ -8,7 +8,39 @@ import { runInNewContext } from 'node:vm';
 import { createGunzip } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from '../server.mjs';
-import { patchLiveScene } from '../widgets/studio/fairy-live-scene.mjs';
+import { liveSceneField, patchLiveScene } from '../widgets/studio/fairy-live-scene.mjs';
+
+test('live watch encoding is shared only by viewers needing the same frame', () => {
+  const source = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  const encoders = source.slice(source.indexOf('  function livePeerDescriptor('), source.indexOf('  function streamPresence('));
+  let writes = 0;
+  const encode = runInNewContext('const encodedLiveWatchFrames = new WeakMap();\n' + encoders + '\nencodedLiveWatchFrame', {
+    JSON: { stringify(value) { writes++; return JSON.stringify(value); } }, liveSceneField,
+  });
+  const root = { tag: 'component', key: '0', attrs: { text: 'Düzenleme "1"\nİkinci satır' }, children: [] };
+  const scene = { root, selection: [], editing: true, options: {} };
+  const edits = [['0', 'text', root.attrs.text]];
+  const entry = { liveId: 'host', local: '1234', color: '#123456', path: 'assets/Test/tab.xml', revision: 8,
+    live: { version: 4, sceneVersion: 3, sceneBase: 1, dirty: true, scene, fieldVersions: { root: 3 }, rootDelta: { base: 2, edits } } };
+  const watching = { version: 0, delta: true };
+  const full = encode(entry, watching, 'Local session ');
+  assert.equal(encode(entry, { ...watching, rootAttrs: true }, 'Local session '), full);
+  assert.equal(writes, 1);
+  assert.deepEqual(JSON.parse(full.json).scene, scene);
+
+  const delta = { version: 2, sceneVersion: 2, delta: true };
+  const compact = encode(entry, { ...delta, rootAttrs: true }, 'Local session ');
+  assert.deepEqual(JSON.parse(compact.json).delta, { base: 2, changes: { rootAttrs: edits } });
+  assert.equal(encode(entry, { ...delta, rootAttrs: true }, 'Local session '), compact);
+  assert.equal(writes, 2);
+  assert.deepEqual(JSON.parse(encode(entry, delta, 'Local session ').json).delta, { base: 2, changes: { root } });
+  assert.deepEqual(JSON.parse(encode(entry, { ...delta, version: 1, sceneVersion: 1, rootAttrs: true }, 'Local session ').json).delta,
+    { base: 1, changes: { root } });
+  const locale = encode(entry, watching, 'Yerel oturum ');
+  assert.equal(JSON.parse(locale.json).name, 'Yerel oturum 1234');
+  assert.equal(JSON.parse(encode({ ...entry, color: '#654321' }, watching, 'Yerel oturum ').json).color, '#654321');
+  assert.equal(encode(entry, { ...watching, version: 4 }, 'Local session '), undefined);
+});
 
 test('scene byte accounting caches unchanged panels and preserves exact UTF-8 sizes', () => {
   const source = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
@@ -18,12 +50,15 @@ test('scene byte accounting caches unchanged panels and preserves exact UTF-8 si
     Buffer, JSON: { stringify(value) { serialized.push(value); return JSON.stringify(value); } },
   });
   const root = { tag: 'component', key: '0', attrs: {}, children: [] };
+  const templateDrafts = [['assets/Test/child.xml', 'a'.repeat(64), root]];
   for (const text of ['x', 'ş界😀', '"\\\n']) {
     const panels = { library: text.repeat(20000) };
-    const scene = { root, panels, options: {}, selection: [], editing: true };
+    let scene = { root, panels, options: { templateDrafts }, selection: [], editing: true };
+    assert.equal(size(scene), Buffer.byteLength(JSON.stringify(scene)));
     for (const selection of [[], ['0'], []]) {
-      const next = { ...scene, selection };
-      assert.equal(size(next), Buffer.byteLength(JSON.stringify(next)));
+      const next = { ...scene, selection, options: { ...scene.options, observation: { frames: [] } } };
+      assert.equal(size(next, scene), Buffer.byteLength(JSON.stringify(next)));
+      scene = next;
     }
     assert.equal(serialized.filter(value => value === panels.library).length, 1);
     const replacement = { ...panels, inspector: 'ö' };
@@ -40,6 +75,31 @@ test('scene byte accounting caches unchanged panels and preserves exact UTF-8 si
     }
   }
   assert.equal(serialized.filter(value => value === root).length, 1);
+  assert.equal(serialized.filter(value => Array.isArray(value) && value.length === 2 && value[0] === templateDrafts[0][0]).length, 1);
+});
+
+test('root and template attribute deltas count shared XML subtrees only once', () => {
+  const source = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('const liveObjectLengths ='), source.indexOf('function validLiveDraft('));
+  let retainedWrites = 0;
+  const label = { tag: 'text', key: '0:1', attrs: { text: 'ş界😀"\\\n'.repeat(4000) }, children: [] };
+  const size = runInNewContext(code + '\nliveSceneBytes', {
+    Buffer, JSON: { stringify(value) {
+      if (value === label || value?.children?.includes(label) || value?.[2]?.children?.includes(label)) retainedWrites++;
+      return JSON.stringify(value);
+    } },
+  });
+  const changing = { tag: 'text', key: '0:0', attrs: { text: 'before' }, children: [] };
+  const root = { tag: 'component', key: '0', attrs: {}, children: [changing, label] };
+  let scene = { root, options: { templateDrafts: [['assets/Test/ş界.xml', 'b'.repeat(64), root]] }, selection: [], editing: true };
+  assert.equal(size(scene), Buffer.byteLength(JSON.stringify(scene)));
+  for (const text of ['after', 'ş界😀"\\\n', null]) {
+    const edits = [['0:0', 'text', text]];
+    const next = patchLiveScene(scene, { rootAttrs: edits, templateAttrs: [[0, edits]] });
+    assert.equal(size(next, scene), Buffer.byteLength(JSON.stringify(next)));
+    scene = next;
+  }
+  assert.equal(retainedWrites, 1);
 });
 
 test('panel scroll deltas reuse unchanged HTML byte lengths and count changed UTF-8 fields exactly', () => {
@@ -70,10 +130,40 @@ test('panel scroll deltas reuse unchanged HTML byte lengths and count changed UT
   assert.equal(htmlWrites, 3);
 });
 
-async function fixture(t, { revocable = false } = {}) {
+test('motion delta byte accounting reuses retained observation fields and counts additions and removals', () => {
+  const source = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('const liveObjectLengths ='), source.indexOf('function validLiveDraft('));
+  const buttons = Array.from({ length: 200 }, (_, index) => [`root/button${index}`, 'up']);
+  let buttonWrites = 0;
+  const size = runInNewContext(code + '\nliveSceneBytes', {
+    Buffer, JSON: { stringify(value) {
+      if (value === buttons || value?.buttons === buttons) buttonWrites++;
+      return JSON.stringify(value);
+    } },
+  });
+  const bytes = value => Buffer.byteLength(JSON.stringify(value));
+  let scene = { root: { tag: 'component', key: '0', attrs: {}, children: [] }, editing: false, selection: [],
+    options: { playing: true, observation: { buttons } } };
+  assert.equal(size(scene), bytes(scene));
+  for (const observationDelta of [
+    { scroll: [['root:component', [0, 10]]], frames: [['root', [{ name: 'ölçek😀"\\\n', time: 1 }]]] },
+    { scroll: [['root:component', [0, 20]]], frames: null },
+    { buttons: null },
+    { buttons },
+  ]) {
+    const next = patchLiveScene(scene, { observationDelta });
+    assert.equal(size(next, scene), bytes(next));
+    scene = next;
+  }
+  assert.equal(buttonWrites, 2);
+});
+
+async function fixture(t, { revocable = false, revision = 1 } = {}) {
   const id = randomUUID();
+  const branch = randomUUID();
   const path = 'assets/Test/main.xml';
-  const store = { workspace: () => ({ id, revision: 1 }), file: () => ({ path }), close() {} };
+  const store = { workspace: workspaceId => ({ id: workspaceId, branchRootId: id, revision }),
+    file: (_id, path) => ({ path }), close() {} };
   let revoked = false;
   const server = createServer({ store, ...(revocable && { authorize(request) {
     const name = request.headers['x-atolye-user'];
@@ -86,10 +176,14 @@ async function fixture(t, { revocable = false } = {}) {
   const headers = name => ({ 'X-Atolye-User': name, 'X-Atolye-Role': name.startsWith('presenter') ? 'editor' : 'viewer' });
   const sessions = { presenter: randomUUID(), viewer: randomUUID() };
   const sequence = { presenter: 0, viewer: 0 };
-  async function post(name, extra, status = 200) {
+  async function post(name, extra, status = 200, component = path, room = id, atRevision = 1) {
     sessions[name] ??= randomUUID();
     sequence[name] ??= 0;
-    const response = await fetch(url, { method: 'POST', headers: { ...headers(name), 'Content-Type': 'application/json' },
+    const endpoint = new URL(url.replace(id, room));
+    if (component === null) endpoint.searchParams.delete('path');
+    else endpoint.searchParams.set('path', component);
+    endpoint.searchParams.set('rev', atRevision);
+    const response = await fetch(endpoint, { method: 'POST', headers: { ...headers(name), 'Content-Type': 'application/json' },
       body: JSON.stringify({ session: sessions[name], sequence: ++sequence[name], point: null, interactionAck: 0, ...extra }) });
     assert.equal(response.status, status);
     return response.json();
@@ -104,9 +198,116 @@ async function fixture(t, { revocable = false } = {}) {
   const [peer] = (await post('viewer')).livePeers;
   await post('viewer', { watch: { id: peer.id, version: 0 } });
   const streamUrl = url + '&' + new URLSearchParams({ session: sessions.viewer, watch: peer.id, version: '0' });
-  return { streamUrl, headers: headers('viewer'), scene, peer, post, revoke() { revoked = true; },
+  return { streamUrl, headers: headers('viewer'), scene, peer, post, branch, revoke() { revoked = true; },
+    streamFor(name, capabilities = {}) {
+      return openStream(url + '&' + new URLSearchParams({ session: sessions[name], watch: peer.id, version: '0', ...capabilities }), headers(name));
+    },
+    branchStream(watch, component) {
+      const endpoint = new URL(url.replace(id, branch));
+      if (component === null) endpoint.searchParams.delete('path');
+      else endpoint.searchParams.set('path', component);
+      return endpoint.href + '&' + new URLSearchParams({ session: sessions.viewer, watch, version: '0' });
+    },
     presenterStreamUrl: url + '&' + new URLSearchParams({ session: sessions.presenter }), presenterHeaders: headers('presenter') };
 }
+
+test('a follower cursor uses the viewed canvas across local tabs and is dropped when the presenter changes tabs', async t => {
+  const f = await fixture(t);
+  const watch = { id: f.peer.id, version: 1 };
+  const local = 'assets/Test/Guest.xml';
+  const action = { watch, area: 'canvas', point: [.27, .61], watchedCanvas: [f.peer.path, f.peer.revision] };
+  const confirmation = await f.post('viewer', action, 200, local);
+  assert.equal(confirmation.presenceFollowedCursors, true);
+
+  const presenter = (await f.post('presenter')).peers.find(({ name }) => name === 'viewer');
+  assert.deepEqual(presenter.point, action.point);
+  assert.equal(presenter.canvasId, f.peer.id);
+  assert.equal(presenter.followedOnly, false);
+  const audience = (await f.post('audience', { watch }, 200, local)).peers.find(({ name }) => name === 'viewer');
+  assert.deepEqual(audience.point, action.point);
+  assert.equal(audience.canvasId, f.peer.id);
+  assert.equal(audience.followedOnly, true);
+  const ownCanvas = (await f.post('independent')).peers;
+  assert.ok(ownCanvas.every(({ name }) => name !== 'viewer'));
+
+  const next = 'assets/Test/Next.xml';
+  const switched = await f.post('presenter', { live: { version: 2, dirty: false, gesture: null, scene: f.scene } }, 200, next);
+  assert.ok(switched.peers.every(({ name }) => name !== 'viewer'));
+  assert.ok((await f.post('audience', { watch }, 200, local)).peers.every(({ name }) => name !== 'viewer'));
+  await f.post('viewer', { ...action, watchedCanvas: [next, f.peer.revision] }, 200, local);
+  assert.deepEqual((await f.post('presenter', {}, 200, next)).peers.find(({ name }) => name === 'viewer').point, action.point);
+});
+
+test('popup targets and dismissal relay to the current menu owner across local tabs', async t => {
+  const f = await fixture(t);
+  const watch = { id: f.peer.id, version: 1 };
+  const target = { key: 'popup:edit-presenter-1:2', point: [.4, .5] };
+  const watchedCanvas = [f.peer.path, f.peer.revision];
+  const close = { kind: 'close', key: 'edit-presenter-1', path: f.peer.path, revision: f.peer.revision };
+  const local = 'assets/Test/Guest.xml';
+  const cursor = { watch, area: 'inspector', point: target.point, target, watchedCanvas };
+  const result = await f.post('viewer', { ...cursor, interaction: close }, 200, local);
+  assert.equal(result.presencePopupCursors, true);
+  const presenter = await f.post('presenter');
+  assert.deepEqual(presenter.peers.find(({ name }) => name === 'viewer').target, target);
+  assert.ok(presenter.interactions.some(({ kind, key }) => kind === close.kind && key === close.key));
+  assert.deepEqual((await f.post('audience', { watch }, 200, local)).peers.find(({ name }) => name === 'viewer').target, target);
+  assert.ok((await f.post('independent')).peers.every(({ name }) => name !== 'viewer'));
+  await f.post('viewer', { ...cursor, target: { ...target, key: 'popup:unbound:2' } }, 400, local);
+});
+
+test('mirrored panel cursors reach the presenter and audience only while they share the same canvas', async t => {
+  const f = await fixture(t);
+  const watch = { id: f.peer.id, version: 1 };
+  const local = 'assets/Test/Guest.xml';
+  const target = { key: 'view-presenter-1', point: [.33, .75] };
+  const point = [.45, .25];
+  const watchedCanvas = [f.peer.path, f.peer.revision];
+  const cursor = { watch, area: 'hierarchy', point, target, watchedCanvas };
+  const viewerCursor = ({ peers }) => peers.find(({ name }) => name === 'viewer');
+  const confirmation = await f.post('viewer', cursor, 200, local);
+  assert.equal(confirmation.presenceFollowedPanelCursors, true);
+
+  const presenter = viewerCursor(await f.post('presenter'));
+  assert.deepEqual(presenter.target, target);
+  assert.equal(presenter.followedOnly, false);
+  const audience = viewerCursor(await f.post('audience', { watch }, 200, local));
+  assert.deepEqual(audience.target, target);
+  assert.equal(audience.canvasId, watch.id);
+  assert.equal(audience.followedOnly, true);
+  assert.equal(viewerCursor(await f.post('independent')), undefined);
+
+  await f.post('viewer', { ...cursor, target: undefined, area: 'inspector' }, 200, local);
+  assert.deepEqual(viewerCursor(await f.post('presenter')).point, point);
+  const next = 'assets/Test/Next.xml';
+  const switched = await f.post('presenter', { live: { version: 2, dirty: false, gesture: null, scene: f.scene } }, 200, next);
+  assert.equal(viewerCursor(switched), undefined);
+  assert.equal(viewerCursor(await f.post('audience', { watch }, 200, local)), undefined);
+});
+
+test('popup scroll streams as a single panel field and rejects anchors without a menu', async t => {
+  const f = await fixture(t);
+  const popup = 'edit-scroll-1';
+  const watch = { id: f.peer.id, version: 2, sceneVersion: 2, delta: true };
+  await f.post('presenter', { live: { version: 2, dirty: false, gesture: null,
+    scene: { ...f.scene, panels: { popup, popupScroll: [0, 0] } } } });
+  await f.post('presenter', { live: { version: 3, dirty: false, gesture: null, delta: { base: 2, changes: { popupScroll: [5, .3] } } } });
+  const result = await f.post('viewer', { watch });
+  assert.equal(result.presencePopupScroll, true);
+  assert.deepEqual(result.liveView.delta.changes, { popupScroll: [5, .3] });
+
+  const command = { kind: 'popup-scroll', key: popup, path: f.peer.path, revision: f.peer.revision, value: [8, .2] };
+  await f.post('viewer', { watch, interaction: command });
+  await f.post('viewer', { watch, interaction: { ...command, value: [9, .4] } });
+  const delivered = (await f.post('presenter')).interactions.filter(({ kind }) => kind === 'popup-scroll');
+  assert.deepEqual(delivered.map(({ value }) => value), [[9, .4]]);
+  await f.post('viewer', { watch, interaction: { ...command, value: [8, 1] } }, 400);
+  await f.post('presenter', { live: { version: 4, dirty: false, gesture: null, scene: { ...f.scene, panels: { popupScroll: [0, 0] } } } }, 400);
+  await f.post('presenter', { live: { version: 4, dirty: false, gesture: null,
+    delta: { base: 3, changes: { popup: null, popupScroll: null } } } });
+  const closed = await f.post('viewer', { watch: { ...watch, version: 3, sceneVersion: 3 } });
+  assert.deepEqual(closed.liveView.delta.changes, { popup: null, popupScroll: null });
+});
 
 async function openStream(url, headers) {
   return new Promise((resolve, reject) => {
@@ -138,6 +339,34 @@ async function openStream(url, headers) {
     req.end();
   });
 }
+
+test('followers with different delta support receive the same committed tab and their own patch format', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  await f.post('viewer-compact', { watch: { id: f.peer.id, version: 0 } });
+  const old = await f.streamFor('viewer');
+  t.after(() => old.close());
+  const compact = await f.streamFor('viewer-compact', { rootAttrs: '1' });
+  t.after(() => compact.close());
+  const first = await Promise.all([old.next(), compact.next()]);
+  assert.deepEqual(first.map(({ liveView }) => liveView.scene), [f.scene, f.scene]);
+
+  const edits = [['0', 'size', '2000,1100']];
+  const revised = patchLiveScene(f.scene, { rootAttrs: edits });
+  await f.post('presenter', { live: { version: 2, dirty: true, gesture: null, delta: { base: 1, changes: { rootAttrs: edits } } } });
+  const [legacyFrame, compactFrame] = await Promise.all([old.next(), compact.next()]);
+  assert.deepEqual(legacyFrame.liveView.delta, { base: 1, changes: { root: revised.root } });
+  assert.deepEqual(compactFrame.liveView.delta, { base: 1, changes: { rootAttrs: edits } });
+
+  const next = { ...revised, panels: { tabs: '<div>Yeni sekme · "A"</div>' } };
+  const path = 'assets/Test/next.xml';
+  await f.post('presenter', { live: { version: 3, dirty: true, gesture: null, scene: next } }, 200, path);
+  const switched = await Promise.all([old.next(), compact.next()]);
+  for (const { liveView } of switched) {
+    assert.equal(liveView.path, path);
+    assert.equal(liveView.sceneVersion, 3);
+    assert.deepEqual(liveView.scene, next);
+  }
+});
 
 test('scene-only bursts leave streamed and unrelated room reads pending, with immediate stream-close fallback', { timeout: 5000 }, async t => {
   const f = await fixture(t), stream = await openStream(f.streamUrl, f.headers);
@@ -293,6 +522,203 @@ test('root attribute deltas reach negotiated watchers and retain safe roots acro
   assert.deepEqual((await watch(4, true)).liveView.delta.changes, { root: structural });
 });
 
+test('the presence API retains the accepted scene at exact UTF-8 limits and rejects later oversized XML deltas', async t => {
+  const f = await fixture(t);
+  const root = structuredClone(f.scene.root);
+  for (let index = 0; index < 127; index++) root.attrs['field' + index] = '';
+  const templateRoot = { tag: 'component', key: '0', attrs: { text: '' }, children: [] };
+  const scene = { ...f.scene, root, options: { templateDrafts: [['assets/Test/child.xml', 'c'.repeat(64), templateRoot]] } };
+  await f.post('presenter', { live: { version: 2, dirty: true, gesture: null, scene } });
+  const publish = (version, changes, status = 200) => f.post('presenter', {
+    live: { version, dirty: true, gesture: null, delta: { base: version - 1, changes } },
+  }, status);
+  await publish(3, { rootAttrs: [['0', 'field127', 'new']] }, 400);
+
+  const bulk = { rootAttrs: Array.from({ length: 5 }, (_, index) => ['0:0:' + index, 'text', '界'.repeat(60000)]) };
+  await publish(3, bulk);
+  const grown = patchLiveScene(scene, bulk);
+  const capacity = 1024 * 1024 - Buffer.byteLength(JSON.stringify(grown));
+  const text = '界'.repeat(Math.floor(capacity / 3)) + 'x'.repeat(capacity % 3);
+  const template = value => ({ templateAttrs: [[0, [['0', 'text', value]]]] });
+  await publish(4, template(text));
+  await publish(5, template(text + 'x'), 400);
+  const watched = await f.post('viewer', { watch: { id: f.peer.id, version: 0 } });
+  assert.equal(watched.liveView.sceneVersion, 4);
+  assert.equal(Buffer.byteLength(JSON.stringify(watched.liveView.scene)), 1024 * 1024);
+  assert.equal(watched.liveView.scene.options.templateDrafts[0][2].attrs.text, text);
+});
+
+test('same-branch viewers receive fresh tabs and unsaved nested drafts without publishing a revision', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const path = 'assets/Test/branch-tab.xml';
+  const inBranch = (user, body) => f.post(user, body, 200, user === 'viewer' ? null : path, f.branch);
+  assert.deepEqual((await inBranch('viewer')).livePeers, []);
+  const tabs = '<div>Branch tab</div>';
+  const scene = { ...f.scene, panels: { tabs } };
+  await inBranch('presenter', { live: { version: 2, dirty: false, gesture: null, scene } });
+  const [presenter] = (await inBranch('viewer')).livePeers;
+  assert.equal(presenter.path, path);
+  assert.equal(presenter.followKey, f.peer.followKey);
+  assert.notEqual(presenter.id, f.peer.id);
+  await inBranch('viewer', { watch: { id: presenter.id, version: 0 } });
+  const stream = await openStream(f.branchStream(presenter.id, null) + '&templateAttrs=1&observationDelta=1', f.headers);
+  t.after(() => stream.close());
+  assert.equal(stream.response.statusCode, 200);
+  const initial = (await stream.next()).liveView;
+  assert.equal(initial.scene.panels.tabs, tabs);
+  assert.equal(initial.followKey, f.peer.followKey);
+
+  const template = { tag: 'component', key: '0', attrs: { size: '300,150' }, children: [] };
+  const changes = { tabs: '<div>Branch tab and another tab</div>',
+    options: { templateDrafts: [['assets/Test/branch-child.xml', 'a'.repeat(64), template]], observation: { scroll: [] } } };
+  await inBranch('presenter', { live: { version: 3, dirty: true, gesture: null, delta: { base: 2, changes } } });
+  const updated = (await stream.next()).liveView;
+  assert.equal(updated.revision, initial.revision);
+  assert.equal(updated.dirty, true);
+  assert.deepEqual(updated.delta, { base: 2, changes });
+
+  const attributeUpdate = { templateAttrs: [[0, [['0', 'size', '400,190']]]],
+    observationDelta: { scroll: [['root:list', [0, 20]]] } };
+  const publishAttrs = (version, changes, status = 200) => f.post('presenter', {
+    live: { version, dirty: true, gesture: null, delta: { base: version - 1, changes } },
+  }, status, path, f.branch);
+  const watch = (version, templateAttrs, observationDelta) => inBranch('viewer', {
+    watch: { id: presenter.id, version, sceneVersion: version, delta: true, templateAttrs, observationDelta },
+  });
+  await publishAttrs(4, { templateAttrs: [[3, [['0', 'size', '400,190']]]] }, 400);
+  assert.equal((await publishAttrs(4, attributeUpdate)).presenceTemplateAttrs, true);
+  const frame4 = (await stream.next()).liveView;
+  assert.deepEqual(frame4.delta, { base: 3, changes: attributeUpdate });
+  const scene3 = patchLiveScene(initial.scene, changes);
+  const scene4 = patchLiveScene(scene3, frame4.delta.changes);
+  assert.equal(scene4.options.templateDrafts[0][2].attrs.size, '400,190');
+  assert.deepEqual((await watch(3, true, true)).liveView.delta.changes, attributeUpdate);
+  assert.deepEqual((await watch(3, true)).liveView.delta.changes, { options: scene4.options });
+  assert.deepEqual((await watch(3, false, true)).liveView.delta.changes, { options: scene4.options });
+
+  const latest = { templateAttrs: [[0, [['0', 'size', '470,210']]]] };
+  await publishAttrs(5, latest);
+  assert.deepEqual((await stream.next()).liveView.delta, { base: 4, changes: latest });
+  const scene5 = patchLiveScene(scene4, latest);
+  assert.deepEqual((await watch(3, true, true)).liveView.delta.changes, { options: scene5.options });
+
+  const afterUndo = { options: { observation: scene5.options.observation } };
+  await publishAttrs(6, afterUndo);
+  const undoFrame = (await stream.next()).liveView;
+  assert.deepEqual(undoFrame.delta, { base: 5, changes: afterUndo });
+  assert.equal(patchLiveScene(scene5, undoFrame.delta.changes).options.templateDrafts, undefined);
+
+  const outside = await f.post('outside', { watch: { id: f.peer.id, version: 0 } });
+  assert.deepEqual(outside.liveView.scene, f.scene);
+  assert.equal(outside.livePeers.some(({ id }) => id === presenter.id), false);
+});
+
+test('a saved branch canvas switches revision with its committed scene and keeps the same follow target', async t => {
+  const f = await fixture(t, { revision: 2 });
+  const path = 'assets/Test/branch-main.xml';
+  const code = readFileSync(new URL('../widgets/studio/fairy-editor.mjs', import.meta.url), 'utf8');
+  const part = (start, end) => code.slice(code.indexOf(start), code.indexOf(end, code.indexOf(start)));
+  const owner = { path, revision: 1 };
+  const draft = { ...f.scene, options: {
+    templateDrafts: [['assets/Test/child.xml', 'a'.repeat(64), { tag: 'component', key: '0', attrs: { size: '480,270' }, children: [] }]],
+  } };
+  let readContext, published, version = 0;
+  const send = (body) => {
+    const { path, rev } = readContext();
+    return f.post('presenter', body, 200, path, f.branch, rev);
+  };
+  const state = {
+    workspace: { id: f.branch, revision: 1 }, current: owner, historicalRevision: null, youTrackProblem: null,
+    liveGesture: null, publishedCanvas: undefined, painted: owner, canvas: draft,
+    $: () => ({ hidden: false }), api() {}, queueLiveInteraction() {}, editable: () => true,
+    canvasLiveView: { followedCanvas: () => false }, apiPath: (_action, scope) => scope,
+    shareCanvas: () => state.current === state.painted ? [state.canvas, Boolean(state.canvas.options.templateDrafts)] : undefined,
+    installCanvasPresence({ context }) {
+      readContext = context;
+      return { publishLive: (scene, dirty) => { published = send({ live: { version: ++version, scene, dirty, gesture: null } }); } };
+    },
+  };
+  runInNewContext(part('const canvasPresence = installCanvasPresence({', 'const livePanels = installFairyLivePanels(') +
+    part('function publishLiveCanvas()', 'function readLiveMotion()'), state);
+  const view = body => f.post('viewer', body, 200, path, f.branch);
+  state.publishLiveCanvas();
+  await published;
+  const [presenter] = (await view()).livePeers;
+  const watch = () => view({ watch: { id: presenter.id, version: 0 } });
+  assert.deepEqual((await watch()).liveView.scene, draft);
+  const stream = await openStream(f.branchStream(presenter.id, path), f.headers);
+  t.after(() => stream.close());
+  assert.deepEqual((await stream.next()).liveView.scene, draft);
+
+  state.workspace = { ...state.workspace, revision: 2 };
+  state.current = { ...owner, revision: 2 };
+  await send({ point: [.5, .5] });
+  const pending = (await watch()).liveView;
+  assert.equal(pending.revision, 1);
+  assert.equal(pending.dirty, true);
+  assert.deepEqual(pending.scene, draft);
+
+  state.painted = state.current;
+  state.canvas = f.scene;
+  state.publishLiveCanvas();
+  await published;
+  const saved = (await watch()).liveView;
+  assert.equal(saved.id, presenter.id);
+  assert.equal(saved.revision, 2);
+  assert.equal(saved.dirty, false);
+  assert.deepEqual(saved.scene, f.scene);
+  const switched = (await stream.next()).liveView;
+  assert.equal(switched.id, presenter.id);
+  assert.equal(switched.revision, 2);
+  assert.deepEqual(switched.scene, f.scene);
+});
+
+test('motion streams omit unchanged component drafts and recover the full options for lagging viewers', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const watch = (version, observationDelta) => f.post('viewer', {
+    watch: { id: f.peer.id, version, sceneVersion: version, delta: true, observationDelta },
+  });
+  const publish = (version, changes, status = 200) => f.post('presenter', {
+    live: { version, dirty: true, gesture: null, delta: { base: version - 1, changes } },
+  }, status);
+  const options = { playing: true, templateDrafts: [['assets/Test/child.xml', 'a'.repeat(64), f.scene.root]],
+    observation: { frames: [['root', [{ name: 'slide', time: 0 }]]], positions: [['root', [['0:0:1', [10, 20]]]]] } };
+  assert.equal((await publish(2, { options })).presenceObservationDelta, true);
+  const stream = await openStream(f.streamUrl + '&observationDelta=1', f.headers);
+  t.after(() => stream.close());
+  const frame2 = (await stream.next()).liveView;
+  assert.deepEqual(frame2.scene.options, options);
+
+  const next = { observationDelta: { frames: [['root', [{ name: 'slide', time: 1 }]]], positions: null } };
+  await publish(3, next);
+  const frame3 = (await stream.next()).liveView;
+  assert.deepEqual(frame3.delta, { base: 2, changes: next });
+  const scene3 = patchLiveScene(frame2.scene, frame3.delta.changes);
+  const legacy = (await watch(2)).liveView.delta.changes;
+  assert.deepEqual(legacy, { options: scene3.options });
+  assert.deepEqual((await watch(2, true)).liveView.delta.changes, next);
+  const bytes = payload => Buffer.byteLength(JSON.stringify(payload));
+  assert.ok(bytes(next) < bytes(legacy) / 100);
+  t.diagnostic(`${bytes(legacy)} → ${bytes(next)} UTF-8 bytes for one motion update before compression`);
+
+  const selection = { selection: ['0:0:1'] };
+  await publish(4, selection);
+  assert.deepEqual((await stream.next()).liveView.delta, { base: 3, changes: selection });
+  assert.deepEqual((await watch(2, true)).liveView.delta.changes, { ...next, ...selection });
+  await publish(5, { observationDelta: { frames: [['root', [null]]] } }, 400);
+  await publish(5, { ...next, options }, 400);
+  const latest = { observationDelta: { frames: [['root', [{ name: 'slide', time: 2 }]]] } };
+  await publish(5, latest);
+  assert.deepEqual((await stream.next()).liveView.delta, { base: 4, changes: latest });
+  const scene5 = patchLiveScene(scene3, latest);
+  assert.deepEqual((await watch(3, true)).liveView.delta.changes, { ...latest, ...selection });
+  assert.deepEqual((await watch(2, true)).liveView.delta.changes, { options: scene5.options, ...selection });
+  const changedDevice = { options: { ...scene5.options, device: 'tablet' } };
+  await publish(6, changedDevice);
+  assert.deepEqual((await stream.next()).liveView.delta, { base: 5, changes: changedDevice });
+  assert.deepEqual((await watch(5, true)).liveView.delta.changes, changedDevice);
+});
+
 for (const encoding of [undefined, 'gzip;q=0, *;q=1', 'br']) {
   test(`presence streams retain plain fallback for ${encoding ?? 'no encoding header'}`, { timeout: 5000 }, async t => {
     const f = await fixture(t);
@@ -318,9 +744,12 @@ test('fetch automatically decodes gzip presence frames without waiting for conne
   assert.equal(response.headers.get('content-encoding'), 'gzip');
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
-  while (!buffer.includes('"liveView"')) buffer += (await reader.read()).value;
-  while (!buffer.trimEnd().endsWith('}')) buffer += (await reader.read()).value;
-  assert.deepEqual(JSON.parse(buffer.trim()).liveView.scene, f.scene);
+  while (!buffer.includes('\n')) {
+    const { done, value } = await reader.read();
+    assert.equal(done, false);
+    buffer = (buffer + value).trimStart();
+  }
+  assert.deepEqual(JSON.parse(buffer.slice(0, buffer.indexOf('\n'))).liveView.scene, f.scene);
   controller.abort();
   await reader.cancel().catch(() => {});
 });
@@ -358,8 +787,11 @@ test('a blocked compressed presence consumer retains only the latest pending sce
     cursorLifetime: 5000, invalid: message => new Error(message), acceptsGzip: () => true,
     createGzip: options => { assert.equal(options.flush, 2); return output; }, zlibConstants: { Z_SYNC_FLUSH: 2 },
     setInterval: () => ({ unref() { return this; } }), clearInterval: () => { cleared = true; },
-    requireTeamView() {}, auth: async () => { authCalls++; return actor; }, livePeerDescriptor: () => ({}),
-    liveWatchFrame: entry => ({ version: entry.live.version, sceneVersion: entry.live.version }),
+    requireTeamView() {}, auth: async () => { authCalls++; return actor; },
+    encodedLiveWatchFrame: entry => {
+      const { version } = entry.live;
+      return { version, sceneVersion: version, json: JSON.stringify({ version, sceneVersion: version }) };
+    },
   });
   start({ headers: {} }, response, 'workspace', new URL('http://fixture.test/?' + new URLSearchParams({
     session: randomUUID(), watch: own.watchId, path: own.path, rev: '1', version: '0',

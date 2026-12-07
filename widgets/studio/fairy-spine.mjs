@@ -1,11 +1,10 @@
 import { applySpineIK } from "./fairy-spine-ik.mjs";
 import { applySpinePathConstraint } from "./fairy-spine-path.mjs";
+import { extraInheritance, inherit, point, radians, rotationFreeBasis, scaleFreeBasis, spineIKRadians, transform, worldBone } from "./fairy-spine-bone.mjs";
 
-const radians = Math.PI / 180;
 const white = [1, 1, 1, 1];
 const zeroWorld = [0, 0, 0, 0, 0, 0];
 const constraintKinds = ["ik", "transform", "path"];
-const extraInheritance = new Set(["noRotationOrReflection", "noScale", "noScaleOrReflection"]);
 const quadTriangles = [0, 1, 2, 2, 3, 0];
 const boneTimelines = new Set(["rotate", "translate", "scale", "shear"]);
 const slotTimelines = new Set(["attachment", "color", "rgba", "rgba2", "rgb2"]);
@@ -187,52 +186,6 @@ function transformMix({ mixRotate = 1, mixX = 1, mixY = mixX, mixScaleX = 1, mix
   return [mixRotate, mixX, mixY, mixScaleX, mixScaleY, mixShearY];
 }
 
-function transform(x, y, rotation, sx, sy, shearX = 0, shearY = 0) {
-  const horizontal = (rotation + shearX) * radians;
-  const vertical = (rotation + 90 + shearY) * radians;
-  return [Math.cos(horizontal) * sx, Math.cos(vertical) * sy, Math.sin(horizontal) * sx, Math.sin(vertical) * sy, x, y];
-}
-
-function point([a, b, c, d, x, y], px, py) {
-  return [a * px + b * py + x, c * px + d * py + y];
-}
-
-function inherit(matrix, parent, onlyTranslation) {
-  if (!parent) return matrix;
-  const [a, b, c, d] = matrix;
-  const [pa, pb, pc, pd] = parent;
-  const origin = point(parent, matrix[4], matrix[5]);
-  return onlyTranslation ? [a, b, c, d, ...origin] : [pa * a + pb * c, pa * b + pb * d, pc * a + pd * c, pc * b + pd * d, ...origin];
-}
-
-function rotationFreeBasis([a, b, c, d]) {
-  const lengthSquared = a * a + c * c;
-  if (lengthSquared <= .0001) return { axes: [0, -b, 0, d], angle: 90 - Math.atan2(d, b) / radians };
-  const height = Math.abs(a * d - b * c) / lengthSquared;
-  return { axes: [a, -c * height, c, a * height], angle: Math.atan2(c, a) / radians };
-}
-
-function scaleFreeBasis([a, b, c, d], angle, mode) {
-  const cos = Math.cos(angle * radians), sin = Math.sin(angle * radians);
-  const alongX = a * cos + b * sin, alongY = c * cos + d * sin;
-  const length = Math.hypot(alongX, alongY);
-  const divisor = length > .00001 ? 1 / length : length;
-  const x = alongX * divisor, y = alongY * divisor;
-  const sign = mode === "noScale" && a * d - b * c < 0 ? -1 : 1;
-  return [x, -y * sign, y, x * sign];
-}
-
-function worldBone({ x, y, rotation, sx, sy, shearX, shearY }, parent, mode) {
-  if (!parent || !extraInheritance.has(mode)) return inherit(transform(x, y, rotation, sx, sy, shearX, shearY), parent, mode === "onlyTranslation");
-  const origin = point(parent, x, y);
-  if (mode === "noRotationOrReflection") {
-    const { axes, angle } = rotationFreeBasis(parent);
-    return inherit(transform(0, 0, rotation - angle, sx, sy, shearX, shearY), [...axes, ...origin], false);
-  }
-  const axes = scaleFreeBasis(parent, rotation, mode);
-  return inherit(transform(0, 0, 0, sx, sy, shearX, shearY), [...axes, ...origin], false);
-}
-
 function readConstraints(source, bones, boneIndex, slots, slotIndex, skins) {
   const ordered = Array(constraintKinds.reduce((count, kind) => count + (source[kind]?.length ?? 0), 0));
   const named = Object.fromEntries(constraintKinds.map(kind => [kind, new Set()]));
@@ -380,19 +333,19 @@ function appliedLocal(world, parent, mode, rotation) {
   return { x, y, rotation: Math.atan2(cc, aa) / radians, sx: scaleX, sy: area / scaleX, shearX: 0, shearY: -tilt };
 }
 
-function constrainedPose(local, bones, stages, attachments, animation, time) {
+function constrainedPose(local, bones, stages, attachments, animation, time, angleUnit) {
   const world = bones.map(() => zeroWorld);
   const rotations = local.map(entry => entry.rotation);
   for (const stage of stages) {
     if (typeof stage === "number") {
       const bone = bones[stage];
-      world[stage] = worldBone(local[stage], world[bone.parent], bone.mode);
+      world[stage] = worldBone(local[stage], world[bone.parent], bone.mode, angleUnit);
       continue;
     }
     const { kind, definition, mix, members, target } = stage;
     if (kind === "ik") {
       const sampled = ikSettings(definition, field(animation?.ik, definition.name), time);
-      applySpineIK(world, local, bones, members, target, definition, sampled);
+      applySpineIK(world, local, bones, members, target, definition, sampled, angleUnit);
       continue;
     }
     if (kind === "path") {
@@ -639,6 +592,7 @@ export function readSpine(skeletonJSON, atlasText) {
   const slotIndex = new Map(slots.map((slot, index) => [slot.name, index]));
   const skins = attachmentSkins(source.skins ?? [], regions, bones.length);
   const { ordered: constraints, named } = readConstraints(source, bones, boneIndex, slots, slotIndex, skins);
+  const angleUnit = named.ik.size ? spineIKRadians : radians;
   const skinState = new Map((source.skins ?? []).map(skin => {
     const bones = (skin.bones ?? []).map(name => boneIndex.get(name));
     const constraints = Object.fromEntries(constraintKinds.map(kind => [kind, new Set(skin[kind] ?? [])]));
@@ -689,7 +643,7 @@ export function readSpine(skeletonJSON, atlasText) {
       const name = index < 0 ? slot.attachment : timeline.attachment[index].name;
       return skin?.get(slot.name)?.get(name) ?? fallback?.get(slot.name)?.get(name);
     });
-    const poses = constrainedPose(local, bones, stages, attachments, animation, frameTime);
+    const poses = constrainedPose(local, bones, stages, attachments, animation, frameTime, angleUnit);
     const frames = animation?.drawOrder ?? animation?.draworder;
     const ordered = drawOrder(slots, frames?.[currentKey(frames, frameTime, absolute)], slotIndex);
     const result = [];

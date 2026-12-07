@@ -11,3 +11,7 @@ export const toolbarCursorSelector = [...areas.keys()].map(id => "#" + id).join(
 export function toolbarCursorArea(key) {
   return typeof key === "string" && key.startsWith("control:") ? areas.get(key.slice(8)) : undefined;
 }
+
+export function validPanelPopupCursorKey(key) {
+  return typeof key === "string" && /^popup:(?:view|edit)-[a-z0-9-]{1,70}:(?:0|[1-9]\d{0,5})$/.test(key);
+}

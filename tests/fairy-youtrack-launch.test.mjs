@@ -7,7 +7,8 @@ import { createYouTrackBridge } from '../lib/fairy-youtrack.mjs';
 const origin = 'https://atolye.example.test';
 const url = origin + '/fairy/connect#' + 'a'.repeat(43);
 const html = (await readFile(new URL('../widgets/studio/index.html', import.meta.url), 'utf8')).replaceAll('\r\n', '\n');
-const launcherSource = html.slice(html.indexOf('if (host) {\n  const launcher'), html.indexOf('if (standalone && localStudio)'));
+const deadlineSource = html.slice(html.indexOf('async function waitForYouTrack('), html.indexOf('var widget ='));
+const launcherSource = deadlineSource + html.slice(html.indexOf('if (host) {\n  const launcher'), html.indexOf('if (standalone && localStudio)'));
 const backendSource = await readFile(new URL('../backend.js', import.meta.url), 'utf8');
 
 function widget(session = { url }, latency = 0) {
@@ -48,7 +49,11 @@ function widget(session = { url }, latency = 0) {
     launcher, dialog, timers, get content() { return current; }, get calls() { return calls; },
     get action() { return current.children[1]?.children[0]; },
     advance(ms, monotonic = ms) { wall += ms; tick += monotonic; },
-    defer() { return new Promise(resolve => { pending = new Promise(complete => resolve(complete)); }); },
+    defer() {
+      const { promise, resolve } = Promise.withResolvers();
+      pending = promise;
+      return (value) => { pending = undefined; resolve(value); };
+    },
     close() { dialog.open = false; dialog.handlers.close?.(); },
     replace() { current = new Node('div'); },
   };
@@ -204,4 +209,25 @@ test('closing or replacing the dialog suppresses late responses and stale timers
   await f.launcher.click();
   f.close();
   assert.equal(f.timers.size, 0);
+});
+
+test('a stalled launch offers a retry and discards the late ticket', async () => {
+  const f = widget();
+  const complete = f.defer();
+  const preparing = f.launcher.click();
+  const [timeout] = f.timers.values();
+  assert.equal(timeout.delay, 10000);
+  assert.equal(f.launcher.disabled, true);
+  f.advance(timeout.delay);
+  timeout.callback();
+  await preparing;
+  assert.equal(f.launcher.disabled, false);
+  assert.equal(f.action.tag, 'button');
+  assert.equal(f.timers.size, 0);
+  complete({ url: origin + '/fairy/connect#' + 'b'.repeat(43) });
+  await Promise.resolve();
+  assert.equal(f.action.tag, 'button');
+  await f.action.click();
+  assert.equal(f.calls, 2);
+  assert.equal(f.action.href, origin + '/fairy/connect?lang=tr#' + 'a'.repeat(43));
 });

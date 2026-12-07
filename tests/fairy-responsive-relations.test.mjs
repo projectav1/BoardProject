@@ -33,6 +33,32 @@ const icon = `<loader xy="5,9" pivot="0.5,0.5" size="76,75">
   <relation target="" sidePair="width-width%,height-height%,center-center%,middle-middle%"/>
 </loader>`;
 
+test("responsive Relation snapshots retain their own replay history after a later frame or branch", () => {
+  const node = parseXml(input);
+  const source = [1920, 1080];
+  const entries = [{ node, raw: node.attrs, source: [50, 138, 441, 55] }];
+  const step = (previous, before, page, width, time) => controllerResponsiveRelations(entries, source, [width, 1080], {
+    state: new Map([["layout", page]]), layoutBefore: new Map([["layout", before]]), layoutStart: [],
+    layoutSteps: !previous || before !== page ? [["layout", page]] : [], initialLayoutSteps: previous ? 0 : 1,
+  }, true, previous, undefined, time);
+  const first = step(undefined, "0", "0", 1920, 0);
+  const original = JSON.parse(JSON.stringify(first));
+  const next = step(first, "0", "1", 2048, 100);
+  const nextLog = next.events;
+  const branch = step(first, "0", "0", 2132, 200);
+  const tip = step(next, "1", "0", 2200, 300);
+
+  assert.deepEqual(first.events, original.events);
+  assert.deepEqual(next.events, nextLog);
+  assert.equal(branch.events.length, original.events.length + 1);
+  assert.equal(tip.events.length, nextLog.length + 2);
+  delete original.signature;
+  const reopened = step(original, "0", "0", 2132, 200);
+  assert.deepEqual(reopened.boxes, branch.boxes);
+  assert.deepEqual(reopened.records, branch.records);
+  assert.deepEqual(reopened.events, branch.events);
+});
+
 function geometry(rendered, expected) {
   const box = rendered.boxes[0][1];
   assert.ok(box.every((value, axis) => Math.abs(value - expected[axis]) < .001),
@@ -166,6 +192,91 @@ test("explicit Container sizing uses Home and ordered, exported instance binding
   }
 });
 
+test("a Container replays proportional trailing-edge Relations in construction and Controller order", async () => {
+  const card = { path: "assets/Test/EdgeCard.xml", root: parseXml(`<component size="200,120">
+    <controller name="mode" exported="true" pages="0,Base,1,Home,2,Wide" homePageType="specific" homePage="1"/>
+    <displayList>
+      <graph id="driver" xy="20,15" size="40,30" pivot="0.25,0.5" anchor="true">
+        <gearSize controller="mode" pages="0,1,2" values="40,30,1,1|80,60,1,1|120,90,1,1"/>
+      </graph>
+      <graph id="corner" xy="200,120" size="10,10">
+        <relation target="" sidePair="right-right,bottom-bottom"/>
+      </graph>
+    </displayList>
+    <relation target="driver" sidePair="rightext-right%,bottomext-bottom%"/>
+  </component>`) };
+  const nodes = card.root.children.find(({ tag }) => tag === "displayList").children;
+  const entries = nodes.map((node) => ({ node, raw: node.attrs, source: [0, 0, ...node.attrs.size.split(",").map(Number)] }));
+  const step = (page, before, previous, size = [200, 120]) => controllerResponsiveRelations(entries, [200, 120], size, {
+    state: new Map([["mode", page]]), layoutBefore: new Map([["mode", before]]), layoutStart: [],
+    layoutSteps: !previous || page !== before ? [["mode", page]] : [],
+    initialLayoutSteps: previous ? 0 : 1, descriptions: [{ name: "mode", home: "1" }],
+  }, true, previous, card.root);
+  const home = step("1", "1"), wide = step("2", "1", home), base = step("0", "2", wide);
+  // Unity RelationItem uses source size and init size during construction, then scales the live edge.
+  assert.deepEqual([home, wide, base].map((frame) => frame?.containerSize), [[380, 225], [560, 330], [200, 120]]);
+  assert.deepEqual(wide.boxes.find(([key]) => key === nodes[1].key)[1], [560, 330, 10, 10]);
+  const resized = step("2", "2", wide, [260, 150]);
+  assert.deepEqual(resized.containerSize, [620, 360]);
+  assert.deepEqual(step("0", "2", resized, [260, 150]).containerSize, [220, 130]);
+
+  const host = { path: "assets/Test/EdgeHost.xml", root: parseXml(`<component size="720,400"><displayList>
+    <component id="home" src="edge"/>
+    <component id="implicit" src="edge" controller="mode,2"/>
+    <component id="wide" src="edge" size="300,180" controller="mode,2"/>
+  </displayList></component>`) };
+  const ownerDocument = {
+    createElement: () => ({ getContext: () => null }),
+    createElementNS: () => ({ append() {}, setAttribute() {} }),
+  };
+  const catalog = { engine: "Unity", resources: [{ path: card.path, packageName: "Test", id: "edge", kind: "component" }] };
+  for (const options of [{}, { onInteraction() {} }]) {
+    const result = await renderPreview({ mount: { ownerDocument }, measureFrom: {}, catalog, loadComponent: () => card, component: host, options });
+    assert.deepEqual(result.elements.map(({ id, bounds: { width, height } }) => [id, width, height]), [
+      ["home", 380, 225], ["implicit", 335, 195], ["wide", 335, 195],
+    ]);
+  }
+});
+
+test("absolute trailing-edge relations use the authored Container size through initial Controller bindings", async () => {
+  const card = { path: "assets/Test/EdgeCard.xml", root: parseXml(`<component size="200,120">
+    <controller name="mode" exported="true" pages="0,Base,1,Home,2,Wide" homePageType="specific" homePage="1"/>
+    <displayList>
+      <graph id="driver" xy="20,15" size="40,30" pivot="0.25,0.5">
+        <gearSize controller="mode" pages="0,1,2" values="40,30,1,1|80,60,1,1|120,90,1,1"/>
+      </graph>
+      <graph id="corner" xy="200,120" size="10,10"><relation target="" sidePair="right-right,bottom-bottom"/></graph>
+    </displayList>
+    <relation target="driver" sidePair="width-width,height-height,rightext-right,bottomext-bottom"/>
+  </component>`) };
+  const [driver, corner] = card.root.children.find(({ tag }) => tag === "displayList").children;
+  const entries = [driver, corner].map((node) => ({ node, raw: node.attrs, source: [0, 0, ...node.attrs.size.split(",").map(Number)] }));
+  let previous;
+  let before = "1";
+  for (const [page, extent] of [["1", [240, 150]], ["2", [310, 195]], ["0", [170, 105]]]) {
+    const layoutSteps = [["mode", page]];
+    previous = controllerResponsiveRelations(entries, [200, 120], [200, 120], {
+      state: new Map(layoutSteps), layoutBefore: new Map([["mode", before]]), layoutStart: [],
+      layoutSteps, initialLayoutSteps: previous ? 0 : 1, descriptions: [{ name: "mode", home: "1" }],
+    }, true, previous, card.root);
+    assert.deepEqual(previous.containerSize, extent);
+    assert.deepEqual(previous.boxes.find(([key]) => key === corner.key)[1], [...extent, 10, 10]);
+    before = page;
+  }
+
+  const component = { path: "assets/Test/Host.xml", root: parseXml(`<component size="720,400"><displayList>
+    <component id="home" src="edge"/>
+    <component id="implicit" src="edge" controller="mode,2"/>
+    <component id="explicit" src="edge" size="300,180" controller="mode,2"/>
+  </displayList></component>`) };
+  const ownerDocument = { createElement: () => ({ getContext: () => null }), createElementNS: () => ({ append() {}, setAttribute() {} }) };
+  const catalog = { engine: "Unity", resources: [{ path: card.path, packageName: "Test", packageId: "test", id: "edge", kind: "component" }] };
+  for (const options of [{}, { onInteraction() {} }]) {
+    const result = await renderPreview({ mount: { ownerDocument }, measureFrom: {}, catalog, loadComponent: () => card, component, options });
+    assert.deepEqual(result.elements.map(({ bounds: { width, height } }) => [width, height]), [[240, 150], [280, 180], [280, 180]]);
+  }
+});
+
 test("Play flattens ordinary groups into their published parent without changing the source", async () => {
   const component = { path: "assets/Test/NestedNormalGroup.xml", root: parseXml(`<component size="300,200">
     <displayList>
@@ -189,6 +300,26 @@ test("Play flattens ordinary groups into their published parent without changing
   assert.equal(edit.find(({ id }) => id === "a").visible, false);
   assert.equal(edit.find(({ id }) => id === "outside").visible, false);
   assert.equal(component.root.children[0].children.find(({ attrs }) => attrs.id === "a").attrs.group, "nested");
+});
+
+test("Safe Area keeps float positions and settled dimension snapshots for parent-relative items", () => {
+  const node = parseXml('<graph id="field"><relation target="" sidePair="width-width,top-top"/></graph>');
+  const box = [13.6, 0, 7.2, 2.8];
+  const entries = [{ node, raw: node.attrs, box }];
+  const size = [100, 100];
+  const moved = [25.25, -0];
+  const state = new Map();
+  const project = ({ rawSize, actualSize }) => controllerResponsiveRelations(entries, size, size, {
+    state, layoutBefore: state, layoutStart: [], layoutSteps: [],
+    resolvedProjection: {
+      records: new Map([[node.key, { rawSize, actualSize }]]),
+      place: (move) => move(entries[0], moved),
+    },
+  }, true);
+  const dimensions = box.slice(2).map(Math.fround);
+  const boxes = [[node.key, [25.25, 0, ...dimensions]]];
+  assert.deepEqual(project({ rawSize: dimensions, actualSize: dimensions }), { boxes, needsSnapshot: false });
+  assert.deepEqual(project({ rawSize: [0, dimensions[1]], actualSize: dimensions }), { boxes, needsSnapshot: true });
 });
 
 test("Play relays Safe Area motion through extension and dependent size relations", async () => {
@@ -233,18 +364,19 @@ test("Play relays Safe Area motion through extension and dependent size relation
 
 test("Edit snaps each Safe Area display position once and keeps fractional layout coordinates", async () => {
   const fixed = `customData='{"safeArea":0}'`;
-  const component = { path: "assets/Test/SafeAreaFraction.xml", root: parseXml(`<component size="100,100"><displayList>
+  const xml = (untouched) => `<component size="100,100"><displayList>
     <graph id="scaled" xy="41,19" size="14,10" pivot="0.5,0.5"/>
     <graph id="follower" xy="70,23" size="8,8" ${fixed}><relation target="scaled" sidePair="left-left,top-top"/></graph>
     <graph id="member" group="group" xy="31,61" size="8,8" ${fixed}/>
     <group id="group" xy="30,60" size="10,10"/>
-    <graph id="untouched" xy="9.8,8.8" size="5,5" ${fixed}/>
-  </displayList></component>`) };
+    <graph id="untouched" xy="${untouched}" size="5,5" ${fixed}/>
+  </displayList></component>`;
   const ownerDocument = {
     createElement: () => ({ getContext: () => null }),
     createElementNS: () => ({ append() {}, setAttribute() {} }),
   };
-  const measure = (safeArea) => renderPreview({ mount: { ownerDocument }, measureFrom: {}, component, onSelect() {}, options: { safeArea } });
+  const measure = (safeArea, untouched = "9.8,8.8") => renderPreview({ mount: { ownerDocument }, measureFrom: {},
+    component: { path: "assets/Test/SafeAreaFraction.xml", root: parseXml(xml(untouched)) }, onSelect() {}, options: { safeArea } });
   const base = await measure(false);
   const adjusted = await measure([7, 11, 79, 67]);
   const expected = {
@@ -262,7 +394,40 @@ test("Edit snaps each Safe Area display position once and keeps fractional layou
     assert.ok(Math.abs(item.editTransform.matrix[5] - y) < .00001);
     assert.deepEqual(item.layoutBounds, base.elements.find(({ id }) => id === item.id).layoutBounds);
   }
+  const sharedOrigin = await measure([7, 11, 79, 67], "9,8");
+  const relatedGeometry = ({ elements }) => elements.filter(({ id }) => id !== "untouched")
+    .map(({ bounds, visualBounds, layoutBounds, editTransform }) => [bounds, visualBounds, layoutBounds, editTransform.matrix]);
+  assert.deepEqual(relatedGeometry(sharedOrigin), relatedGeometry(adjusted));
   assert.deepEqual((await measure(false)).elements.map(({ visualBounds }) => visualBounds), base.elements.map(({ visualBounds }) => visualBounds));
+});
+
+test("an Edit Safe Area group moves Relations of displayed members only", async () => {
+  const fixed = `customData='{"safeArea":0}'`;
+  const component = { path: "assets/Test/SafeAreaGroup.xml", root: parseXml(`<component size="100,100">
+    <controller name="mode" pages="0,Default,1,Extra"/>
+    <displayList>
+      <group id="group" xy="40,50" size="40,20" advanced="true"/>
+      <graph id="present" group="group" xy="40,50" size="10,10" ${fixed}/>
+      <graph id="optional" group="group" xy="60,50" size="10,10" ${fixed}>
+        <gearDisplay controller="mode" pages="1"/>
+      </graph>
+      <graph id="firstLabel" xy="20,60" size="10,10" ${fixed}><relation target="present" sidePair="left-left,top-top"/></graph>
+      <graph id="secondLabel" xy="70,60" size="10,10" ${fixed}><relation target="optional" sidePair="left-left,top-top"/></graph>
+    </displayList>
+  </component>`) };
+  const ownerDocument = {
+    createElement: () => ({ getContext: () => null }),
+    createElementNS: () => ({ append() {}, setAttribute() {} }),
+  };
+  const measure = async (mode, runtime) => {
+    const { elements } = await renderPreview({ mount: { ownerDocument }, component, measureFrom: {}, onSelect() {},
+      options: { pages: { mode }, safeArea: [20, 20, 80, 80], ...runtime } });
+    return elements.filter(({ id }) => id.endsWith("Label"))
+      .map(({ bounds: { x, y } }) => [x, y]);
+  };
+  assert.deepEqual(await measure("0"), [[32, 70], [70, 60]]);
+  assert.deepEqual(await measure("1"), [[32, 70], [82, 70]]);
+  assert.deepEqual(await measure("0", { onInteraction() {} }), [[32, 70], [82, 70]]);
 });
 
 test("layout approval shares measured Edit geometry and rejection preserves artwork and controller history", async () => {
@@ -628,6 +793,24 @@ test("a recursive size notification updates each relation baseline without reent
   assert.deepEqual(second.boxes[0][1], [40, 0, 60, 50]);
 });
 
+test("preview Relations reflect a rule change on a reused XML node", async () => {
+  const root = parseXml(`<component size="100,80"><displayList>
+    <graph id="follower" xy="20,10" size="12,8"><relation target="" sidePair="right-right,top-top"/></graph>
+  </displayList></component>`);
+  const relation = root.children[0].children[0].children[0];
+  const ownerDocument = {
+    createElement: () => ({ getContext: () => null }),
+    createElementNS: () => ({ append() {}, setAttribute() {} }),
+  };
+  const measure = async () => (await renderPreview({ mount: { ownerDocument }, measureFrom: {},
+    component: { path: "assets/Test/ChangedRelation.xml", root }, options: { size: [200, 80] } })).elements[0].bounds;
+  assert.deepEqual(await measure(), { x: 120, y: 10, width: 12, height: 8 });
+  relation.attrs.sidePair = "left-left,top-top";
+  assert.deepEqual(await measure(), { x: 20, y: 10, width: 12, height: 8 });
+  relation.attrs.sidePair = "right%-right,top-top";
+  assert.deepEqual(await measure(), { x: 120, y: 10, width: 12, height: 8 });
+});
+
 test("container size Relations preserve zero while their followers use the same owner size", async () => {
   const component = { path: "assets/Test/ZeroContainer.xml", root: parseXml(`<component size="100,50">
     <controller name="mode" exported="true" pages="0,Open,1,Closed"/>
@@ -689,6 +872,36 @@ test("percentage Relations use the target's anchor when an initially zero extent
       const { elements } = await renderPreview({ mount: { ownerDocument }, measureFrom: {}, component, onSelect() {},
         options: { size, ...(playing && { onInteraction() {} }) } });
       assert.deepEqual(elements.map(({ bounds: { x, y, width, height } }) => [x, y, width, height]), expected);
+    }
+  }
+});
+
+test("un-geared children honor the authored Relation order and retain the raw extent through clamping", async () => {
+  const ownerDocument = {
+    createElement: () => ({ getContext: () => null }),
+    createElementNS: () => ({ append() {}, setAttribute() {} }),
+  };
+  // Geometry recorded with FairyGUI's GComponent and GGraph in Editor 6.1.4.
+  const cases = [
+    [[100, 50], [65, 50], 'xy="15,12" size="37,18" pivot="0.3,0.4" anchor="true"',
+      "center-center%,width-width", [-3.94, 4.8, 2, 18]],
+    [[100, 50], [163, 50], 'xy="15,12" size="37,18"',
+      "rightext-right%,width-width", [15, 12, 132.76, 18]],
+    [[100, 50], [163, 50], 'xy="15,12" size="37,18" restrictSize="25,90,0,0"',
+      "leftext-right,width-width", [78, 12, 37, 18]],
+    [[50, 100], [50, 65], 'xy="12,15" size="18,37" pivot="0.4,0.3" anchor="true"',
+      "middle-middle%,height-height", [4.8, -3.94, 18, 2]],
+  ];
+  for (const [source, size, attrs, sidePair, expected] of cases) {
+    const component = { path: "assets/Test/RelationOrder.xml", root: parseXml(`<component size="${source.join(",")}">
+      <displayList><graph id="child" ${attrs}><relation target="" sidePair="${sidePair}"/></graph></displayList></component>`) };
+    for (const playing of [false, true]) {
+      const { elements } = await renderPreview({ mount: { ownerDocument }, measureFrom: {}, component, onSelect() {},
+        options: { size, ...(playing && { onInteraction() {} }) } });
+      const { x, y, width, height } = elements[0].bounds;
+      const actual = [x, y, width, height];
+      assert.ok(actual.every((value, axis) => Math.abs(value - expected[axis]) < .0001),
+        `${sidePair} at ${size.join("×")}: expected ${expected.join(",")}, received ${actual.join(",")}`);
     }
   }
 });
@@ -877,6 +1090,8 @@ test("UBB and RichText retain formatting and inline image dimensions during Cont
   for (const [tag, rich, value, height] of [
     ["text", 'ubb="true"', "[size=48]A[/size]", 64],
     ["richtext", "", "&lt;font size=&quot;48&quot;&gt;A&lt;/font&gt;&lt;img width=&quot;22&quot; height=&quot;80&quot;/&gt;", 84],
+    ["text", 'ubb="true"', "[size=600]A[/size]", 754],
+    ["richtext", "", "&lt;font size=&quot;600&quot;&gt;A&lt;/font&gt;", 754],
   ]) {
     const component = { path: "assets/Test/Caption.xml", root: parseXml(`<component size="180,100">
       <controller name="mode" pages="0,Plain,1,Formatted"/>
@@ -902,6 +1117,145 @@ test("UBB and RichText retain formatting and inline image dimensions during Cont
     const restored = await measure(["1", "0"]);
     assert.deepEqual(restored.containerSize, [180, 100]);
     assert.equal(restored.elements[1].bounds.y, 40);
+  }
+});
+
+test("published title sizes apply during setup before later font gears in Label and Button title chains", async () => {
+  const ownerDocument = {
+    createElement: () => ({ getContext: () => ({ measureText: () => ({ width: 17 }) }) }),
+    createElementNS: () => ({ append() {}, setAttribute() {} }),
+  };
+  for (const type of ["Label", "Button"]) for (const nested of [false, true]) for (const size of [0, 24]) for (const explicit of [false, true]) {
+    const leaf = { path: "assets/Test/Leaf.xml", root: parseXml(`<component size="180,44" extention="Label">
+      <controller name="mode" exported="true" pages="0,Small,1,Large"/>
+      <displayList><text id="caption" name="title" size="180,44" autoSize="height" fontSize="12" text="A">
+        <gearFontSize controller="mode" pages="1" values="40"/>
+      </text></displayList><relation target="caption" sidePair="height-height"/><Label/>
+    </component>`) };
+    const control = { path: "assets/Test/Control.xml", root: parseXml(`<component size="180,44" extention="${type}">
+      <controller name="mode" exported="true" pages="0,Small,1,Large">${nested ? `
+        <action type="change_page" toPage="1" objectId="title" controller="mode" targetPage="1"/>
+        <action type="change_page" fromPage="1" toPage="0" objectId="title" controller="mode" targetPage="0"/>` : ""}
+      </controller><displayList>${nested ? '<component id="title" name="title" src="leaf"/>' : `
+        <text id="title" name="title" size="180,44" autoSize="height" fontSize="12" text="A">
+          <gearFontSize controller="mode" pages="1" values="40"/>
+        </text>`}
+      </displayList><relation target="title" sidePair="height-height"/><${type}/>
+    </component>`) };
+    const hostXml = `<component size="200,100">
+      <controller name="outer" pages="0,Small,1,Large">
+        <action type="change_page" toPage="1" objectId="control" controller="mode" targetPage="1"/>
+        <action type="change_page" fromPage="1" toPage="0" objectId="control" controller="mode" targetPage="0"/>
+      </controller><displayList><component id="control" src="control" ${explicit ? 'size="180,44"' : ""}><${type} title="Inventory" titleFontSize="${size}"/></component></displayList>
+    </component>`;
+    const host = { path: "assets/Test/Host.xml", root: parseXml(hostXml) };
+    const components = new Map([[control.path, control], [leaf.path, leaf]]);
+    const catalog = { engine: "Unity", resources: [...components].map(([path]) => ({ path, packageName: "Test",
+      packageId: "test", id: path === control.path ? "control" : "leaf", kind: "component" })) };
+    for (const [pages, expected] of [[["0"], size ? 34 : 19], [["0", "1"], 54], [["0", "1", "0"], 19]]) {
+      const result = await renderPreview({ mount: { ownerDocument }, component: host, catalog, measureFrom: {},
+        loadComponent: (path) => components.get(path), options: { onInteraction() {},
+          controllerSteps: pages.map((value) => ["outer", { type: "page", value }]) } });
+      assert.deepEqual(result.diagnostics, []);
+      assert.equal(result.elements[0].bounds.height, expected, `${type}, nested=${nested}, size=${size}, ${pages}`);
+    }
+    const preselected = { ...host, root: parseXml(hostXml.replace('src="control"', 'src="control" controller="mode,1"')) };
+    const startup = await renderPreview({ mount: { ownerDocument }, component: preselected, catalog, measureFrom: {},
+      loadComponent: (path) => components.get(path), options: { onInteraction() {} } });
+    assert.equal(startup.elements[0].bounds.height, size ? 34 : 54, "the instance font is assigned after its startup Controller binding");
+  }
+});
+
+test("fixed title font gears paint and replay their setup size through an observed Play session", async () => {
+  function element(tag) {
+    const attributes = new Map();
+    return {
+      tag, children: [], dataset: {}, style: { setProperty() {} },
+      get firstElementChild() { return this.children[0]; },
+      get childElementCount() { return this.children.length; },
+      getAttribute(name) { return attributes.get(name) ?? null; },
+      hasAttribute(name) { return attributes.has(name); },
+      setAttribute(name, value) { attributes.set(name, String(value)); },
+      removeAttribute(name) { attributes.delete(name); },
+      addEventListener() {}, querySelectorAll() { return []; }, getScreenCTM() { return null; },
+      append(...children) { for (const child of children) child.parentNode = this; this.children.push(...children); },
+      prepend(child) { child.parentNode = this; this.children.unshift(child); },
+      replaceChildren(...children) { this.children.length = 0; this.append(...children); },
+      contains(node) { return this === node || this.children.some((child) => child.contains(node)); },
+    };
+  }
+  const ownerDocument = {
+    createElement: () => ({ getContext: () => ({ measureText: () => ({ width: 17 }) }) }),
+    createElementNS: (_namespace, tag) => element(tag),
+  };
+  const mount = () => Object.assign(element("div"), { ownerDocument });
+  const labels = (node) => [node, ...node.children.flatMap(labels)]
+    .filter((node) => node.tag === "text" && node.getAttribute("font-size") !== null);
+  for (const type of ["Label", "Button"]) {
+    const template = { path: "assets/Test/Fixed.xml", root: parseXml(`<component size="180,44" extention="${type}">
+      <controller name="mode" exported="true" pages="0,Small,1,Large"/>
+      <displayList><text id="title" name="title" size="180,44" autoSize="none" fontSize="12" text="A">
+        <gearFontSize controller="mode" pages="1" values="40"/>
+      </text></displayList><${type}/>
+    </component>`) };
+    const component = { path: "assets/Test/Host.xml", root: parseXml(`<component size="200,100">
+      <controller name="outer" pages="0,Small,1,Large">
+        <action type="change_page" toPage="1" objectId="fixed" controller="mode" targetPage="1"/>
+        <action type="change_page" fromPage="1" toPage="0" objectId="fixed" controller="mode" targetPage="0"/>
+      </controller><displayList><component id="fixed" src="fixed"><${type} title="Inventory" titleFontSize="24"/></component></displayList>
+    </component>`) };
+    const catalog = { engine: "Unity", resources: [{ path: template.path, packageName: "Test", packageId: "test",
+      id: "fixed", kind: "component" }] };
+    const presenter = mount();
+    const follower = mount();
+    const session = Symbol();
+    const render = (target, options) => renderPreview({ mount: target, component, catalog, loadComponent: () => template,
+      options: { playSession: session, onInteraction() {}, ...options } });
+    for (const [page, expected] of [["0", 24], ["1", 40], ["0", 12]]) {
+      const result = await render(presenter, { controllerSteps: [["outer", { type: "page", value: page }]] });
+      assert.equal(result.committed, true);
+      assert.deepEqual(result.diagnostics, []);
+      assert.deepEqual(labels(presenter).map((node) => Number(node.getAttribute("font-size"))), [expected]);
+      const observation = JSON.parse(JSON.stringify(previewObservation(presenter)));
+      assert.deepEqual(observation.fontSizes.flatMap(([, values]) => values.map(([, size]) => size)), [expected]);
+      await render(follower, { observation });
+      assert.deepEqual(labels(follower).map((node) => Number(node.getAttribute("font-size"))), [expected]);
+      assert.deepEqual(result.elements[0].bounds, { x: 0, y: 0, width: 180, height: 44 });
+    }
+    await render(presenter, { controllerSteps: [["outer", { type: "page", value: "1" }]], sampleValues: { title: { fontSize: 32 } } });
+    assert.deepEqual(labels(presenter).map((node) => Number(node.getAttribute("font-size"))), [32], "an explicit runtime font sample remains effective");
+    const sample = JSON.parse(JSON.stringify(previewObservation(presenter)));
+    await render(follower, { observation: sample });
+    assert.deepEqual(labels(follower).map((node) => Number(node.getAttribute("font-size"))), [32]);
+    delete sample.fontSizes;
+    await render(follower, { observation: sample });
+    assert.deepEqual(labels(follower).map((node) => Number(node.getAttribute("font-size"))), [24], "older snapshots retain their instance title formatting");
+  }
+});
+
+test("authored InputText sizing and sibling Relations follow the edit and published modes", async () => {
+  const ownerDocument = {
+    createElement: () => ({ getContext: () => ({ measureText: () => ({ width: 9 }) }) }),
+    createElementNS: () => ({ append() {}, setAttribute() {} }),
+  };
+  for (const [tag, attrs, text, editSize, playSize] of [
+    ["text", 'input="true"', "Hello", [140, 40], [49, 26]],
+    ["inputtext", 'autoSize="both"', "Hello", [140, 40], [49, 26]],
+    ["text", 'input="true" autoSize="none"', "Hello", [140, 40], [140, 40]],
+    ["text", 'input="true" autoSize="height" restrictSize="0,0,44,0"', "Hello", [140, 26], [140, 44]],
+    ["text", 'input="true" autoSize="height" prompt="Hello"', "", [140, 40], [140, 40]],
+  ]) {
+    const component = { path: "assets/Test/Input.xml", root: parseXml(`<component size="400,150"><displayList>
+      <${tag} id="field" xy="40,40" size="140,40" fontSize="18" text="${text}" ${attrs}/>
+      <graph id="follower" xy="190,124" size="12,9"><relation target="field" sidePair="top-bottom,left-right"/></graph>
+    </displayList></component>`) };
+    for (const [options, size] of [[{}, editSize], [{ onInteraction() {} }, playSize]]) {
+      const result = await renderPreview({ mount: { ownerDocument }, component, measureFrom: {}, catalog: { engine: "Unity" }, options });
+      const [{ bounds: input }, { bounds: follower }] = result.elements;
+      assert.deepEqual([input.width, input.height], size, attrs);
+      const inputSizedToText = size[0] === 49;
+      assert.deepEqual([follower.x, follower.y], inputSizedToText ? [99, 110] : [190, 124], attrs);
+    }
   }
 });
 
