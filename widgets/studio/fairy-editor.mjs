@@ -32,6 +32,7 @@ import { installFairyLivePanels } from "./fairy-live-panels.mjs";
 import { installFairyLiveView } from "./fairy-live-view.mjs";
 import { createLiveSceneSnapshot, isLatestSharedSample, snapshotLiveXml } from "./fairy-live-scene.mjs";
 import { createMatrixScenes, matrixPreviewRoot } from "./fairy-matrix-scenarios.mjs";
+import { defaultProjectComponent } from "./fairy-project-screens.mjs";
 import { durationlessTransition, readTransition, readTransitionAnimation, singleTransitionFields, transitionBoundaryEdits,
   transitionSupportsTween, transitionTweenEdit, writeTransitionAnimation } from "./fairy-transition.mjs";
 import { defaultEaseCurve, readCurveKnots, seedMotionPath, writeCurveKnots } from "./fairy-curve.mjs";
@@ -6069,12 +6070,12 @@ async function applyMatrixView(value, { internal = false } = {}) {
       const load = previewComponentLoader(owner.revision);
       const source = catalog.revision === owner.revision ? catalog : await json(apiPath("/catalog", { rev: owner.revision }));
       if (!stillCurrent()) return false;
-      const host = source.resources.find(({ path }) => path === owner.path);
-      const planner = createMatrixScenes(source, host?.packageName, branch,
-        (path) => path === owner.path ? { ...owner, root } : load(path));
-      if (planner?.host.path === owner.path) scene = await planner.scene(target, scenario);
+      const resource = source.resources.find(({ path }) => path === target);
+      const planner = createMatrixScenes(source, resource?.packageName, branch,
+        (path) => path === owner.path ? { ...owner, root } : load(path), { replay: { host: owner.path, scenario, target } });
+      scene = await planner?.scene(target, scenario);
       if (!stillCurrent()) return false;
-      if (scene?.editorView.scenario !== scenario) throw new Error(t("Senaryo bu sürümde bulunamadı.", "This scenario was not found in the current revision."));
+      if (scene?.editorPath !== owner.path || scene.editorView.scenario !== scenario) throw new Error(t("Senaryo bu sürümde bulunamadı.", "This scenario was not found in the current revision."));
     } catch (error) {
       if (stillCurrent()) status(error.message, true);
       return false;
@@ -6436,16 +6437,14 @@ async function openWorkspace(project, requestedPath, requestedRevision, pendingC
     canvasPresence.refresh();
     for (const id of ["revision", "versions", "settings", "save", "download", "screen-board", "controller-matrix", "workspace-branches"]) $(id).hidden = false;
     showWorkspaceControls();
-    const trunk = catalog.resources.filter((resource) => resource.kind === "component" && !resource.branch);
-    const linked = catalog.resources.find((resource) => resource.kind === "component" && resource.path === requestedPath);
-    if (linked?.branch) $("branch").value = linked.branch;
-    const entry = linked || trunk.find((resource) => resource.name === "compInventory.xml") || trunk.find((resource) => /^page/i.test(resource.name)) || trunk[0];
+    const entry = defaultProjectComponent(catalog, requestedPath);
+    if (entry?.branch) $("branch").value = entry.branch;
     const languageView = languageResume(project, requestedPath);
     const savedDraft = languageView?.active.draft.length || languageView?.active.inserts.length;
     if (entry) await openComponent(entry.path, {
       internal: true,
       revision: savedDraft && entry.path === requestedPath ? languageView.active.revision : undefined,
-      matrixView: linked && !languageView ? matrixView : undefined,
+      matrixView: entry.path === requestedPath && !languageView ? matrixView : undefined,
     });
     else { updateWorkspaceLinks(); renderComponentTabs(); }
     status(t("Revizyon ", "Revision ") + (historicalRevision ?? workspace.revision) + t(" açıldı.", " opened."));
@@ -6773,7 +6772,7 @@ function uploading(on, message = "", total = 0) {
 }
 
 async function importPreset() {
-  uploading(true, t("AlargaUI dosyaları indeksleniyor…", "Indexing AlargaUI files…"));
+  uploading(true, t("Proje dosyaları indeksleniyor…", "Indexing project files…"));
   try { await openWorkspace(await json("/api/workspaces/import-source", {})); }
   catch (error) { showStartError(error); }
   finally { uploading(false); }
@@ -6784,11 +6783,11 @@ async function importFolder(event) {
   event.target.value = "";
   if (!files.length) return;
   const entries = files.map((file) => [file.webkitRelativePath.split("/").slice(1).join("/"), file]);
-  if (entries.filter(([path]) => !path.includes("/") && path.endsWith(".fairy")).length !== 1) {
+  if (entries.filter(([path]) => /^[^/]+\.fairy$/i.test(path)).length !== 1) {
     showStartError(new Error(t("Kökünde bir .fairy dosyası bulunan proje klasörünü seç.", "Choose the project folder with a .fairy file at its root.")));
     return;
   }
-  const accepted = entries.filter(([path]) => /^(?:assets(?:_[^/]+)?|settings|plugins|\.objs\/metas)\//.test(path) || /^(?:[^/]+\.fairy|\.objs\/fonts\.json)$/.test(path));
+  const accepted = entries.filter(([path]) => /^(?:assets(?:_[^/]+)?|settings|plugins|\.objs\/metas)\//.test(path) || /^[^/]+\.fairy$/i.test(path) || path === ".objs/fonts.json");
   uploading(true, t("Proje dosyaları aktarılıyor…", "Uploading project files…"), accepted.length);
   try {
     const { id } = await json("/api/imports", {});

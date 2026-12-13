@@ -53,7 +53,7 @@ export function installControllerMatrix({ document, board, viewport, loadCompone
   const defaultLabel = t("Varsayılan", "Default");
   const selectionLimit = 40, cellLimit = 48;
   const packages = new Map();
-  let workspace, packageName, query, refreshSelection, renderId = 0, componentPage = 0, selectionPage = 0;
+  let workspace, packageName, query, mode, refreshSelection, renderId = 0, componentPage = 0, selectionPage = 0;
   let selectedDevices, allDevices = false;
 
   function el(tag, className, value) {
@@ -210,12 +210,14 @@ export function installControllerMatrix({ document, board, viewport, loadCompone
       const signatures = new Map();
       const comparisonRow = { element: row, label, merged, artwork: undefined };
       drawnRows.push(comparisonRow);
-      const editorView = page.editorView ?? { controller: controller?.name ?? null, page: page.id };
-      const sceneKey = JSON.stringify([resource.path, editorView]);
+      const scene = options.placement?.page(controller?.name ?? null, page.id) ?? page;
+      const editorView = scene.editorView ?? { controller: controller?.name ?? null, page: page.id };
+      const editorPath = scene.editorPath ?? resource.path;
+      const sceneKey = JSON.stringify([editorPath, resource.path, editorView]);
       for (const device of columns) {
         const cell = el("li"), card = el("a", "board-card matrix-card");
         const deviceName = device || canvasLabel;
-        card.href = editorUrl(page.editorPath ?? resource.path, { ...editorView, device, branch: options.branch ?? "" });
+        card.href = editorUrl(editorPath, { ...editorView, device, branch: options.branch ?? "" });
         card.title = t("Düzenleyicide aç", "Open in editor");
         card.setAttribute("aria-label", label + " · " + deviceName);
         const art = el("div", "board-art"), caption = el("span", "board-card-name");
@@ -226,8 +228,8 @@ export function installControllerMatrix({ document, board, viewport, loadCompone
         card.append(name, art, caption);
         cell.append(card);
         grid.append(cell);
-        const previewOptions = page.options ?? { pages: controller ? new Map([[controller.name, page.id]]) : undefined };
-        options.schedule(art, page.resource ?? resource, { ...previewOptions, device: device || undefined },
+        const previewOptions = scene.options ?? { pages: controller ? new Map([[controller.name, page.id]]) : undefined };
+        options.schedule(art, scene.resource ?? resource, { ...previewOptions, device: device || undefined },
           rows.length <= 1 ? undefined : (signature) => {
             if (renderId !== request || section.children[1] !== states || comparisonRow.artwork !== undefined) return;
             if (signature === undefined) return;
@@ -280,8 +282,9 @@ export function installControllerMatrix({ document, board, viewport, loadCompone
         const preferred = nextContext.preferredDevice;
         selectedDevices = preferred && devices.includes(preferred) ? [preferred] : referenceDevices.length ? referenceDevices : [""];
       }
-      const selectionChanged = packageName !== nextContext.packageName || query !== nextContext.query;
+      const selectionChanged = packageName !== nextContext.packageName || query !== nextContext.query || mode !== nextContext.mode;
       if (selectionChanged) componentPage = selectionPage = 0;
+      mode = nextContext.mode;
       packageName = nextContext.packageName;
       query = nextContext.query;
       if (!packages.has(packageName)) packages.set(packageName, { all: true, exceptions: new Set(), views: new Map() });
@@ -309,7 +312,8 @@ export function installControllerMatrix({ document, board, viewport, loadCompone
       previousComponents.hidden = nextComponents.hidden = eligible.length <= groupLimit;
       progress.textContent = visible.length ? t(`Bileşenler ${first + 1}–${first + visible.length} / ${eligible.length}`,
         `Components ${first + 1}–${first + visible.length} of ${eligible.length}`) : "";
-      setMessage(visible.length ? "" : query ? t("Aramaya uyan seçili bileşen yok.", "No selected components match your search.") :
+      setMessage(visible.length ? "" : !resources.length ? t("Bu pakette önizlenebilir bileşen yok.", "This package has no previewable components.") :
+        query ? t("Aramaya uyan seçili bileşen yok.", "No selected components match your search.") :
         t("Karşılaştırmak için en az bir bileşen seç.", "Choose at least one component to compare."));
       const position = preserveView === true ? [viewport.scrollLeft, viewport.scrollTop] : [0, 0];
       const sections = visible.map((resource) => {
@@ -323,9 +327,11 @@ export function installControllerMatrix({ document, board, viewport, loadCompone
         const section = sections[index];
         try {
           const scenes = nextContext.scenes && await nextContext.scenes(resource);
-          const controllers = scenes ? [] : matrixControllers((await loadComponent(resource.path)).root);
+          const placement = nextContext.placement && await nextContext.placement(resource);
+          const controllers = scenes ? [] : matrixControllers(placement?.root ?? (await loadComponent(resource.path)).root);
           if (renderId !== request) return;
-          paintComponent(section, resource, controllers, columns, rowLimit, state, request, nextContext, scenes);
+          paintComponent(section, resource, controllers, columns, rowLimit, state, request,
+            { ...nextContext, placement, host: placement?.host ?? nextContext.host }, scenes);
         } catch (error) {
           if (renderId === request) section.replaceChildren(el("h2", "", resourceName(resource)), el("p", "matrix-status muted", error.message));
         }

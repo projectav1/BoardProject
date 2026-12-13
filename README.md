@@ -10,7 +10,9 @@ Node.js 24 veya daha yeni bir Node.js sürümüyle proje klasöründe çalışt�
 
 ## Düzenleme ve revizyon
 
-Paketler panelinden bileşeni aç. Hiyerarşi araması örneğin **buttonCannonSwitch** öğesini bulur. **Normal ikon** ve **Seçili ikon** paket kaynaklarından seçilebilir. **Durumlar** önizlemeyi, **Kaydet** kaynak XML revizyonunu değiştirir. **Tuvalde taşı** aracı bağımsız öğelerin konumuna yeni bir taslak değer verir.
+Atölye, paketleri proje altındaki `assets/<paket>/package.xml` kayıtlarından okur. Paket ve bileşen adlarını değiştirmene gerek yoktur. Doğrudan bir bileşen bağlantısı açarsan o bileşen seçilir. Diğer açılışlarda Atölye ana ekranı bileşenler arasındaki bağlantılardan belirler. Birden fazla aday varsa dışa aktarılan ve daha çok bileşen içeren ekranlara öncelik verir.
+
+Paketler panelinden bileşeni aç. Hiyerarşide öğe adına göre arama yapabilirsin. **Normal ikon** ve **Seçili ikon** paket kaynaklarından seçilebilir. **Durumlar** önizlemeyi, **Kaydet** kaynak XML revizyonunu değiştirir. **Tuvalde taşı** aracı bağımsız öğelerin konumuna yeni bir taslak değer verir.
 
 Servis ortak revizyonları **.fairyboard** dizininde tutar. Aynı dosya iki oturumda değiştirilirse çakışmayı gösterir. Yerel imleçleri denemek için aynı proje adresini aynı portta iki ayrı tarayıcı penceresinde aç. **?user=Ayse** ve **?user=Deniz** ile yerel imleçlere isim verebilirsin. **?role=viewer** salt okunur oturumu açar. Varsayılan başlatma bu makinenin loopback adresini kullanır.
 
@@ -24,7 +26,12 @@ Bir dalı oluşturan düzenleyici o dalı silebilir ve proje adının yanındaki
 
 **Cihaz ve durum testi** paketin bileşenlerini seçili açar. Aramayla görünümü daraltabilir, bileşenleri tek tek seçebilir veya seçimi topluca değiştirebilirsin. Her bileşen kendi Controller durumlarını gösterir. Controller sayfası olmayan bileşenler Varsayılan durumla açılır. Seçilen cihazlar her durumun altında Safe Area ile gösterilir. Cihaz kartları kullanılabilir genişliğe göre alt sıraya geçer. Aynı çıktıyı veren durumlar sayfa adları korunarak birleştirilir. Bir karta tıkladığında düzenleyici ilgili bileşeni, cihazı ve durumu açar. **Yenile**, en son kaydedilen revizyonu mevcut pano seçimleriyle yükler.
 
-AlargaUI karşılaştırmasında Excel’de adlandırılan durumlar kullanılır. GamePackage `pageMainHud`, LoadingPackage `pageLoading`, LobbyPackage `pageHome` üzerinden çizilir. Açılan panelin ana ekrandaki boyutu, ilişkileri, Safe Area’sı ve Controller durumu önizlemeye uygulanır.
+**Önizleme ekranı** menüsünden her paketin karşılaştırma biçimini seçebilirsin.
+
+- **Otomatik** her bileşeni paketteki en yakın ana ekranın içinde gösterir. Ana ekranı bulunmayan bileşen kendi ölçüsünde açılır. Yalnızca düğme veya etiket gibi özel bileşenler içeren paketler de karşılaştırılabilir.
+- Belirli bir ekran seçersen yalnızca o ekranın içinde kullanılabilen bileşenler listelenir. Ortak şablonları kullanan diğer paketlerin ekranları da menüde bulunur.
+- **Tüm bileşenler · Tek başına** düğmeler ve etiketler dahil tüm şablonları kendi ölçülerinde gösterir.
+- **Proje senaryoları** yalnızca sunucuda proje ve paket kimlikleriyle eşleşen yerel karşılaştırma ayarları bulunduğunda görünür. Bu ayarlar kaynak XML’lere ve dışa aktarılan arşive eklenmez.
 
 Web ve YouTrack aynı Atölye canlı aktarım yolunu kullanır. Gzip destekleyen izleyiciler, sahne güncellemelerini sıkıştırılmış akışta tek tek alır. Play komutları düz akışta iletilir. Ters vekilin her iki akışı da yanıtın tamamlanmasını beklemeden iletmesi gerekir.
 
@@ -50,18 +57,16 @@ YouTrack proje sekmesindeki **FairyGUI** düğmesi, kullanıcının o projedeki 
 
 1. Yerel Atölye’de FairyGUI projesini içe al ve adresindeki `workspace` UUID’sini kaydet.
 2. Aynı veri dizinini kullanan Atölye servisini bir HTTPS ters vekil arkasında çalıştır. Ters vekil, dışarıdaki `Host` başlığını yerel Node portuna iletmelidir. YouTrack sunucusu ve kullanıcıların tarayıcıları bu HTTPS adresine erişebilmelidir.
-3. Atölye servisinin ortamına aşağıdaki değerleri tanımla. `ALARGA`, YouTrack’in proje ayarlarında görünen **Project ID** değeridir. Project ID değişirse eşlemeyi de güncelle. [JetBrains Project API](https://www.jetbrains.com/help/youtrack/devportal/v1-Project.html)
+3. Atölye servisinin ortamına aşağıdaki değerleri tanımla. Örnekteki `PROJECT_ID` yerine YouTrack proje ayarlarında görünen **Project ID** değerini yaz. Project ID değişirse eşlemeyi de güncelle. [JetBrains Project API](https://www.jetbrains.com/help/youtrack/devportal/v1-Project.html)
 
    | Ortam değişkeni | Değer |
    | --- | --- |
    | `FAIRYBOARD_YOUTRACK_ORIGIN` | Atölye’nin HTTPS origin değeri, örneğin `https://atolye.example.org` |
    | `FAIRYBOARD_YOUTRACK_SECRET` | Ortak bağlantı anahtarı. 32 rastgele bayttan üretilen Base64URL değerini gizli ayar olarak sakla. |
-   | `FAIRYBOARD_YOUTRACK_WORKSPACES` | Proje eşlemesi, örneğin `{"ALARGA":"11111111-1111-1111-1111-111111111111"}` |
+   | `FAIRYBOARD_YOUTRACK_WORKSPACES` | Proje eşlemesi, örneğin `{"PROJECT_ID":"11111111-1111-1111-1111-111111111111"}` |
 
 4. `node scripts/package-youtrack.mjs` ile `outputs/atolye-youtrack.zip` dosyasını oluştur. ZIP’i **Administration → Apps → Add app → Upload ZIP file** üzerinden yükle ve uygulamayı ilgili projeye bağla. Paket YouTrack 2026.2 ve üzeri için tanımlıdır. [JetBrains uygulama yükleme ve projeye bağlama](https://www.jetbrains.com/help/youtrack/devportal/apps-quick-start-guide.html)
 5. YouTrack uygulama ayarlarında `fairyServiceOrigin` ve `fairyBridgeSecret` alanlarına servisteki değerleri gir. Proje sekmesinden düzenleyici ve izleyici oturumlarıyla açılışı doğrula. `READ_ISSUE` proje erişimi, `UPDATE_ISSUE` düzenleme yetkisi sağlar. Açılış bağlantısı tek kullanımlıktır ve Atölye kullanıcı oturumunu güvenli bir çerezle sürdürür. [JetBrains gizli uygulama ayarları](https://www.jetbrains.com/help/youtrack/devportal/app-settings.html#secret-settings)
-
-Çalışma alanı yetkileri, tek kullanımlık bağlantı ve ekip imleçlerinin kimliği `node --test tests/fairy-youtrack.test.mjs` ile yerelde sınanabilir.
 
 Atölye oturumu en fazla dört saat geçerlidir. YouTrack aynı kullanıcıyı aynı proje için izleyici olarak yeniden doğruladığında servis, o proje için daha önce verdiği düzenleyici oturumlarını ve henüz kullanılmamış düzenleyici bağlantılarını iptal eder. Servis, YouTrack’teki yetki değişikliğini yeni bir doğrulama geldiğinde öğrenir.
 

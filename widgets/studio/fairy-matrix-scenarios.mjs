@@ -1,172 +1,8 @@
 import { instanceControllerBindings, readController } from "./fairy-controller-data.mjs";
 import { t } from "./fairy-i18n.mjs";
 import { controllerState, gearAppearance } from "./fairy-preview.mjs";
+import { isScreen, projectScreens } from "./fairy-project-screens.mjs";
 
-const settingsCase = (title, section, document = "0", view = "1", deleteAccount = "1") =>
-  ["Ayarlar / " + title, "compSettings.xml", [["controllerSettings", section], ["controllerAccountDelete", deleteAccount],
-    ["controllerLegalOptions", document], ["controllerLegalView", view]]];
-
-// Workbook recipes and distinct screens authored in the host components.
-export const matrixScenarioPackages = {
-  LobbyPackage: { host: "pageHome.xml", cases: [
-    ["Ana menü", "pageHome.xml", [["controllerHomeFlow", "10"]]],
-    ["Sunucu seçimi", "compServer.xml", [["controllerHomeFlow", "10"], ["c1", "1"]]],
-    ["Seçili sunucu", "compServer.xml", [["controllerHomeFlow", "10"], ["c1", "0"]]],
-    ["Giriş", "compLogin.xml", [["controllerHomeFlow", "0"]]],
-    ["Kayıt", "compRegister.xml", [["controllerHomeFlow", "15"]]],
-    ["Kanal seçimi", "compChannel.xml", [["controllerHomeFlow", "7"]]],
-    ["Karakter seçimi", "compCharacterSelect.xml", [["controllerHomeFlow", "8"]]],
-    ["Karakter oluşturma", "compCharacterCreate.xml", [["controllerHomeFlow", "16"], ["cPage", "1"], ["cSkillTooltip", "1"]]],
-    ...[["Savaşçı", "2"], ["Suikastçı", "0"], ["Şaman", "3"]].map(([title, page]) =>
-      ["Karakter oluşturma / " + title, "compCharacterCreate.xml", [["controllerHomeFlow", "16"], ["cPage", page], ["cSkillTooltip", "1"]]]),
-    ["Karakter oluşturma / Yetenek ipucu kapalı", "compCharacterCreate.xml", [["controllerHomeFlow", "16"], ["cPage", "1"], ["cSkillTooltip", "0"]]],
-    ["Fraksiyon seçimi", "popupFaction.xml", [["c1", "0"], ["cFactions", "0"]]],
-    ["Fraksiyon seçimi / İkinci fraksiyon", "popupFaction.xml", [["c1", "1"], ["cFactions", "0"]]],
-    ["Karakter silme onayı", "compCharacterDelete.xml", []],
-  ]},
-  GamePackage: { host: "pageMainHud.xml", cases: [
-    ["Ana HUD / Harita", "pageMainHud.xml", [["controllerSegment", "0"]]],
-    ["Ana HUD / Filo", "pageMainHud.xml", [["controllerSegment", "1"]]],
-    ["Ana HUD / Görev", "pageMainHud.xml", [["controllerSegment", "2"]]],
-    ["HUD menüsü", "pageMainHud.xml", [["controllerSegment", "0"]]],
-    ["Atanabilirler", "compAssign.xml", [["controllerSegment", "0"]]],
-    ["Bildirim penceresi", "popupMessage.xml", [["controllerNoticeView", "1"], ["controllerNoticeSize", "0"]]],
-    ["Bildirim / Küçük", "popupMessage.xml", [["controllerNoticeView", "2"], ["controllerNoticeSize", "0"]]],
-    ["Bildirim / Orta", "popupMessage.xml", [["controllerNoticeView", "2"], ["controllerNoticeSize", "1"]]],
-    ["Bildirim / Büyük", "popupMessage.xml", [["controllerNoticeView", "2"], ["controllerNoticeSize", "2"]]],
-    ["Bildirim / Ayrıntılı", "popupMessage.xml", [["controllerNoticeView", "2"], ["controllerNoticeSize", "3"]]],
-    ["Gemi battı", "compSunk.xml", [["controllerSegment", "0"]]],
-    settingsCase("Grafik", "1"),
-    settingsCase("Ses", "5"),
-    settingsCase("Kamera", "3"),
-    settingsCase("Arayüz", "0"),
-    settingsCase("Oyun", "4"),
-    ...[["Kullanım Şartları", "0"], ["Gizlilik Politikası", "1"], ["Oyun Kuralları", "8"]].flatMap(([title, page]) => [
-      settingsCase(page === "0" ? "Yasal" : "Yasal / " + title, "9", page),
-      settingsCase("Yasal / " + title + " / Genişletilmiş", "9", page, "0"),
-    ]),
-    settingsCase("Hesap silme onayı", "9", "0", "1", "0"),
-    ["Yetenek listesi", "compSkill.xml", [["controllerSkillSelectDetail", "0"]]],
-    ["Yetenek ayrıntısı", "compSkill.xml", [["controllerSkillSelectDetail", "1"]]],
-    ["Filo oluşturma", "compParty.xml", [["c1", "0"], ["cModal", "0"], ["cExperience", "0"], ["cPartyType", "0"]]],
-    ["Filo ayarları", "compParty.xml", [["c1", "1"], ["cModal", "0"], ["cExperience", "0"], ["cPartyType", "0"]]],
-    ["Filo üyeleri", "compParty.xml", [["c1", "2"], ["cModal", "0"], ["cExperience", "0"], ["cPartyType", "0"]]],
-    ["Üye çıkarma onayı", "compParty.xml", [["c1", "2"], ["cModal", "1"], ["cExperience", "0"], ["cPartyType", "0"]]],
-    ["Lonca / Lobi", "compGuild.xml", [["controllerGuild", "0"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Müttefikler", "compGuild.xml", [["controllerGuild", "1"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Düşmanlar", "compGuild.xml", [["controllerGuild", "3"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / İttifak istekleri", "compGuild.xml", [["controllerGuild", "4"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Ayarlar", "compGuild.xml", [["controllerGuild", "13"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Günlük giriş", "compGuild.xml", [["controllerGuild", "5"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Bonus", "compGuild.xml", [["controllerGuild", "6"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Bağış", "compGuild.xml", [["controllerGuild", "7"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Üyeler", "compGuild.xml", [["controllerGuild", "8"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Depo", "compGuild.xml", [["controllerGuild", "9"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Lonca dizini", "compGuild.xml", [["controllerGuild", "10"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Lonca ayrıntısı", "compGuild.xml", [["controllerGuild", "15"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Lonca oluşturma", "compGuild.xml", [["controllerGuild", "11"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Oluşturma veya katılım sonrası", "compGuild.xml", [["controllerGuild", "12"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Lonca / Ödüller", "compGuild.xml", [["controllerGuild", "16"], ["controllerMemberAction", "0"], ["cGuildEmblem", "0"], ["cGuildDirectoryLayout", "0"]]],
-    ["Üye işlemleri", "compGuild.xml", [["controllerGuild", "8"], ["controllerMemberAction", "1"]]],
-    ["Amblem ve bayrak rengi", "compGuild.xml", [["controllerGuild", "0"], ["cGuildEmblem", "1"]]],
-    ["Lonca dizini / Izgara", "compGuild.xml", [["controllerGuild", "10"], ["cGuildDirectoryLayout", "1"]]],
-    ["Lonca dizini / Sayfalı ızgara", "compGuild.xml", [["controllerGuild", "10"], ["cGuildDirectoryLayout", "2"]]],
-    ["Üretim / Tümü", "componentCraft.xml", [["controllerTab", "0"]]],
-    ["Üretim / Favoriler", "componentCraft.xml", [["controllerTab", "1"]]],
-    ["Üretim / Zırh", "componentCraft.xml", [["controllerTab", "2"]]],
-    ["Görev listesi", "compQuest.xml", [["controllerQuest", "0"], ["controllerQuestType", "4"], ["cQuestTracking", "0"]]],
-    ["Görev ayrıntısı", "compQuest.xml", [["controllerQuest", "1"], ["controllerQuestType", "4"], ["cQuestTracking", "0"]]],
-    ["Görev ayrıntısı / Takip açık", "compQuest.xml", [["controllerQuest", "1"], ["controllerQuestType", "4"], ["cQuestTracking", "1"]]],
-    ["Görevler / Ana", "compQuest.xml", [["controllerQuest", "1"], ["controllerQuestType", "0"], ["cQuestTracking", "0"]]],
-    ["Görevler / Yan", "compQuest.xml", [["controllerQuest", "1"], ["controllerQuestType", "1"], ["cQuestTracking", "0"]]],
-    ["Görevler / Zindan", "compQuest.xml", [["controllerQuest", "1"], ["controllerQuestType", "5"], ["cQuestTracking", "0"]]],
-    ["Görevler / Etkinlik", "compQuest.xml", [["controllerQuest", "1"], ["controllerQuestType", "3"], ["cQuestTracking", "0"]]],
-    ["Görevler / Hazine", "compQuest.xml", [["controllerQuest", "1"], ["controllerQuestType", "6"], ["cQuestTracking", "0"]]],
-    ["Tezgâh açma", "componentOfflineVending.xml", [["controllerVending", "0"]]],
-    ["Tezgâh satışı", "componentOfflineVending.xml", [["controllerVending", "1"]]],
-    ["Seçili posta", "compMail.xml", [["controllerInboxSelection", "1"]]],
-    ["Posta listesi", "compMail.xml", [["controllerInboxSelection", "0"]]],
-    ["Refinement paneli", "compRefinement.xml", [["controllerSegment", "0"]]],
-    ["Eşya ayrıntısı / Vending off", "compToolTip.xml", [["controllerVending", "0"], ["controllerInventoryPresentation", "1"], ["controllerRarity", "0"]]],
-    ["Eşya ayrıntısı / Vending on", "compToolTip.xml", [["controllerVending", "1"], ["controllerInventoryPresentation", "1"], ["controllerRarity", "0"]]],
-    ["Envanter / Ekipman", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "0"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Mühimmat", "compInventory.xml", [["controllerEquipment", "1"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "0"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Meslek ekipmanı", "compInventory.xml", [["controllerEquipment", "2"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "0"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Daraltılmış", "compInventory.xml", [["controllerEquipment", "3"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "0"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Eşya ayrıntısı", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "1"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "0"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Eşya karşılaştırması", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "2"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "0"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Efsun", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "1"], ["controllerInventoryLayout", "0"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Refinement", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "0"], ["cRefinement", "1"], ["controllerNumPad", "0"]]],
-    ["Envanter / Sayısal tuş takımı", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "5"], ["cRefinement", "0"], ["controllerNumPad", "1"]]],
-    ["Envanter / Geniş liste", "compInventory.xml", [["controllerEquipment", "3"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "1"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Aramalı liste", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "2"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Geniş liste ve eylem", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "4"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Tam görünüm", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "3"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Tezgâh hazırlığı", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "5"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Tezgâh envanteri", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "6"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Envanter / Takas envanteri", "compInventory.xml", [["controllerEquipment", "0"], ["controllerTooltip", "0"], ["controllerEfsun", "0"], ["controllerInventoryLayout", "7"], ["cRefinement", "0"], ["controllerNumPad", "0"]]],
-    ["Bilgi kartı / Ekipman", "compInventoryTooltipCard.xml", [["controllerContent", "0"], ["cUpgradeLevel", "1"]]],
-    ["Bilgi kartı / Tüketilebilir", "compInventoryTooltipCard.xml", [["controllerContent", "1"], ["cUpgradeLevel", "1"]]],
-    ...[["Oyuncular arası takas", "0", "0"], ["Takas / Karşı taraf kilitli", "1", "0"],
-      ["Takas / Oyuncu kilitli", "0", "1"], ["Takas / İki taraf da kilitli", "1", "1"]].map(([title, partnerLock, playerLock]) =>
-      [title, "compTrading.xml", [["controllerPartnerClass", "0"], ["controllerPartnerLock", partnerLock], ["controllerPlayerClass", "0"], ["controllerPlayerLock", playerLock], ["controllerSegment", "0"]]]),
-    ["Takas hesap makinesi", "compTradeCalculator.xml", [["cTradeNumPad", "1"]]],
-    ["Meslek bilgileri", "compJobInfo.xml", [["controllerSegment", "0"]]],
-    ...[["Balıkçılık / Bekleme", "1", "1", "0", "0", "0"], ["Balıkçılık / Isırma", "1", "2", "0", "0", "0"],
-      ["Balıkçılık / Mücadele", "1", "3", "0", "0", "0"], ["Toplama", "2", "0", "1", "0", "0"],
-      ["Madencilik", "3", "0", "0", "2", "0"], ["Meslek sonucu", "0", "0", "0", "0", "1"]]
-      .map(([title, job, fishing, glitter, mine, result]) => [title, "compJobs.xml", [["controllerSegment", "0"],
-        ["controllerJob", job], ["controllerFishing", fishing], ["controllerGlitter", glitter], ["controllerMine", mine], ["controllerResult", result]]]),
-    ["Ganimet toplama", "CompPickUp.xml", [["controllerSegment", "0"]]],
-    ["Tümü / Sekmeler açık", "compChat.xml", [["controllerChatTabs", "0"], ["controllerTabController", "1"]]],
-    ["Tümü / Sekmeler kapalı", "compChat.xml", [["controllerChatTabs", "0"], ["controllerTabController", "0"]]],
-    ["Yerel / Sekmeler açık", "compChat.xml", [["controllerChatTabs", "1"], ["controllerTabController", "1"]]],
-    ["Yerel / Sekmeler kapalı", "compChat.xml", [["controllerChatTabs", "1"], ["controllerTabController", "0"]]],
-    ["Global / Sekmeler açık", "compChat.xml", [["controllerChatTabs", "2"], ["controllerTabController", "1"]]],
-    ["Global / Sekmeler kapalı", "compChat.xml", [["controllerChatTabs", "2"], ["controllerTabController", "0"]]],
-    ["Özel mesaj / Sekmeler açık", "compChat.xml", [["controllerChatTabs", "6"], ["controllerTabController", "1"]]],
-    ["Özel mesaj / Sekmeler kapalı", "compChat.xml", [["controllerChatTabs", "6"], ["controllerTabController", "0"]]],
-    ["Lonca / Sekmeler açık", "compChat.xml", [["controllerChatTabs", "5"], ["controllerTabController", "1"]]],
-    ["Lonca / Sekmeler kapalı", "compChat.xml", [["controllerChatTabs", "5"], ["controllerTabController", "0"]]],
-    ["Filo / Sekmeler açık", "compChat.xml", [["controllerChatTabs", "4"], ["controllerTabController", "1"]]],
-    ["Filo / Sekmeler kapalı", "compChat.xml", [["controllerChatTabs", "4"], ["controllerTabController", "0"]]],
-    ["Fraksiyon / Sekmeler açık", "compChat.xml", [["controllerChatTabs", "3"], ["controllerTabController", "1"]]],
-    ["Fraksiyon / Sekmeler kapalı", "compChat.xml", [["controllerChatTabs", "3"], ["controllerTabController", "0"]]],
-    ["Karakter / Özellikler", "compCharacter.xml", [["controllerTab", "0"]]],
-    ["Karakter / İstatistikler", "compCharacter.xml", [["controllerTab", "1"]]],
-    ["Karakter / Dirençler", "compCharacter.xml", [["controllerTab", "2"]]],
-    ["Market / Alış", "compAuctionHouse.xml", [["cTaxPopup", "4"], ["cConfirmList", "0"], ["cCanelSale", "0"], ["cBuy", "0"], ["controllerFilterSorting", "0"], ["controllerMain", "0"]]],
-    ["Market / Satış", "compAuctionHouse.xml", [["cTaxPopup", "4"], ["cConfirmList", "0"], ["cCanelSale", "0"], ["cBuy", "0"], ["controllerFilterSorting", "0"], ["controllerMain", "1"]]],
-    ["Market / Filtreler", "compAuctionHouse.xml", [["cTaxPopup", "4"], ["cConfirmList", "0"], ["cCanelSale", "0"], ["cBuy", "0"], ["controllerFilterSorting", "1"], ["controllerMain", "0"]]],
-    ["Market / Satışı iptal etme", "compAuctionHouse.xml", [["cTaxPopup", "4"], ["cConfirmList", "0"], ["cCanelSale", "1"], ["cBuy", "0"], ["controllerFilterSorting", "0"], ["controllerMain", "1"]]],
-    ["Market / İlan onayı", "compAuctionHouse.xml", [["cTaxPopup", "4"], ["cConfirmList", "1"], ["cCanelSale", "0"], ["cBuy", "0"], ["controllerFilterSorting", "0"], ["controllerMain", "1"]]],
-    ["Market / Vergi bilgisi", "compAuctionHouse.xml", [["cTaxPopup", "2"], ["cConfirmList", "0"], ["cCanelSale", "0"], ["cBuy", "0"], ["controllerFilterSorting", "0"], ["controllerMain", "0"]]],
-    ["Market / Satın alma penceresi", "compAuctionHouse.xml", [["cTaxPopup", "4"], ["cConfirmList", "0"], ["cCanelSale", "0"], ["cBuy", "1"], ["controllerFilterSorting", "0"], ["controllerMain", "0"]]],
-    ["NPC / Diyalog", "compNpc.xml", [["c1", "0"], ["controllerNpcBuyOrSell", "0"], ["controllerNpcSellPopup", "0"], ["controllerNpcInventoryTab", "0"]]],
-    ["NPC / Mağaza alış", "compNpc.xml", [["c1", "1"], ["controllerNpcBuyOrSell", "0"], ["controllerNpcSellPopup", "0"], ["controllerNpcInventoryTab", "0"]]],
-    ["NPC / Mağaza satış", "compNpc.xml", [["c1", "1"], ["controllerNpcBuyOrSell", "1"], ["controllerNpcSellPopup", "0"], ["controllerNpcInventoryTab", "0"]]],
-    ["NPC / Görev", "compNpc.xml", [["c1", "2"], ["controllerNpcBuyOrSell", "0"], ["controllerNpcSellPopup", "0"], ["controllerNpcInventoryTab", "0"]]],
-    ["NPC / Üretim", "compNpc.xml", [["c1", "3"], ["controllerNpcBuyOrSell", "0"], ["controllerNpcSellPopup", "0"], ["controllerNpcInventoryTab", "0"]]],
-    ["NPC / Refinement", "compNpc.xml", [["c1", "4"], ["controllerNpcBuyOrSell", "0"], ["controllerNpcSellPopup", "0"], ["controllerNpcInventoryTab", "0"]]],
-    ["NPC / Satış onayı", "compNpc.xml", [["c1", "1"], ["controllerNpcBuyOrSell", "1"], ["controllerNpcSellPopup", "1"], ["controllerNpcInventoryTab", "0"]]],
-    ["Oyuncu işlemleri", "CompPlayerAndPlayerInteractions.xml", [["controllerSegment", "0"]]],
-    ["Takas daveti", "CompInvitationAcceptOrDecline.xml", [["c1", "0"]]],
-    ["Düello daveti", "CompInvitationAcceptOrDecline.xml", [["c1", "1"]]],
-    ["Filo daveti", "CompInvitationAcceptOrDecline.xml", [["c1", "2"]]],
-    ["Lonca daveti", "CompInvitationAcceptOrDecline.xml", [["c1", "3"]]],
-  ]},
-  LoadingPackage: { host: "pageLoading.xml", cases: [
-    ["Yükleme görseli 1", "pageLoading.xml", [["cArtworks", "0"]]],
-    ["Yükleme görseli 2", "pageLoading.xml", [["cArtworks", "1"]]],
-    ["Yükleme görseli 3", "pageLoading.xml", [["cArtworks", "2"]]],
-    ["Yükleme görseli 4", "pageLoading.xml", [["cArtworks", "3"]]],
-    ["Yükleme görseli 5", "pageLoading.xml", [["cArtworks", "4"]]],
-    ["Yükleme görseli 6", "pageLoading.xml", [["cArtworks", "5"]]],
-    ["Yükleme görseli 7", "pageLoading.xml", [["cArtworks", "6"]]],
-  ]},
-};
-
-const identity = ({ packageId, id }) => packageId + "/" + id;
 const displayList = (snapshot) => snapshot.root.children.find(({ tag }) => tag === "displayList");
 const controllersOf = ({ root }) => new Map(root.children.filter(({ tag }) => tag === "controller")
   .map((node) => [node.attrs.name, readController(node)]));
@@ -185,43 +21,38 @@ export function matrixPreviewRoot(root, instance) {
     ? { ...display, children: [...display.children, instance] } : node) };
 }
 
-export function matrixHostPackages(catalog) {
-  return new Set((catalog.resources ?? []).filter((resource) =>
-    resource.kind === "component" && matrixScenarioPackages[resource.packageName]?.host === resource.name).map(({ packageName }) => packageName));
-}
+const hostedPagePrefix = "hosted-page:";
+const setting = (data, key) => data && Object.hasOwn(data, key) ? data[key] : undefined;
 
-export function createMatrixScenes(catalog, packageName, branch, loadComponent) {
-  const recipe = matrixScenarioPackages[packageName];
-  if (!recipe) return;
-  const all = new Map(catalog.resources.map((resource) => [resource.path, resource]));
-  const active = new Map();
-  for (const resource of all.values()) {
-    if (resource.kind !== "component" || resource.branch && resource.branch !== branch) continue;
-    const key = identity(resource);
-    if (resource.branch || !active.has(key)) active.set(key, resource);
-  }
-  const named = new Map([...active.values()].filter((resource) => resource.packageName === packageName)
-    .map((resource) => [resource.name, resource]));
-  const host = named.get(recipe.host);
-  if (!host) return;
-
-  const outgoing = new Map();
-  for (const edge of catalog.references ?? []) {
-    const owner = all.get(edge.path), base = all.get(edge.target);
-    if (!owner || !base || !["src", "url"].includes(edge.attribute) || active.get(identity(owner)) !== owner) continue;
-    const target = active.get(identity(base));
-    if (!target) continue;
-    if (!outgoing.has(owner.path)) outgoing.set(owner.path, []);
-    outgoing.get(owner.path).push({ ...edge, target: target.path });
-  }
-  const routes = new Map([[host.path, []]]), queue = [host.path];
-  for (const path of queue) for (const edge of outgoing.get(path) ?? []) {
-    if (routes.has(edge.target)) continue;
-    routes.set(edge.target, [...routes.get(path), edge]);
-    queue.push(edge.target);
-  }
-  const groups = Map.groupBy(recipe.cases, ([, name]) => name);
-  const resources = [...groups.keys()].map((name) => named.get(name)).filter(Boolean);
+export function createMatrixScenes(catalog, packageName, branch, loadComponent, { mode, linkedPath, replay } = {}) {
+  const { all, components, outgoing, roots, placements, hostsFor } = projectScreens(catalog, branch);
+  const items = components.filter(item => item.packageName === packageName);
+  if (!items.length) return;
+  const names = Map.groupBy(items, item => item.name);
+  // Profiles use filenames. Never guess between same-named templates in different folders.
+  const named = new Map([...names].filter(([, matches]) => matches.length === 1).map(([name, [item]]) => [name, item]));
+  const profile = catalog.matrixProfile;
+  const candidate = profile && profile.projectId === catalog.id &&
+    profile.packages.find(item => item.packageId === items[0].packageId);
+  const availableProfile = candidate && named.has(candidate.host) && candidate.cases.some(([, file]) => named.has(file));
+  const hosts = hostsFor(items);
+  if (replay) mode = replay.scenario.startsWith(hostedPagePrefix) ? replay.host : "profile";
+  const requestedHost = all.get(mode);
+  const explicit = requestedHost && hosts.find(item => item.id === requestedHost.id && item.packageId === requestedHost.packageId);
+  if (explicit) mode = explicit.path;
+  if (!explicit && mode !== "auto" && mode !== "standalone") mode = availableProfile ? "profile" : "auto";
+  const recipe = mode === "profile" ? candidate : undefined;
+  const selectedHost = recipe ? named.get(recipe.host) : explicit;
+  if (replay && selectedHost?.path !== replay.host) return;
+  const screens = items.filter(isScreen);
+  const routes = placements(selectedHost ? [selectedHost] : mode === "auto" ? roots(screens) : []);
+  const groups = recipe && Map.groupBy(recipe.cases, ([, name]) => name);
+  const linked = all.get(replay?.target ?? linkedPath);
+  const eligible = explicit ? items.filter(item => routes.has(item.path)) : items;
+  let resources = eligible;
+  if (groups) resources = [...groups.keys()].map(name => named.get(name)).filter(Boolean);
+  else if (mode !== "standalone" && eligible.some(isScreen)) resources = eligible.filter(item =>
+    isScreen(item) || linked && item.id === linked.id && item.packageId === linked.packageId);
   const overlayPaths = new Set(resources.map(({ path }) => path));
   const snapshots = new Map(), additionalRows = new Map(), scenePlans = new WeakMap();
 
@@ -237,14 +68,16 @@ export function createMatrixScenes(catalog, packageName, branch, loadComponent) 
     if (node.key !== edge.key) return false;
     const target = all.get(edge.target), owner = all.get(edge.path);
     if (edge.attribute === "src") return node.attrs.src === target.id && (node.attrs.pkg || owner.packageId) === target.packageId;
-    const address = target.packageName + "/" + target.name;
+    const source = all.get(edge.sourceTarget);
+    const address = source.packageName + "/" + source.name;
     return [target.packageId + target.id, address, address.replace(/\.[^.]+$/, "")]
       .some((value) => node.attrs.url === "ui://" + value);
   }
 
   async function plan(resource, [title, file, choices, scenario = title]) {
-    const route = routes.get(resource.path);
-    const external = !route && ["popupFaction.xml", "compTradeCalculator.xml"].includes(file);
+    const route = routes.route(resource.path);
+    const host = selectedHost ?? all.get(route?.[0]?.path ?? resource.path);
+    const external = !route && setting(recipe?.external, file);
     if (!route && !external) throw new Error(t("Ana ekran içindeki bileşen yolu bulunamadı.", "The component is no longer placed under the host screen."));
     const base = await snapshot(host.path);
     const stages = [{ snapshot: base, scope: "root", overrides: new Map() }];
@@ -257,28 +90,40 @@ export function createMatrixScenes(catalog, packageName, branch, loadComponent) 
 
     const rootStage = stages[0];
     const activeRootPath = route?.[0]?.target;
-    if (packageName === "GamePackage") {
+    if (recipe?.isolateOverlays) {
       for (const edge of outgoing.get(host.path) ?? []) {
         if (!overlayPaths.has(edge.target) || edge.target === activeRootPath) continue;
         const entry = displayList(base)?.children.find((node) => matchingReference(node, edge));
         show(rootStage, entry?.attrs.id, false);
       }
     }
-    if (title === "HUD menüsü") {
-      const entry = displayList(base)?.children.find(({ attrs }) => attrs.name === "groupBurgerMenu");
+    for (const name of setting(recipe?.showByScenario, title) ?? []) {
+      const entry = displayList(base)?.children.find(({ attrs }) => attrs.name === name);
       show(rootStage, entry?.attrs.id);
     }
 
     for (const edge of route ?? []) {
       const owner = stages.at(-1);
       const siblings = displayList(owner.snapshot)?.children ?? [];
-      const alternatives = (outgoing.get(edge.path) ?? []).filter(({ target }) => target === edge.target);
-      const authored = file === "compInventoryTooltipCard.xml" && edge.target === resource.path ? choices.find(([name]) => name === "controllerContent") : undefined;
-      const preferred = authored && siblings.find((node) => alternatives.some((match) => matchingReference(node, match)) && binding(node, authored[0]) === authored[1]);
+      const controller = setting(recipe?.instanceControllers, file);
+      const authored = controller && edge.target === resource.path && choices.find(([name]) => name === controller);
+      const preferred = authored && siblings.find((node) => binding(node, authored[0]) === authored[1] &&
+        outgoing.get(edge.path).some(match => match.target === edge.target && matchingReference(node, match)));
       const entry = preferred || siblings.find((node) => matchingReference(node, edge));
       if (!entry) throw new Error(t("Ana ekrandaki bileşen örneği bulunamadı.", "The host component instance could not be resolved."));
       show(owner, entry.attrs.id);
       owner.child = entry;
+      owner.gates = [...entry.children];
+      const visited = new Set();
+      let groupId = entry.attrs.group;
+      while (groupId && !visited.has(groupId)) {
+        visited.add(groupId);
+        const group = siblings.find(node => node.tag === "group" && node.attrs.id === groupId);
+        if (!group) break;
+        show(owner, groupId);
+        owner.gates.push(...group.children);
+        groupId = group.attrs.group;
+      }
       stages.push({ snapshot: await snapshot(edge.target), scope: owner.scope + "/" + entry.key, instance: entry, overrides: new Map() });
     }
 
@@ -295,8 +140,8 @@ export function createMatrixScenes(catalog, packageName, branch, loadComponent) 
         { key: key + ":0", tag: "relation", attrs: { target: "", sidePair: "center-center,middle-middle" }, children: [] },
       ] };
       stages.push({ snapshot: target, scope: "root/" + key, instance: previewInstance, overrides: new Map() });
-      if (file === "popupFaction.xml") rootStage.overrides.set("controllerHomeFlow", "8");
-      if (file === "compTradeCalculator.xml") show(rootStage, list.children.find(({ attrs }) => attrs.name === "compTrading")?.attrs.id);
+      for (const [name, page] of external.pages ?? []) rootStage.overrides.set(name, page);
+      for (const name of external.show ?? []) show(rootStage, list.children.find(({ attrs }) => attrs.name === name)?.attrs.id);
     }
 
     for (const stage of stages) stage.controllers = controllersOf(stage.snapshot);
@@ -305,12 +150,15 @@ export function createMatrixScenes(catalog, packageName, branch, loadComponent) 
       if (!owner) throw new Error(`${name} [${page}] · ` + t("Controller sayfası bulunamadı.", "Controller page was not found."));
       owner.overrides.set(name, page);
     }
-    for (const stage of stages) for (const gate of stage.child?.children ?? []) {
+    for (const stage of stages) for (const gate of stage.gates ?? []) {
       if (!["gearDisplay", "gearDisplay2"].includes(gate.tag) || !gate.attrs.pages) continue;
       const name = gate.attrs.controller;
       if (stage.overrides.has(name) || !stage.controllers.has(name)) continue;
       const model = stage.controllers.get(name), pages = gate.attrs.pages.split(",");
-      const current = binding(stage.instance, name) ?? model.selectedId;
+      const { root } = stage.snapshot;
+      stage.state ??= controllerState(root, stage.overrides, branch, undefined, undefined, undefined,
+        catalog.settings?.CustomProperties, [], undefined, [], false, instanceControllerBindings(stage.instance, root)).state;
+      const current = stage.state.get(name);
       const fallback = model.pages.find(({ id }) => pages.includes(id));
       if (fallback && !pages.includes(current)) stage.overrides.set(name, fallback.id);
     }
@@ -322,13 +170,14 @@ export function createMatrixScenes(catalog, packageName, branch, loadComponent) 
       [name, { type: "page", value: page }, undefined, scope]));
     const component = previewInstance ? { ...base, root: matrixPreviewRoot(base.root, previewInstance) } : base;
     return { name: title, description: labels.join(" · "), editorPath: host.path, editorView: { scenario, target: resource.path },
-      targetKey: rootStage.child?.key, resource: host, previewInstance,
+      targetKey: rootStage.child?.key, targetScope: stages.at(-1).scope, resource: host, previewInstance,
       options: { component, pages: rootStage.overrides, controllerSteps: steps, objectVisibility: visibility.get("root"), visibilityByScope: visibility } };
   }
 
   async function discoverAuthoredRows(resource, curated) {
-    const route = routes.get(resource.path);
-    if (!route && !["popupFaction.xml", "compTradeCalculator.xml"].includes(resource.name)) return [];
+    const route = routes.route(resource.path);
+    const host = selectedHost;
+    if (!route && !setting(recipe.external, resource.name)) return [];
     const model = await snapshot(resource.path);
     const elements = displayList(model)?.children ?? [];
     const edge = route?.at(-1);
@@ -400,8 +249,45 @@ export function createMatrixScenes(catalog, packageName, branch, loadComponent) 
     return scenePlans.get(row);
   }
 
+  // Resolve the enclosing screen once per visible component. Only the pages
+  // in the current grid need controller steps, regardless of the device count.
+  async function placement(resource) {
+    if (!routes.nested(resource.path)) return;
+    const base = await plan(resource, [resource.name, resource.name, []]);
+    const { root } = await snapshot(resource.path);
+    const controllers = controllersOf({ root });
+    return {
+      host: base.resource, root,
+      page(name, id) {
+        const model = controllers.get(name);
+        const page = model?.pages.find(item => item.id === id);
+        if (name === null && id === null) {
+          if ([...controllers.values()].some(item => item.attrs.name && item.pages.length > 1)) return;
+        } else if (!page || !name || model.pages.length < 2) return;
+        const scenario = hostedPagePrefix + JSON.stringify([name, id]);
+        const options = { ...base.options };
+        if (page) options.controllerSteps = [...options.controllerSteps, [name, { type: "page", value: id }, undefined, base.targetScope]];
+        return { ...base, options, editorView: { scenario, target: resource.path },
+          name: page ? (model.attrs.alias || name) + " / " + (page.name || id) : resource.name };
+      },
+    };
+  }
+
+  const context = { host: selectedHost, resources, mode, hosts, hasProfile: !!availableProfile };
+  if (!recipe) return {
+    ...context, placement,
+    async scene(path, scenario) {
+      const item = resources.find(resource => resource.path === path);
+      if (!item || typeof scenario !== "string" || !scenario.startsWith(hostedPagePrefix)) return;
+      let values;
+      try { values = JSON.parse(scenario.slice(hostedPagePrefix.length)); } catch { return; }
+      if (!Array.isArray(values) || values.length !== 2) return;
+      return (await placement(item))?.page(...values);
+    },
+  };
+
   return {
-    host, resources,
+    ...context,
     scene(path, title) {
       const resource = resources.find((item) => item.path === path);
       const curated = groups.get(resource?.name);

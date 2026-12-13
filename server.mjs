@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createReadStream, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
+import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
@@ -67,6 +68,33 @@ const commonSettingsPath = 'settings/Common.json';
 const componentPreloadLimit = 48;
 const componentPreloadInput = 512 * 1024;
 const componentPreloadOutput = 1024 * 1024;
+
+// An optional local comparison preset is independent of the project source and exports.
+// Never interpret paths or executable code from an uploaded project description.
+const comparisonDirectory = join(process.env.LOCALAPPDATA || join(homedir(), '.config'), 'Atolye', 'profiles');
+
+export async function readMatrixProfile(catalog) {
+  if (!/^[a-zA-Z0-9_-]{1,96}$/.test(catalog.id)) return;
+  let profile;
+  try {
+    const file = join(comparisonDirectory, 'project-' + catalog.id + '.json');
+    profile = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn('Cannot load comparison preset:', error.message);
+    return;
+  }
+  if (profile?.projectId !== catalog.id || !Array.isArray(profile.packages)) return;
+  const ids = new Set(catalog.packages.map(item => item.id));
+  const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+  const pairs = value => Array.isArray(value) && value.every(pair => strings(pair) && pair.length === 2);
+  const packages = profile.packages.filter(recipe => ids.has(recipe?.packageId) &&
+    typeof recipe.host === 'string' && recipe.host && Array.isArray(recipe.cases) && recipe.cases.length &&
+    recipe.cases.every(row => Array.isArray(row) && typeof row[0] === 'string' && typeof row[1] === 'string' && pairs(row[2])) &&
+    Object.values(recipe.external ?? {}).every(item => item && typeof item === 'object' && pairs(item.pages ?? []) && strings(item.show ?? [])) &&
+    Object.values(recipe.showByScenario ?? {}).every(strings) &&
+    Object.values(recipe.instanceControllers ?? {}).every(name => typeof name === 'string'));
+  if (packages.length) return { projectId: catalog.id, packages };
+}
 
 function invalid(message) {
   return new RequestError(400, 'invalid_request', message);
@@ -973,7 +1001,8 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
       entry = { expires: now + 5 * 60 * 1000, compressed: new Map() };
       const discard = () => { if (catalogs.get(key) === entry) catalogs.delete(key); };
       entry.promise = inspect(state.files, file => readFile(store.blobPath(file.hash, file.size))).then(async catalog => {
-        const complete = await populateRasterSizes(catalog, state.files);
+        const [complete, profile] = await Promise.all([populateRasterSizes(catalog, state.files), readMatrixProfile(catalog)]);
+        if (profile) catalog.matrixProfile = profile;
         const value = { ...catalog, revision: state.revision, workspaceId: id, workspaceName: state.name, supportsCurrentBase: true };
         if (!complete || Buffer.byteLength(JSON.stringify(value)) > 2 * 1024 * 1024) discard();
         return value;

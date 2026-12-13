@@ -4,7 +4,7 @@ import { installMiddlePan } from "./fairy-viewport.mjs";
 import { initLanguage, locale, t } from "./fairy-i18n.mjs";
 import { matchesYouTrackSubject, youTrackSessionError } from "./fairy-youtrack-session.mjs";
 import { createMatrixArtworkImageIndex, installControllerMatrix, matrixArtworkSignature } from "./fairy-matrix.mjs";
-import { createMatrixScenes, matrixHostPackages } from "./fairy-matrix-scenarios.mjs";
+import { createMatrixScenes } from "./fairy-matrix-scenarios.mjs";
 
 initLanguage();
 const $ = (id) => document.getElementById(id);
@@ -481,6 +481,21 @@ function nameOf(resource) {
   return resource.name.replace(/\.xml$/i, "");
 }
 
+function renderMatrixHosts(context) {
+  const select = $("matrix-host");
+  select.disabled = !context;
+  const options = [new Option(t("Otomatik", "Automatic"), "auto"),
+    new Option(t("Tüm bileşenler · Tek başına", "All components · Standalone"), "standalone")];
+  if (context?.hasProfile) options.unshift(new Option(t("Proje senaryoları", "Project scenarios"), "profile"));
+  for (const host of context?.hosts ?? []) {
+    const label = host.path.split("/").slice(1).join(" / ").replace(/\.xml$/i, "");
+    options.push(new Option(label, host.path));
+  }
+  select.replaceChildren(...options);
+  select.value = context?.mode ?? "auto";
+  select.title = select.selectedOptions[0]?.textContent ?? "";
+}
+
 function renderGroups(preserveView = false) {
   if (!catalog) return;
   const groupSelect = $("board-group");
@@ -501,19 +516,21 @@ function renderGroups(preserveView = false) {
     const query = $("board-search").value.trim().toLocaleLowerCase(locale);
     const deviceProfiles = [...catalog.settings?.Adaptation?.devices ?? [], ...catalog.deviceProfiles ?? []];
     const atRevision = revision;
-    if (cache.packageName !== packageName || cache.branch !== branch) {
+    const mode = params.get("matrixHost"), linkedPath = params.get("component");
+    if (cache.packageName !== packageName || cache.branch !== branch || cache.mode !== mode || cache.linkedPath !== linkedPath) {
       cache.packageName = packageName;
       cache.branch = branch;
-      cache.context = createMatrixScenes(catalog, packageName, branch, (path) => loadComponent(path, atRevision));
+      cache.mode = mode;
+      cache.linkedPath = linkedPath;
+      cache.context = createMatrixScenes(catalog, packageName, branch, (path) => loadComponent(path, atRevision), { mode, linkedPath });
+      renderMatrixHosts(cache.context);
+      const linked = linkedPath && catalog.resources.find(({ path }) => path === linkedPath);
+      cache.preferredComponent = linked && cache.context?.resources.find(({ id, packageId }) => id === linked.id && packageId === linked.packageId)?.path;
     }
     const context = cache.context;
-    const related = context?.resources ?? groups().flatMap(([, resources]) => resources);
-    const linkedPath = params.get("component");
-    const linked = linkedPath && catalog.resources.find(({ path }) => path === linkedPath);
-    const preferredComponent = linked && related.find(({ id, packageId }) => id === linked.id && packageId === linked.packageId)?.path;
-    return matrix.render({ workspace: project.id, packageName, query, branch, deviceProfiles, preferredComponent, preferredDevice: params.get("device"),
-      host: context?.host, scenes: context?.scenes,
-      resources: context?.resources ?? related.filter((resource) => resource.path === preferredComponent || !resource.extension || resource.extension === "Component"),
+    return matrix.render({ workspace: project.id, packageName, query, branch, deviceProfiles, preferredComponent: cache.preferredComponent, preferredDevice: params.get("device"),
+      host: context?.host, scenes: context?.scenes, mode: context?.mode, placement: context?.placement,
+      resources: context?.resources ?? [],
       schedule(mount, resource, options, finished, sceneKey) {
         if (observer !== visibleCards) return;
         targets.set(mount, { resource, variant: branch, options, finished, sceneKey, thumbnails, pendingThumbnails, assets, assetUrls, imageIndex });
@@ -587,7 +604,7 @@ function renderGroups(preserveView = false) {
 function openPackage(preserveView = false) {
   for (const button of $("board-packages").children) button.setAttribute("aria-current", button.value === packageName);
   params.set("workspace", project.id);
-  params.set("package", packageName);
+  if (packageName) params.set("package", packageName); else params.delete("package");
   if (branch) params.set("branch", branch); else params.delete("branch");
   history.replaceState(null, "", "?" + params);
   const matrixLink = $("board-matrix");
@@ -647,6 +664,10 @@ if (matrix) scroll.addEventListener("scroll", settleMatrixScroll, { passive: tru
 $("board-editor").addEventListener("click", openInEditor);
 board.addEventListener("click", openInEditor);
 $("board-branch").addEventListener("change", () => { branch = $("board-branch").value; openPackage(); });
+if (matrix) $("matrix-host").addEventListener("change", (event) => {
+  params.set("matrixHost", event.target.value);
+  openPackage();
+});
 $("board-zoom").addEventListener("change", (event) => {
   const width = scroll.clientWidth - 72 - Math.max(0, groupCount - 1) * 7;
   if (event.target.value === "fit") boardPan.reset();
@@ -658,10 +679,12 @@ for (const [id, factor] of [["board-out", 1 / 1.2], ["board-in", 1.2]]) {
 scroll.addEventListener("wheel", zoomFromWheel, { passive: false });
 
 function renderBoardNavigation() {
-  const hostPackages = matrix && matrixHostPackages(catalog);
-  const packages = [...new Set(catalog.packages.map((item) => item.name))]
-    .filter((name) => !hostPackages?.size || hostPackages.has(name));
-  if (!packages.includes(packageName)) packageName = packages[0];
+  const packages = [...new Set(catalog.packages.map((item) => item.name))];
+  if (!packages.includes(packageName)) {
+    const withComponents = new Set(catalog.resources.filter(item => item.kind === "component" && !item.branch).map(item => item.packageName));
+    packageName = packages.find(name => withComponents.has(name)) ?? packages[0];
+    params.delete("matrixHost");
+  }
   const variants = (catalog.branches ?? []).filter(Boolean);
   if (!variants.includes(branch)) branch = "";
   const select = $("board-branch");
@@ -675,7 +698,11 @@ function renderBoardNavigation() {
     const button = el("button", "board-package", name);
     button.type = "button";
     button.value = name;
-    button.addEventListener("click", () => { packageName = name; openPackage(); });
+    button.addEventListener("click", () => {
+      if (packageName !== name) params.delete("matrixHost");
+      packageName = name;
+      openPackage();
+    });
     return button;
   }));
 }

@@ -1,2 +1,6 @@
 /.fairyboard/
 /outputs/
+/tests/
+/test/
+/profiles/
+*.cpuprofile
