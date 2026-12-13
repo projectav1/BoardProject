@@ -1052,6 +1052,26 @@ test("an expired unconfirmed Play batch yields to newer queued commands without 
   assert.ok(c.sent[2].interactionSequence > c.sent[1].interactionSequence);
 });
 
+test("local canvas pointer samples read fresh geometry without searching the side panels", () => {
+  const target = {}, pointer = { position: [300, 200], target };
+  const view = { left: 0, top: 0, width: 1000, height: 800 };
+  const art = { left: 100, top: 100, width: 400, height: 400 };
+  const panel = { contains: () => false };
+  const regions = new Map([["library", panel], ["inspector", panel], ["canvas", { contains: item => item === target }]]);
+  let searches = 0;
+  const source = moduleSource.slice(moduleSource.indexOf("  function coordinates()"), moduleSource.indexOf("  function schedule("));
+  const coordinates = runInNewContext(source + "\ncoordinates", {
+    pointer, regions, document: { elementFromPoint: () => target }, followedCanvas: () => null,
+    appFrame: () => view, canvasFrame: () => view, regionFrame: () => art, within: () => true,
+    regionElement(name) { if (name !== "canvas") searches++; return regions.get(name); },
+    toolbarCursorArea, toolbarCursorSelector, panelPopupCursorAt,
+  });
+  assert.deepEqual(Array.from(coordinates().point), [.5, .25]);
+  art.top = 150;
+  assert.deepEqual(Array.from(coordinates().point), [.5, .125]);
+  assert.equal(searches, 0);
+});
+
 test("closed follower side panels hide their cursors while central and toolbar screen fallbacks remain visible", () => {
   const workspace = { dataset: {} };
   const frame = { left: 0, top: 0, width: 1000, height: 800 };
@@ -1092,7 +1112,7 @@ test("mirrored panel pointers keep their target on a resized pane and disappear 
     closest: selector => selector.includes(".component-list") ? scroller : undefined };
   panel.querySelector = () => control;
   const followed = { id: "presenter", path: "assets/Test/Shown.xml", revision: 4,
-    viewport: { contains: () => false, getBoundingClientRect: () => view } };
+    viewport: { contains: () => false, getBoundingClientRect: () => assert.fail("panel cursors need no canvas measurement") } };
   const key = "view-presenter-1";
   const source = (start, end) => moduleSource.slice(moduleSource.indexOf(start), moduleSource.indexOf(end));
   const cursors = new Map();

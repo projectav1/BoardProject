@@ -128,7 +128,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     if (!layer.isConnected) document.body.append(layer);
     const view = appFrame();
     const followed = followedCanvas?.();
-    const clip = followed ? followed.viewport.getBoundingClientRect() : canvasFrame();
+    let clip;
     const frames = new Map();
     const rectangles = new Map();
     const controls = new Map();
@@ -151,16 +151,20 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const positions = [];
     for (const cursor of cursors.values()) {
       const { area, point, screen, target, liveId, canvasId, watchedCanvas, followedOnly } = cursor;
-      if (!frames.has(area)) frames.set(area, area === "canvas" && followed ? artFrame(followed.svg) : regionFrame(area));
       const matchesFollowed = (canvasId ?? liveId) === followed?.id &&
         (!watchedCanvas || watchedCanvas[0] === followed?.path && watchedCanvas[1] === followed?.revision);
       const side = area === "library" || area === "hierarchy" ? "fairyLayoutLibrary" : area === "inspector" ? "fairyLayoutInspector" : undefined;
       const visibleHere = (!followedOnly || matchesFollowed) && (!side || regions.get("workspace")?.dataset[side] !== "closed");
-      const frame = visibleHere && (area !== "canvas" || !followed || matchesFollowed) ? frames.get(area) : null;
+      if (!visibleHere || area === "canvas" && followed && !matchesFollowed) {
+        positions.push({ cursor, coordinate: null });
+        continue;
+      }
+      if (!frames.has(area)) frames.set(area, area === "canvas" && followed ? artFrame(followed.svg) : regionFrame(area));
+      const frame = frames.get(area);
       const popup = target && validPanelPopupCursorKey(target.key);
       let coordinate = !popup && frame && project(point, frame);
       let clippedAnchor = false;
-      if (visibleHere && target) {
+      if (target) {
         const match = cursorControl(area, target.key, popup);
         const bounds = boundsOf(match?.control);
         const region = boundsOf(match?.viewport);
@@ -171,9 +175,10 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
           clippedAnchor = true;
         }
       }
-      if (!popup && !clippedAnchor && visibleHere && area !== "canvas" && (!coordinate || !within(coordinate, view)) && screen) {
+      if (!popup && !clippedAnchor && area !== "canvas" && (!coordinate || !within(coordinate, view)) && screen) {
         coordinate = project(screen, view).map((axis, index) => Math.min(axis, (index === 0 ? view.width : view.height) - 1));
       }
+      if (area === "canvas") clip ??= followed ? followed.viewport.getBoundingClientRect() : canvasFrame();
       const visible = coordinate && within(coordinate, view) && (area !== "canvas" || within(coordinate, clip));
       positions.push({ cursor, coordinate: visible ? coordinate : null });
     }
@@ -325,10 +330,19 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       if (!point || !within(pointer.position, followed.viewport.getBoundingClientRect())) return null;
       return { area: "canvas", point, watchedCanvas: [followed.path, followed.revision] };
     }
-    const toolbarControl = target?.closest?.(toolbarCursorSelector);
+    // The canvas and toolbars are separate. Avoid searching every mirrored pane
+    // for each canvas sample, but keep measuring the current SVG after zoom/pan.
+    const onCanvas = target && regions.get("canvas")?.contains(target);
+    const toolbarControl = !onCanvas && target?.closest?.(toolbarCursorSelector);
     const toolbarKey = toolbarControl && "control:" + toolbarControl.id;
     const toolbarArea = toolbarCursorArea(toolbarKey);
-    let area = toolbarArea ?? [...regions.keys()].find((name) => target && regionElement(name)?.contains(target)) ?? "workspace";
+    let area = onCanvas ? "canvas" : toolbarArea;
+    if (!area && target) {
+      for (const name of regions.keys()) {
+        if (regionElement(name)?.contains(target)) { area = name; break; }
+      }
+    }
+    area ??= "workspace";
     let frame = toolbarArea ? frameOf(regions.get(area)) : regionFrame(area);
     if (area === "canvas" && frame && within(pointer.position, canvasFrame())) {
       const point = canvasPoint(frame);

@@ -34,7 +34,7 @@ function fixture() {
   const root = parseXml('<component><controller name="mode" pages="0,Home,1,Details,2,Confirm"/></component>');
   const selected = [];
   const state = {
-    document, element, readController, current: { path: "main.xml" }, statesSignature: undefined,
+    document, element, readController, current: { path: "main.xml" }, renderedStates: undefined,
     previewResult: { controllers: [{ name: "mode", selected: "0", home: "0" }] },
     pages: new Map([["mode", { type: "page", value: "0" }]]), previewInteractions: new Map(),
     editable: () => true, isCanvasEdit: () => true, effectiveRoot: () => root, $: () => strip,
@@ -77,6 +77,24 @@ test("controller selection preserves buttons and focus, and handlers use their c
   assert.deepEqual(selected.at(-1), ["mode", "1"]);
 });
 
+test("controller frames update the previous and next page buttons without rescanning the strip", () => {
+  const { state, strip } = fixture();
+  state.renderStates();
+  const choices = strip.querySelectorAll();
+  let scans = 0;
+  strip.querySelectorAll = () => { scans++; return choices; };
+  const writes = choices.map(choice => choice.writes);
+  for (let frame = 0; frame < 60; frame++) {
+    if (frame === 30) state.previewResult.controllers[0].selected = "2";
+    state.renderStates();
+  }
+  assert.equal(scans, 0);
+  assert.deepEqual(choices.map((choice, i) => choice.writes - writes[i]), [1, 0, 1]);
+  state.previewResult.controllers[0].selected = null;
+  state.renderStates();
+  assert.ok(choices.every(choice => choice.getAttribute("aria-pressed") === "false"));
+});
+
 test("controller structural changes rebuild the strip and refresh page titles and reset availability", () => {
   const { state, strip, root } = fixture();
   state.renderStates();
@@ -104,5 +122,5 @@ test("controller structural changes rebuild the strip and refresh page titles an
   assert.notEqual(strip.querySelectorAll()[0], prior);
   state.renderStates(null);
   assert.equal(strip.children.length, 0);
-  assert.equal(state.statesSignature, undefined);
+  assert.equal(state.renderedStates, undefined);
 });

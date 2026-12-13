@@ -11,7 +11,7 @@ const project = fileURLToPath(new URL("../", import.meta.url));
 const archivePath = resolve(process.argv[2] ?? join(project, "outputs", "atolye-youtrack.zip"));
 const paths = [
   "manifest.json", "entity-extensions.json", "settings.json", "backend.js",
-  "widgets/studio/index.html", "widgets/studio/fairy-i18n.mjs", "widgets/studio/fairy-uuid.mjs", "widgets/studio/byte_logo_white.png"
+  "widgets/studio/index.html", "widgets/studio/fairy-i18n.mjs", "widgets/studio/fairy-uuid.mjs"
 ];
 const manifest = JSON.parse(await readFile(join(project, "manifest.json"), "utf8"));
 for (const widget of manifest.widgets ?? []) {

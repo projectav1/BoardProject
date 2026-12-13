@@ -185,7 +185,7 @@ let retrySave = null;
 let renderId = 0, openId = 0, zoom = 1, dimensions = [0, 0], diagnostics = [];
 let editorOverflow = [0, 0, 0, 0];
 let fieldSequence = 0, stripMode = "";
-let statesSignature;
+let renderedStates;
 let controllerPreviewOwner, controllerPreviewTimer = 0;
 let controllerChangeOwner, controllerChanges = [];
 let controllerView = {};
@@ -1239,7 +1239,7 @@ function shareCanvas() {
     if (objectLocked(id)) views.set(id, { ...views.get(id), locked: true });
   }
   const scene = {
-    root, editing, selection: [...$("scene").querySelectorAll("[data-fairy-selected]")].map(({ dataset }) => dataset.fairyKey),
+    root, editing, selection: editing ? Array.from($("scene").querySelectorAll("[data-fairy-selected]"), ({ dataset }) => dataset.fairyKey) : [],
     panels: livePanels.snapshot(),
     options: { device, orientation, safeArea, showSafeArea, branch, transition, sampleValues, playing, colorSpace,
       playSession: playToken,
@@ -1288,6 +1288,7 @@ function queueLiveCanvas() {
 
 function shareGesture(gesture) {
   const wasMoving = Boolean(liveGesture);
+  if (!wasMoving && !gesture) return;
   liveGesture = gesture;
   if (!lastLivePaint || lastLivePaint.owner !== current || !editable()) return;
   if (wasMoving !== Boolean(gesture)) publishLiveCanvas();
@@ -1761,8 +1762,12 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
       }
       if (previous !== groupScope) selectNode("0");
     }
-    updateCanvasTools();
-    paintSelection();
+    // Play motion has no selectable layers. A selection repaint would also queue
+    // a full publication before the live motion sampler below can run.
+    if (!motionRoot || editing) {
+      updateCanvasTools();
+      paintSelection();
+    }
     paintObjectViews();
     renderStates(component.root);
     syncInstanceControllerFields();
@@ -2286,6 +2291,7 @@ async function closeComponentTab(path) {
       $("scene").replaceChildren();
       canvasPresence.refresh();
       $("object-tree").replaceChildren();
+      objectViewRows = [];
       $("canvas-size").textContent = "";
       $("canvas-message").textContent = t("Paketlerden bir bileşen seç.", "Select a component from the package library.");
       $("canvas-message").hidden = false;
@@ -2349,24 +2355,31 @@ function paintCanvasLocks(mount, locked) {
   }
 }
 
+let objectViewRows = [];
+
 function paintObjectViews() {
-  if (isCanvasEdit()) paintCanvasLocks($("scene"), objectLocked);
-  const visible = new Map(previewResult?.elements.map((entry) => [entry.id, entry.visible]));
-  for (const row of $("object-tree").querySelectorAll("[data-object-id]")) {
-    const id = row.dataset.objectId;
+  const editing = isCanvasEdit();
+  if (editing) paintCanvasLocks($("scene"), objectLocked);
+  if (!objectViewRows.length) return;
+  const visible = new Map();
+  for (const entry of previewResult?.elements ?? []) visible.set(entry.id, entry.visible);
+  for (const controls of objectViewRows) {
+    const { id, row, sourceVisible } = controls;
     const shown = objectViews.get(id)?.visible ?? visible.get(id) ??
-      (row.dataset.sourceVisible === "true" && !(isCanvasEdit() && editorObjects[id]?.hidden));
+      (sourceVisible && !(editing && editorObjects[id]?.hidden));
     const locked = objectLocked(id);
-    row.classList.toggle("editor-hidden", !shown);
-    for (const [state, control, svg, label] of [
-      [shown, "visible", shown ? "eye" : "hidden", shown ? t("Tuvalde gizle", "Hide on canvas") : t("Tuvalde göster", "Show on canvas")],
-      [locked, "locked", locked ? "lock" : "unlock", locked ? t("Kilidi aç", "Unlock") : t("Kilitle", "Lock")],
-    ]) {
-      const button = row.querySelector('[data-object-control="' + control + '"]');
-      if (button.getAttribute("aria-pressed") === String(state)) continue;
-      button.setAttribute("aria-pressed", state);
-      button.title = label;
-      button.replaceChildren(icon(svg));
+    if (controls.shown !== shown) {
+      controls.shown = shown;
+      row.classList.toggle("editor-hidden", !shown);
+      controls.visible.setAttribute("aria-pressed", shown);
+      controls.visible.title = shown ? t("Tuvalde gizle", "Hide on canvas") : t("Tuvalde göster", "Show on canvas");
+      controls.visible.replaceChildren(icon(shown ? "eye" : "hidden"));
+    }
+    if (controls.isLocked !== locked) {
+      controls.isLocked = locked;
+      controls.locked.setAttribute("aria-pressed", locked);
+      controls.locked.title = locked ? t("Kilidi aç", "Unlock") : t("Kilitle", "Lock");
+      controls.locked.replaceChildren(icon(locked ? "lock" : "unlock"));
     }
   }
 }
@@ -2374,6 +2387,7 @@ function paintObjectViews() {
 function renderTree(root = current && (hasDraft() ? effectiveRoot(false) : current.root)) {
   if (!current) return;
   const fragment = document.createDocumentFragment();
+  const rows = [];
   const transitionsOnly = objectPane === "transitions";
   for (const tab of $("hierarchy-tabs").children) tab.setAttribute("aria-pressed", tab.dataset.objectPane === objectPane);
   $("hierarchy-filter").hidden = transitionsOnly;
@@ -2430,8 +2444,10 @@ function renderTree(root = current && (hasDraft() ? effectiveRoot(false) : curre
     row.append(main);
     const { id, visible } = node.attrs;
     if (id && drawable.has(node)) {
+      const controls = { id, row, sourceVisible: !["false", "0"].includes(visible) };
+      rows.push(controls);
       row.dataset.objectId = id;
-      row.dataset.sourceVisible = !["false", "0"].includes(visible);
+      row.dataset.sourceVisible = controls.sourceVisible;
       for (const [field, label] of [
         ["visible", t("Tuval görünümü", "Canvas visibility")],
         ["locked", t("Hareket kilidi", "Movement lock")],
@@ -2450,6 +2466,7 @@ function renderTree(root = current && (hasDraft() ? effectiveRoot(false) : curre
         }, null, "icon");
         toggle.dataset.objectControl = field;
         toggle.classList.add("object-toggle");
+        controls[field] = toggle;
         row.append(toggle);
       }
     }
@@ -2468,6 +2485,7 @@ function renderTree(root = current && (hasDraft() ? effectiveRoot(false) : curre
     ? t("Bu bileşende geçiş yok.", "This component has no transitions.")
     : t("Aramaya uyan öğe yok.", "No items match your search.")));
   $("object-tree").replaceChildren(fragment);
+  objectViewRows = rows;
   paintObjectViews();
 }
 
@@ -8345,7 +8363,7 @@ function renderStates(root = current && effectiveRoot()) {
   const hidden = !root;
   if (strip.hidden !== hidden) strip.hidden = hidden;
   if (!root) {
-    statesSignature = undefined;
+    renderedStates = undefined;
     if (strip.children.length) strip.replaceChildren();
     return;
   }
@@ -8359,20 +8377,24 @@ function renderStates(root = current && effectiveRoot()) {
   });
   const changedPages = pages.size > 0 || previewInteractions.size > 0;
   const signature = JSON.stringify([current.path, canEdit, changedPages, controls.map(({ selected, ...control }) => control)]);
-  if (signature === statesSignature) {
-    const selected = new Map(controls.map(({ key, selected }) => [key, selected]));
-    for (const choice of strip.querySelectorAll("[data-controller-page]")) {
-      const pressed = String(selected.get(choice.dataset.previewController) === choice.dataset.controllerPage);
-      if (choice.getAttribute("aria-pressed") !== pressed) choice.setAttribute("aria-pressed", pressed);
+  if (signature === renderedStates?.signature) {
+    for (const [index, { selected }] of controls.entries()) {
+      const row = renderedStates.rows[index];
+      if (row.selected === selected) continue;
+      row.buttons.get(row.selected)?.setAttribute("aria-pressed", "false");
+      row.buttons.get(selected)?.setAttribute("aria-pressed", "true");
+      row.selected = selected;
     }
     return;
   }
-  statesSignature = signature;
+  const rows = [];
   const focused = strip.contains(document.activeElement) ? document.activeElement.dataset : undefined;
   let restoreFocus;
   const fragment = document.createDocumentFragment();
   for (const control of controls) {
     const { key, name, alias, choices, selected, home } = control;
+    const buttons = new Map();
+    rows.push({ selected, buttons });
     const row = element("span", "state-control");
     row.setAttribute("role", "group");
     row.setAttribute("aria-label", alias || name);
@@ -8399,6 +8421,7 @@ function renderStates(root = current && effectiveRoot()) {
       }, null, "state-page");
       choice.dataset.previewController = key;
       choice.dataset.controllerPage = page.id;
+      buttons.set(page.id, choice);
       choice.setAttribute("aria-pressed", String(selected === page.id));
       choice.title = [label, page.remark, page.id === home && t("Yayın başlangıcı", "Published start")].filter(Boolean).join(" · ");
       if (focused?.previewController === key && focused.controllerPage === page.id) restoreFocus = choice;
@@ -8421,6 +8444,7 @@ function renderStates(root = current && effectiveRoot()) {
     void drawPreview();
   }, "undo", "quiet"));
   strip.replaceChildren(fragment);
+  renderedStates = { signature, rows };
   restoreFocus?.focus({ preventScroll: true });
 }
 

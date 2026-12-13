@@ -50,7 +50,6 @@ h1, h2, h3, p { margin: 0; }
 .identity { gap: 10px; }
 .top-actions { gap: 7px; flex: 0 0 auto; }
 .brand { display: inline-flex; align-items: center; gap: 9px; border: 0; background: transparent; padding: 3px 4px 3px 0; border-radius: 6px; font-weight: 720; letter-spacing: -.025em; font-size: 16px; white-space: nowrap; }
-.brand-mark { display: block; flex: none; width: 78px; height: 23px; object-fit: contain; }
 .brand-chevron { color: var(--muted); }
 .brand-chevron .svg-icon { width: 13px; height: 13px; }
 .top-divider { height: 22px; width: 1px; background: var(--line); flex: 0 0 auto; }
@@ -249,7 +248,7 @@ dialog::backdrop { background: #0009; }
   .inspector-toggle { display: inline-flex; }
   .workspace > .inspector { display: none; }
   .workspace.show-inspector > .inspector { position: absolute; inset: var(--panel-header) 0 var(--stage-footer) auto; display: flex; width: min(255px, 75vw); z-index: 4; box-shadow: var(--shadow); }
-  .brand > span:nth-child(2), .brand-chevron, .identity > .top-divider { display: none; }
+  .brand-chevron, .identity > .top-divider { display: none; }
   .document-title { max-width: 38vw; width: 160px; padding-inline: 4px; }
   .top-actions .button > span:not([data-icon]) { display: none; }
   .top-actions .button { min-width: 33px; padding: 6px; }
@@ -279,7 +278,6 @@ dialog::backdrop { background: #0009; }
   <header class="topbar">
     <div class="identity">
       <button type="button" class="brand" id="file-menu" aria-label="Atölye document menu" data-tr-aria-label="Atölye belge menüsü" aria-haspopup="true" aria-expanded="false">
-        <img class="brand-mark" src="byte_logo_white.png" alt="BYTE" width="78" height="23">
         <span>Atölye</span><span data-icon="chevron" class="brand-chevron" aria-hidden="true"></span>
       </button>
       <span class="top-divider" aria-hidden="true"></span>

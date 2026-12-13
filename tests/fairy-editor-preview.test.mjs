@@ -14,7 +14,7 @@ import { controllerState, groupFlag, numericResizeEdits, renderPreview, roundToE
 import { scrollMotionOptions } from "../widgets/studio/fairy-scroll.mjs";
 import { isSkeletonLoader, skeletonSourceDimensions, skeletonSourceFormat } from "../widgets/studio/fairy-skeleton.mjs";
 import { isTreeList } from "../widgets/studio/fairy-tree.mjs";
-import { buildCanvasGroups } from "../widgets/studio/fairy-hierarchy.mjs";
+import { buildCanvasGroups, buildObjectHierarchy } from "../widgets/studio/fairy-hierarchy.mjs";
 import { matrixPreviewRoot } from "../widgets/studio/fairy-matrix-scenarios.mjs";
 import { snapshotLiveXml } from "../widgets/studio/fairy-live-scene.mjs";
 import { assetPreviewUrl } from "../widgets/studio/fairy-image-binary.mjs";
@@ -352,6 +352,57 @@ test("selection repaint visits only changed layers until artwork is replaced", (
   assert.equal(scans, 2);
   assert.equal(writes.length, 1000);
   assert.ok(writes.some(([key, name, value]) => key === second.key && name === "tabindex" && value === "0"));
+});
+
+test("hierarchy repaints reuse the rendered controls and discard them when the tree changes", () => {
+  const root = parseXml('<component><displayList><graph id="a"/><graph id="b" visible="false"/></displayList></component>');
+  let scans = 0, writes = 0;
+  function element() {
+    const attributes = new Map();
+    return {
+      children: [], dataset: new Proxy({}, { set: (data, key, value) => Reflect.set(data, key, String(value)) }),
+      style: { setProperty() {} }, addEventListener() {},
+      classList: { add() {}, toggle() { writes++; } },
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      get childElementCount() { return this.children.length; },
+      setAttribute(key, value) { writes++; attributes.set(key, String(value)); },
+      getAttribute(key) { return attributes.get(key); },
+      querySelectorAll() { scans++; return this.children[0].children.filter(child => child.dataset.objectId); },
+      querySelector(selector) { scans++; return this.children.find(child => child.dataset.objectControl === selector.split('"')[1]); },
+    };
+  }
+  const tree = element();
+  const state = {
+    current: { root }, objectPane: "hierarchy", document: { createDocumentFragment: element }, element, button: element,
+    $: id => id === "object-tree" ? tree : { children: [], value: "" },
+    hasDraft: () => false, isCanvasEdit: () => false, buildObjectHierarchy, isTreeList,
+    objectViews: new Map(), editorObjects: {}, previewResult: undefined,
+    titleOf: node => node.tag, typeOf: node => node.tag, displayType: name => name, typeIcons: {}, icon: name => name,
+    selectedKeys: new Set(), collapsed: new Set(), t: (_tr, en) => en,
+  };
+  runInNewContext(section("function objectLocked(", "function canvasGroupRoot("), state);
+  state.renderTree();
+  const [, , first, second] = tree.children[0].children;
+  assert.equal(first.children.at(-2).children[0], "eye");
+  assert.equal(second.children.at(-2).children[0], "hidden");
+  scans = writes = 0;
+  state.paintObjectViews();
+  assert.deepEqual([scans, writes], [0, 0]);
+  state.previewResult = { elements: [{ id: "a", visible: false }, { id: "b", visible: true }] };
+  state.objectViews.set("b", { visible: false, locked: true });
+  state.paintObjectViews();
+  assert.equal(first.children.at(-2).children[0], "hidden");
+  assert.equal(second.children.at(-2).children[0], "hidden");
+  assert.equal(second.children.at(-1).children[0], "lock");
+  state.collapsed.add(root.children[0].key);
+  state.renderTree();
+  state.objectViews.clear();
+  state.paintObjectViews();
+  assert.equal(second.children.at(-1).children[0], "lock", "a detached row is left alone");
+  state.collapsed.clear();
+  state.renderTree();
+  assert.equal(tree.children[0].children.at(-1).children.at(-2).children[0], "eye");
 });
 
 test("hierarchy selection updates changed rows without visiting unselected rows", () => {
@@ -1537,6 +1588,30 @@ test("editor preserves committed handlers during in-place motion and renders new
   assert.equal(await state.drawPreview({ motionFrame: true }), true);
   assert.deepEqual(attempts.at(-1), [0, 0.5]);
   assert.deepEqual([publishes, samples], [2, 1]);
+});
+
+test("redrawn Play frames sample live motion without queuing an extra selection publication", async () => {
+  const root = parseXml('<component size="200,100"/>');
+  const state = editor(root, async () => ({ committed: true, size: [200, 100], elements: [] }));
+  state.editing = false;
+  state.playSession = { token: Symbol(), events: [] };
+  const calls = [];
+  state.updateCanvasTools = () => calls.push("tools");
+  state.paintSelection = () => { calls.push("selection"); state.queueLiveCanvas(); };
+  state.queueLiveCanvas = () => calls.push("publish");
+  state.queueLiveMotion = () => calls.push("sample");
+  await state.drawPreview();
+  assert.ok(calls.includes("tools") && calls.includes("publish"));
+  calls.length = 0;
+  await state.drawPreview({ motionFrame: true });
+  assert.deepEqual(calls.splice(0), ["sample"]);
+  state.playSession.events.push({ actions: [] });
+  await state.drawPreview({ motionFrame: true });
+  assert.deepEqual(calls.splice(0), ["publish"]);
+  state.editing = true;
+  state.playSession = undefined;
+  await state.drawPreview();
+  assert.ok(calls.includes("tools") && calls.includes("selection"));
 });
 
 test("preview reuses the saved source for redraws and applies pending edits in order", async () => {
