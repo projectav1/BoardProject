@@ -381,6 +381,11 @@ export function applyObservedPreviewButtons(mount, root, session, buttons) {
   return runtime && runtime.session === session ? runtime.applyObservedButtons?.(root, buttons) : undefined;
 }
 
+export function previewScrollOffsets(mount) {
+  // Panes replace each recorded position with a copy, so older samples stay immutable.
+  return [...previewScroll.get(mount)?.offsets ?? []];
+}
+
 export function previewObservation(mount) {
   const runtime = previewControllers.get(mount);
   const clips = runtime ? [...previewMedia.get(mount)?.clocks ?? []]
@@ -417,7 +422,7 @@ export function previewObservation(mount) {
       .filter((node) => !node.closest?.("[data-fairy-tooltip]"))
       .map((node) => node.getAttribute("data-fairy-face-alpha")))].sort().map((key) => [key, true]);
   return {
-    scroll: [...previewScroll.get(mount)?.offsets ?? []],
+    scroll: previewScrollOffsets(mount),
     controllers,
     buttons: [...mount.querySelectorAll("[data-fairy-play-key][data-fairy-button-state]")]
       .filter((node) => !node.closest?.("[data-fairy-tooltip]"))
@@ -4004,7 +4009,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       previousLoaderLayout: previous?.loaderLayout, controllerSteps: released ? undefined : controllerSteps.get(scope) };
   }
 
-  function changePage(context, controller, page, edit = {}, previous = context.state.get(controller)) {
+  function changePage(context, controller, page, edit = {}, previous = context.state.get(controller), source) {
     if (page !== undefined && previous !== page &&
         context.choices.get(controller)?.some((choice) => choice.id === page)) {
       if (controller === "expanded" && context.treeRow?.setExpanded) {
@@ -4014,9 +4019,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       }
       // A controller action may have changed the page since the last explicit click.
       context.inputs.delete(controller);
-      if (context.scrollKey === "root") options.onInteraction({ ...edit, controller, page });
+      if (context.scrollKey === "root") options.onInteraction({ ...edit, controller, page }, source);
       else if (edit.button !== undefined) options.onInteraction({ ...edit, controller, page, scope: context.scrollKey });
-      else if (edit.key === undefined) options.onInteraction({ key: controllerKey(context.scrollKey, controller), value: page });
+      else if (edit.key === undefined) options.onInteraction({ key: controllerKey(context.scrollKey, controller), value: page }, source);
       else {
         options.onInteraction({ key: controllerKey(context.scrollKey, controller), value: page, refresh: false });
         options.onInteraction(edit);
@@ -5471,7 +5476,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       if (page !== undefined && page !== pageBinding.id) {
         const previous = pageBinding.id;
         pageBinding.id = page;
-        changePage(context, pageBinding.controller, page, {}, previous);
+        changePage(context, pageBinding.controller, page, {}, previous, "scroll");
       }
     };
     const move = (values, report = true) => {
@@ -5480,7 +5485,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         [position[0], position[1]] = values;
         observe();
         update();
-        options.onObservationChange?.();
+        (options.onScrollChange ?? options.onObservationChange)?.();
       }
       if (report) reportPage(position);
       if (changed || scrollPlayback?.moving(key)) reveal?.();
@@ -8253,25 +8258,26 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
 
   const renderWindow = doc.defaultView;
   const renderClock = renderWindow?.performance;
-  let listWorkDeadline = renderClock ? renderClock.now() + 8 : 0;
+  const listWorkMs = playing ? 5 : 8;
+  let listWorkDeadline = renderClock ? renderClock.now() + listWorkMs : 0;
   let listPause;
 
-  async function mapListRows(rows, draw) {
+  async function mapListRows(rows, draw, batchSize = 16) {
     if (!current()) return null;
-    if (rows.length < 64 || !renderClock || !renderWindow.setTimeout) return Promise.all(rows.map(draw));
+    if (rows.length < batchSize * 4 || !renderClock || !renderWindow.setTimeout) return Promise.all(rows.map(draw));
     const result = [];
-    for (let start = 0; start < rows.length; start += 16) {
+    for (let start = 0; start < rows.length; start += batchSize) {
       if (listPause || renderClock.now() >= listWorkDeadline) {
         // Give input a task boundary while leaving the last committed scene visible.
         listPause ??= (renderWindow.scheduler?.yield?.() ??
           new Promise(resolve => renderWindow.setTimeout(resolve, 0))).then(() => {
-          listWorkDeadline = renderClock.now() + 8;
+          listWorkDeadline = renderClock.now() + listWorkMs;
           listPause = undefined;
         });
         await listPause;
         if (!current()) return null;
       }
-      const batch = await Promise.all(rows.slice(start, start + 16).map((row, index) => draw(row, start + index)));
+      const batch = await Promise.all(rows.slice(start, start + batchSize).map((row, index) => draw(row, start + index)));
       if (!current()) return null;
       result.push(...batch);
     }
@@ -8495,6 +8501,9 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
       matrix[5] += rowOrigin[1];
       return svgMatrix(matrix);
     }
+    // Keep template loading parallel. During Play, yield between smaller batches
+    // of component trees when a page change requires fresh artwork.
+    const paintBatchSize = playing ? 4 : 16;
     const children = await mapListRows([...folded, ...laidOut], async (item, index) => {
       if (index < folded.length) return drawComponent(item.contents, item.size, context.lineage, item.instanceOptions);
       const size = [item.width, item.height];
@@ -8626,7 +8635,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
         listenForRowRightClick(child, rowKey, () => revealClickedRow(item));
       }
       return child;
-    });
+    }, paintBatchSize);
     if (!children || !current()) return group;
     content.append(...children.filter(Boolean));
     if (scrollLayout) {

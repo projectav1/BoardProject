@@ -17,7 +17,8 @@ function sameArtworkDrafts(before, after) {
     return entry === previous || entry[0] === previous[0] && entry[1] === previous[1] && sameLiveXml(entry[2], previous[2]);
   }));
 }
-const controllerPages = ({ pages, observation }) => JSON.stringify([pages, observation?.controllers]);
+const canvasSignature = (selection, layout, frame, scroll) => JSON.stringify(selection) + "\n" + layout + "\n" + frame + "\n" + scroll;
+const finishedFrames = (observation) => (observation?.frames ?? []).every(([, frames]) => frames.every(({ active }) => active === false));
 const componentName = (path) => path.split("/").at(-1).replace(/\.xml$/i, "");
 const validPeer = (peer) => typeof peer?.id === "string" && peer.id && typeof peer.name === "string" &&
   typeof peer.path === "string" && peer.path && Number.isSafeInteger(peer.revision) && peer.revision > 0 &&
@@ -28,6 +29,13 @@ const playTarget = '[data-fairy-play-key]:is([role="button"], [role="option"], [
 const inputTarget = "[data-fairy-shared-input]";
 const separateOptions = ["observation", "showSafeArea", "templateDrafts"];
 const separateObservation = ["buttons", "frames", "safeLayouts", "scroll"];
+
+// Nested Controller overrides and single-select page indicators are stored as Play interactions.
+function pageInteraction([key, value]) {
+  if (key.includes(":controller:")) return typeof value === "string" || value?.type === "page" && typeof value.value === "string";
+  return typeof value?.controllerPage === "string" && Number.isInteger(value.anchor) &&
+    Array.isArray(value.rows) && value.rows.length === 1 && value.rows[0] === value.anchor && Object.keys(value).length === 3;
+}
 
 function sameLayoutFields(before, after, separate) {
   if (before === after) return true;
@@ -623,6 +631,25 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
     canvas.showSafeArea = show;
   }
 
+  // A page indicator or hovered row may repaint while the same list keeps moving.
+  // Require the same source and viewport. Only controller pages and button states may differ.
+  function canCarryScroll(canvas, target) {
+    const { observation } = target.view.scene.options;
+    return canvas.playing && canvas.gesture === "null" && !target.view.gesture && !pendingGesture?.value &&
+      canvas.scrollSignature !== target.scrollSignature && Array.isArray(observation?.scroll) &&
+      canvas.scrollLayoutSignature === target.scrollLayoutSignature && canvas.frameSignature === target.frameSignature &&
+      finishedFrames(observation);
+  }
+
+  function carryScroll(canvas, target) {
+    if (!applyScroll(canvas.mount, canvas.root, canvas.playSession, target.view.scene.options.observation.scroll)) return false;
+    // The page and version still describe this canvas, even if the presenter returns to it.
+    canvas.scrollSignature = target.scrollSignature;
+    canvas.scrollVersion = target.view.version;
+    canvas.signature = canvasSignature(null, canvas.layoutSignature, canvas.frameSignature, canvas.scrollSignature);
+    return true;
+  }
+
   function drawLatest(skippedFrame = false) {
     if (!latest || latest.view.version === failedVersion) return;
     const target = latest;
@@ -657,7 +684,17 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
       }
       return;
     }
-    if (pending || inputComposing()) return;
+    if (inputComposing()) return;
+    const scrollingDuringRender = sameSource && (pending || !sameLayout) && canCarryScroll(shown, target);
+    if (pending) {
+      if (!scrollingDuringRender) return;
+      if (!sameLayout) {
+        if (!deferObservedFrame()) carryScroll(shown, target);
+        return;
+      }
+      if (pending.layoutSignature === shown.layoutSignature) return;
+      discardPending();
+    }
     const displayed = shown;
     const motionAvailable = () => shown === displayed && !pending && !pendingInputs.size && !sliderGesture && !scrollGesture && !playPress;
     const observation = view.scene.options.observation;
@@ -668,8 +705,7 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
     // Completed transition samples describe the pose already painted on the canvas.
     const positionOrScrollSample = sameLayout && shown.playing &&
         shown.gesture === "null" && !view.gesture && (sameScroll ? motionAvailable()
-          : shown.frameSignature === frameSignature &&
-            (observation?.frames ?? []).every(([, frames]) => frames.every(({ active }) => active === false)));
+          : shown.frameSignature === frameSignature && finishedFrames(observation));
     if ((buttonSample || positionOrScrollSample) && deferObservedFrame()) return;
     queuedObservation = false;
     if (buttonSample && applyButtons(shown.mount, shown.root, shown.playSession, observation?.buttons)) {
@@ -691,12 +727,16 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
       showPresentedTooltip(shown.mount, view.tooltip);
       return;
     }
-    clearObservedFrame();
+    if (!sameLayout && scrollingDuringRender) {
+      if (!deferObservedFrame()) carryScroll(shown, target);
+    } else clearObservedFrame();
     // Keep SVG measurements available while staging a frame behind the visible one.
     const mount = create("div", "fairy-live-mount");
     mount.dataset.staging = "";
-    const prepared = { editing: view.scene.editing, playing: view.scene.options.playing };
-    const job = { signature, view, mount };
+    const prepared = { editing: view.scene.editing, playing: view.scene.options.playing, playSession: view.scene.options.playSession,
+      signature, root, templateDrafts, layoutSignature, buttonLayoutSignature, scrollSignature, frameSignature, mount,
+      pageSignature: target.pageSignature, scrollLayoutSignature: target.scrollLayoutSignature, gesture: JSON.stringify(view.gesture ?? null) };
+    const job = { mount, layoutSignature };
     pending = job;
     artwork.append(mount);
     void (async () => {
@@ -710,11 +750,17 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
       pending = undefined;
       if (inputComposing()) { cancelPreviewRender(mount); mount.remove(); return; }
       const sameArtwork = sameArtworkSource(latest, target);
-      const sameScene = latest.signature === signature && sameArtwork;
+      let sameScene = latest.signature === signature && sameArtwork;
       // Skip one superseded source or Controller frame, then allow progress during sustained edits.
       const skipFrame = success && !sameScene && shown && !skippedFrame &&
-        (!sameArtwork || controllerPages(view.scene.options) !== controllerPages(latest.view.scene.options));
-      if (!success || skipFrame || !sameScene && (shown?.version ?? 0) > view.version) {
+        (!sameArtwork || target.pageSignature !== latest.pageSignature);
+      // Bring a slow first paint or a replacement up to date before making it visible.
+      if (success && !skipFrame && !sameScene && sameArtwork && canCarryScroll(prepared, latest) && carryScroll(prepared, latest)) {
+        sameScene = prepared.signature === latest.signature;
+      }
+      // A replacement may have lost the pane. Do not rewind a newer offset already shown.
+      const wouldRewind = shown?.scrollVersion > view.version && prepared.scrollSignature !== latest.scrollSignature;
+      if (!success || skipFrame || !sameScene && (wouldRewind || (shown?.version ?? 0) > view.version)) {
         cancelPreviewRender(mount);
         mount.remove();
         if (!sameScene) drawLatest(skippedFrame || skipFrame);
@@ -745,8 +791,7 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
       if (interactive) artwork.removeAttribute("aria-hidden");
       else artwork.setAttribute("aria-hidden", "true");
       const mode = playing ? t("Oynatılıyor", "Playing") : undefined;
-      shown = { ...prepared, signature, root, templateDrafts, layoutSignature, buttonLayoutSignature, scrollSignature, frameSignature, mount,
-        version: presented.version, mode, playSession, showSafeArea,
+      shown = { ...prepared, version: presented.version, mode, showSafeArea,
         selection: scene.selection, gesture: JSON.stringify(presented.gesture ?? null) };
       syncSafeAreaGuide(shown, presented.scene.options.showSafeArea);
       syncNotes();
@@ -805,7 +850,8 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
     const movieClockOrigin = view.movieClock?.[0];
     const sameCanvas = previous && canvas.root === previous.root && canvas.options === previous.options &&
       canvas.selection === previous.selection && canvas.editing === previous.editing && movieClockOrigin === latest.view.movieClock?.[0];
-    let { layoutDevice, layoutSignature, buttonLayoutSignature, signature, scrollSignature, frameSignature } = latest ?? {};
+    let { layoutDevice, layoutSignature, buttonLayoutSignature, pageSignature, scrollLayoutSignature,
+      signature, scrollSignature, frameSignature } = latest ?? {};
     if (!sameCanvas) {
       const { observation, device } = canvas.options;
       const old = previous?.options;
@@ -824,11 +870,15 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
         sameLayoutFields(old, canvas.options, separateOptions) &&
         sameLayoutFields(oldObservation, observation, separateObservation);
       if (!sameButtonLayout) {
-        const { observation, showSafeArea, templateDrafts, ...options } = canvas.options;
+        const { observation, showSafeArea, templateDrafts, pages, interactions, ...options } = canvas.options;
         if (device !== layoutDevice) options.device = layoutDevice;
-        const { buttons, frames, safeLayouts, scroll, ...withoutButtons } = observation ?? {};
-        buttonLayoutSignature = JSON.stringify([options, observation && withoutButtons, canvas.editing ? null : canvas.selection,
+        const { buttons, frames, safeLayouts, scroll, controllers, ...layout } = observation ?? {};
+        const pageInputs = [], otherInputs = [];
+        for (const entry of interactions ?? []) (pageInteraction(entry) ? pageInputs : otherInputs).push(entry);
+        pageSignature = JSON.stringify([pages, controllers, pageInputs]);
+        scrollLayoutSignature = JSON.stringify([options, otherInputs, observation && layout, canvas.editing ? null : canvas.selection,
           canvas.editing, movieClockOrigin]);
+        buttonLayoutSignature = pageSignature + "\n" + scrollLayoutSignature;
       }
       if (!sameButtonLayout || buttons !== oldObservation?.buttons) {
         layoutSignature = JSON.stringify(buttons) + "\n" + buttonLayoutSignature;
@@ -837,10 +887,10 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
         frameSignature = JSON.stringify([frames, safeLayouts]);
       }
       if (!previous || scroll !== oldObservation?.scroll) scrollSignature = JSON.stringify(scroll);
-      signature = JSON.stringify(canvas.editing ? canvas.selection : null) + "\n" + layoutSignature + "\n" + frameSignature + "\n" + scrollSignature;
+      signature = canvasSignature(canvas.editing ? canvas.selection : null, layoutSignature, frameSignature, scrollSignature);
     }
     latest = { view, signature, root: canvas.root, templateDrafts: canvas.options.templateDrafts,
-      layoutDevice, layoutSignature, buttonLayoutSignature, scrollSignature, frameSignature };
+      layoutDevice, layoutSignature, buttonLayoutSignature, pageSignature, scrollLayoutSignature, scrollSignature, frameSignature };
     if (!view.tooltip || view.scene.options.playSession !== shown?.playSession) showPresentedTooltip(shown?.mount, null);
     if (!view.scene.options.playing || view.scene.options.playSession !== shown?.playSession) {
       clearPendingInputs();

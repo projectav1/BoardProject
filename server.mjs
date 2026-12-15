@@ -1593,9 +1593,15 @@ export function createServer({ source, editor, trustedLuaRoot, authorize = local
           if (changes.rootAttrs) rootDelta = { base: fieldVersions.root ?? sceneBase, edits: changes.rootAttrs };
           else if (Object.hasOwn(changes, 'root')) rootDelta = undefined;
           const { observationDelta, templateAttrs } = changes;
-          if (observationDelta || templateAttrs) optionsDelta = { base: fieldVersions.options ?? sceneBase,
-            changes: { ...(observationDelta && { observationDelta }), ...(templateAttrs && { templateAttrs }) } };
-          else if (Object.hasOwn(changes, 'options')) optionsDelta = undefined;
+          if (observationDelta || templateAttrs) {
+            // Observation fields replace whole arrays. A newer sample that covers all
+            // previous fields can also catch up a slow viewer directly from the older base.
+            const prior = optionsDelta?.changes;
+            const replacesPrior = observationDelta && prior?.observationDelta && !prior.templateAttrs &&
+              Object.keys(prior.observationDelta).every(key => Object.hasOwn(observationDelta, key));
+            optionsDelta = { base: replacesPrior ? optionsDelta.base : fieldVersions.options ?? sceneBase,
+              changes: { ...(observationDelta && { observationDelta }), ...(templateAttrs && { templateAttrs }) } };
+          } else if (Object.hasOwn(changes, 'options')) optionsDelta = undefined;
           fieldVersions = { ...fieldVersions };
           for (const field of Object.keys(changes)) {
             fieldVersions[field === 'rootAttrs' ? 'root' : field === 'observationDelta' || field === 'templateAttrs' ? 'options' : field] = live.version;

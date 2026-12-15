@@ -5,7 +5,7 @@ import { assetPreviewUrl } from "./fairy-image-binary.mjs";
 import { editCanvasHit } from "./fairy-hit-test.mjs";
 import {
   advancePreviewPositions, applyPreviewScrollGesture, cancelPreviewRender, cancelPreviewScrollGesture, controllerKey, dismissPreviewPopup, equivalentPreviewDevice, fairyObjectType, fairyObjectTypes, graphCornerRadii, groupFlag, indexResources, numericResizeEdits, previewControllerPage, previewDeviceProfile, previewObservation, previewProfileOrientation, previewViewport,
-  previewSliderControl, previewSoundTarget, readEditorControllerView, refreshPreviewClips, refreshPreviewSafeArea, renderPreview, roundToEven, setPreviewInputValue, stopPreviewStageSounds, storeEditorControllerView,
+  previewScrollOffsets, previewSliderControl, previewSoundTarget, readEditorControllerView, refreshPreviewClips, refreshPreviewSafeArea, renderPreview, roundToEven, setPreviewInputValue, stopPreviewStageSounds, storeEditorControllerView,
 } from "./fairy-preview.mjs";
 import { previewColorSpaceKey, readPreviewColorSpace } from "./fairy-blend.mjs";
 import { createControlPanel, isControlGear } from "./fairy-control.mjs";
@@ -1264,13 +1264,28 @@ function publishLiveCanvas() {
   if (snapshot[0] && liveGesture) canvasPresence.publishGesture(liveGesture);
 }
 
+function hasPublishedPlay() {
+  return playSession && current && lastLivePaint?.owner === current && lastLivePaint.playToken === playSession.token &&
+    publishedCanvas?.owner === current && publishedCanvas.workspaceId === workspace?.id;
+}
+
 function readLiveMotion() {
-  if (playSession && lastLivePaint?.playToken === playSession.token && publishedCanvas && publishedCanvas.owner === current &&
-      publishedCanvas.workspaceId === workspace?.id) return shareCanvas();
+  if (hasPublishedPlay()) return shareCanvas();
 }
 
 function queueLiveMotion() {
   if (!pendingLiveFrame && !pendingLivePublish) canvasPresence.queueLiveSample(readLiveMotion);
+}
+
+function readLiveScroll(playToken) {
+  if (hasPublishedPlay() && playSession.token === playToken && editable() && !canvasLiveView.followedCanvas()) {
+    return previewScrollOffsets($("scene"));
+  }
+}
+
+function queueLiveScroll() {
+  // A pending full publication samples the final offsets along with the controller and panels.
+  if (!pendingLiveFrame && !pendingLivePublish) canvasPresence.queueLiveScroll(readLiveScroll);
 }
 
 function queueLiveCanvas() {
@@ -1428,11 +1443,24 @@ function applyLivePlay(action) {
 
 function deliverLiveInteraction() {
   interactionFrame = interactionTimer = 0;
-  const { action, session, until } = receivedInteractions[0];
-  if (until < performance.now() || !editable() || action.path !== current?.path ||
-      action.revision !== current?.revision || canvasLiveView.followedCanvas()) receivedInteractions.shift();
-  else if (!busy && !opening && !previewRendering && !drag && !numberEdit && !numberCommit &&
-      !document.querySelector("dialog[open]")) {
+  // A network packet may carry several successive wheel steps or drag samples.
+  // Keep their order and timing for inertia without adding a frame of latency per step.
+  const deadline = performance.now() + 4;
+  for (let count = 0; count < 8 && receivedInteractions.length; count++) {
+    const { action, session, until } = receivedInteractions[0];
+    const now = performance.now();
+    const scrolling = action.kind === "play-scroll" || action.kind === "play-scroll-drag";
+    if (count && (now >= deadline || !scrolling)) break;
+    if (until < now || !editable() || action.path !== current?.path ||
+        action.revision !== current?.revision || canvasLiveView.followedCanvas()) {
+      receivedInteractions.shift();
+      continue;
+    }
+    if (busy || opening || drag || numberEdit || numberCommit || document.querySelector("dialog[open]")) break;
+    // The committed panes remain interactive while their page indicators are rebuilt.
+    // All other renders keep the normal input barrier.
+    if (previewRendering && !(scrolling && session && session === playSession && session.scrollRenderId !== undefined &&
+        session.scrollRenderId === renderId && hasPublishedPlay())) break;
     receivedInteractions.shift();
     if (["play", "play-press", "play-release", "play-scroll", "play-scroll-drag", "play-slider", "play-input"].includes(action.kind)) {
       if (session && session === playSession) applyLivePlay(action);
@@ -1630,7 +1658,7 @@ function refreshSafeAreaPreview(viewCenter) {
   return true;
 }
 
-async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = false, resizing, paintedResize, viewOrigin, viewCenter } = {}) {
+async function drawPreview({ motionFrame = false, scrollPage = false, numberFrame: numbersOnly = false, resizing, paintedResize, viewOrigin, viewCenter } = {}) {
   if (!current || !catalog) return;
   if (!resizing && drag?.resize) finishDrag(null, true, false);
   if (controllerPreviewOwner === current) motionFrame = numbersOnly = false;
@@ -1660,6 +1688,7 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
     return true;
   }
   const iteration = ++renderId;
+  if (scrollPage && playing) playing.scrollRenderId = iteration;
   const component = { ...owner, root };
   let publishedRoot = lastPaint?.sourceRoot === root ? lastPaint.root : undefined;
   const reuseResize = paintedResize && paintedResize === previewResult && !previewRendering && !playing && !steps.length &&
@@ -1699,6 +1728,7 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
           }
         },
         onObservationChange: queueLiveCanvas,
+        onScrollChange: playing ? () => queueLiveScroll() : undefined,
         onDiagnosticsChange: (items) => { if (diagnostics === items) updateWarnings(); },
         controllerSteps: steps,
         playSession: playing?.token,
@@ -1706,16 +1736,26 @@ async function drawPreview({ motionFrame = false, numberFrame: numbersOnly = fal
         motionEvents: batch,
         onSound: playing && ((sound) => previewSound(playing, sound)),
         onControllerState: playing && (() => { if (iteration === renderId && playing === playSession) renderStates(); }),
-        onInteraction: !playing ? undefined : ({ key, value, controller, page, button, scope, refresh, motion, sensitive }) => {
+        onInteraction: !playing ? undefined : ({ key, value, controller, page, button, scope, refresh, motion, sensitive }, source) => {
           if (playing !== playSession || current?.path !== component.path || current?.revision !== component.revision) return;
           if (motion) playing.events.push(motion);
           if (key !== undefined) {
             previewInteractions.set(key, value);
             if (sensitive) privatePlayFields.add(key); else privatePlayFields.delete(key);
-            queueLiveCanvas();
+            if (source !== "scroll") queueLiveCanvas();
           }
           if (controller !== undefined && page !== undefined) selectControllerPage(controller, page, button, scope);
-          if (refresh !== false && !motion) drawPreview();
+          if (source === "scroll") {
+            // Apply every page action in order, then paint once for the whole input packet.
+            const requestedAt = renderId;
+            if (playing.queuedScrollPage === requestedAt) return;
+            playing.queuedScrollPage = requestedAt;
+            queueMicrotask(() => {
+              if (playing.queuedScrollPage !== requestedAt) return;
+              playing.queuedScrollPage = undefined;
+              if (playing === playSession && current === owner && renderId === requestedAt) void drawPreview({ scrollPage: true });
+            });
+          } else if (refresh !== false && !motion) drawPreview();
           else if (motion) queuePlaybackFrame();
         },
       },

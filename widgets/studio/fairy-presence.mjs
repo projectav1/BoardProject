@@ -5,6 +5,7 @@ import { diffLiveScene, isLatestSharedSample, patchLiveScene } from "./fairy-liv
 
 const interval = 120;
 const liveInterval = 50;
+const scrollInterval = 16;
 const outgoingLimit = 20;
 const interactionBatchBytes = 6 * 1024;
 const dragSampleLimit = 32;
@@ -16,6 +17,7 @@ const unitPair = (value) => finitePair(value) && value.every((axis) => axis >= 0
 const mirroredAreas = new Set(["library", "hierarchy", "inspector", "states", "tabs"]);
 
 const isDragMove = (action) => action?.kind === "play-scroll-drag" && action.value.phase === "move";
+const isPlayScroll = (action) => action.kind === "play-scroll" || action.kind === "play-scroll-drag";
 
 export function enqueueCanvasInteraction(queue, action) {
   const tail = queue.at(-1);
@@ -383,7 +385,9 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       readNetworkRetry = false;
     }
     const last = lastRequestCanYield && workQueued ? lastUpdateRequest : lastRequest;
-    timer = setTimeout(sync, Math.max(delay, last + (presenceVersion === undefined ? interval : liveInterval) - now, retryAt - now));
+    const scrolling = sharesObservationDelta && (liveSample?.scroll || outgoing.some(isPlayScroll));
+    const spacing = presenceVersion === undefined ? interval : scrolling ? scrollInterval : liveInterval;
+    timer = setTimeout(sync, Math.max(delay, last + spacing - now, retryAt - now));
   }
 
   function resetAcknowledgment() {
@@ -404,11 +408,34 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   }
 
   function queueLiveSample(read) {
-    if (read === liveSample) return;
+    if (liveSample && !liveSample.scroll && liveSample.read === read) return;
     if ((context() || null) !== scope) refresh();
     if (!scope || publicationBlocked) return;
-    liveSample = read;
+    liveSample = { read };
     schedule(0, "update");
+  }
+
+  function queueLiveScroll(read) {
+    // A pending motion snapshot already reads the latest offsets alongside its other changes.
+    if (liveSample && (!liveSample.scroll || liveSample.read === read)) return;
+    if ((context() || null) !== scope) refresh();
+    const options = publication?.scene?.options;
+    if (!scope || publicationBlocked || watched || options?.playing !== true || !options.observation) return;
+    liveSample = { read, scroll: true };
+    schedule(0, "update");
+  }
+
+  function updateLiveScroll(read) {
+    const { scene } = publication;
+    const rows = read(scene.options.playSession);
+    if (!Array.isArray(rows)) return;
+    const previous = scene.options.observation.scroll;
+    if (previous?.length === rows.length && rows.every(([key, [x, y]], index) =>
+      previous[index][0] === key && previous[index][1][0] === x && previous[index][1][1] === y)) return;
+    // Detach the mutable offsets while retaining the rest of the committed Play scene.
+    const scroll = rows.map(([key, [x, y]]) => [key, [x, y]]);
+    const next = patchLiveScene(scene, { observationDelta: { scroll } });
+    publication = { ...publication, version: ++liveVersion, scene: next };
   }
 
   function updateLive(nextScene, dirty = false, tooltip = null) {
@@ -436,6 +463,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const next = scope && typeof id === "string" && id ? id : null;
     if ((watched?.id ?? null) === next) return;
     stopPresenceStream();
+    if (liveSample?.scroll) liveSample = undefined;
     outgoing.length = 0;
     pendingInteraction = undefined;
     watched = next ? { id: next, version: 0 } : undefined;
@@ -611,11 +639,14 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     if (!url || pending) return;
     if ((context() || null) !== scope) { refresh(); return; }
     if (liveSample) {
-      const read = liveSample;
+      const { read, scroll } = liveSample;
       liveSample = undefined;
       try {
-        const snapshot = read();
-        if (snapshot) updateLive(...snapshot);
+        if (scroll) updateLiveScroll(read);
+        else {
+          const snapshot = read();
+          if (snapshot) updateLive(...snapshot);
+        }
       } catch (error) {
         globalThis.reportError?.(error);
       }
@@ -638,6 +669,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const changes = scene && sharesSceneDelta && acknowledgedScene &&
       diffLiveScene(compatibleScene(acknowledgedScene), scene, sharesRootAttrs, sharesObservationDelta, sharesTemplateAttrs);
     const delta = changes && Object.keys(changes).length ? { base: acknowledgedSceneVersion, changes } : undefined;
+    // A fresh full snapshot can match the last scroll patch. Keep its scene base for metadata-only updates.
+    if (changes && !delta) scene = undefined;
     const live = update && (update.scene ? { version: update.version, dirty: update.dirty,
       ...(delta ? { delta } : { scene }), gesture: update.gesture,
       ...(serverClock && (sharesMoviePlayback && observed?.movies?.length || sharesSkeletonPlayback && observed?.skeletons?.length) &&
@@ -886,5 +919,5 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   window.addEventListener("blur", stopPointer);
   window.addEventListener("pagehide", () => { away = true; refresh(); });
   window.addEventListener("pageshow", () => { away = false; refresh(); });
-  return { refresh, position, publishLive, queueLiveSample, publishGesture, watchLive, interact, movieAge };
+  return { refresh, position, publishLive, queueLiveSample, queueLiveScroll, publishGesture, watchLive, interact, movieAge };
 }

@@ -268,8 +268,7 @@ export function createScrollPlayback(mount, unity = false) {
     }
   }
 
-  function local(viewport, x, y) {
-    const matrix = viewport.getScreenCTM();
+  function local(viewport, x, y, matrix = viewport.getScreenCTM()) {
     if (!matrix) return null;
     const m = matrix.inverse();
     const point = [f32(m.a * x + m.c * y + m.e), f32(m.b * x + m.d * y + m.f)];
@@ -331,14 +330,15 @@ export function createScrollPlayback(mount, unity = false) {
     if (event.pointerId === hold?.id && moveHold([event.clientX, event.clientY], event.timeStamp)) event.preventDefault();
   }
 
-  function moveHold(screen, time) {
+  function moveHold(screen, time, fixedPane) {
     const gesture = hold;
     let moved = false;
     for (const [key, drag] of gesture.drags) {
       if (hold !== gesture) break;
       if (gesture.owner !== undefined && gesture.owner !== key) continue;
       const pane = panes.get(key);
-      const coords = pane?.viewport.isConnected && local(pane.viewport, ...screen);
+      const coords = pane?.viewport.isConnected && local(pane.viewport, screen[0], screen[1],
+        fixedPane?.viewport === pane.viewport ? fixedPane.matrix : undefined);
       if (!coords) continue;
       if (!drag.dragging) {
         if (!crossedThreshold(gesture, pane, drag, coords.point)) continue;
@@ -384,8 +384,7 @@ export function createScrollPlayback(mount, unity = false) {
     pane.move(position);
   }
 
-  function scrollPoint([x, y]) {
-    const m = mount.firstElementChild?.getScreenCTM();
+  function scrollPoint([x, y], m = mount.firstElementChild?.getScreenCTM()) {
     const point = m && [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f];
     return point?.every(Number.isFinite) ? point : null;
   }
@@ -430,14 +429,19 @@ export function createScrollPlayback(mount, unity = false) {
       if (remote?.id !== id || remote.origin !== origin || remote.key !== key) return false;
       if (phase === "cancel") return cancelRemote();
       const bar = bars.get(key);
+      // Only the content moves inside a single pane. Read its geometry before the
+      // first transform write, but keep remeasuring nested panes as their parents move.
+      const stage = samples.length > 1 ? mount.firstElementChild?.getScreenCTM() : undefined;
+      const viewport = stage && hold?.drags.size === 1 && panes.get(key)?.viewport;
+      const fixedPane = viewport ? { viewport, matrix: viewport.getScreenCTM() } : undefined;
       for (const [index, [x, y, time]] of samples.entries()) {
         if (time < remote.elapsed) continue;
         const moved = x !== remote.point[0] || y !== remote.point[1];
         const terminal = phase === "end" && index === samples.length - 1;
         if (moved || !terminal) {
-          const point = scrollPoint([x, y]);
+          const point = scrollPoint([x, y], stage);
           if (!point) return cancelRemote();
-          if (hold?.id === remote) moveHold(point, time);
+          if (hold?.id === remote) moveHold(point, time, fixedPane);
           else bar?.move?.(point, remote.grab);
           remote.point = [x, y];
         }
