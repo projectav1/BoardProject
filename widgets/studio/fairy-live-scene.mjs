@@ -12,6 +12,7 @@ const snapshotRootLengths = new WeakMap();
 const snapshotDraftLengths = new WeakMap();
 const liveXmlNodes = new WeakMap();
 const projectedXml = new WeakSet();
+const projectedPanels = new WeakSet();
 
 // Editor XML nodes are replaced on edit, so snapshots can share unchanged subtrees.
 export function snapshotLiveXml(node) {
@@ -42,6 +43,19 @@ export function validLivePopupScroll(value) {
     value[0] >= 0 && value[0] <= 999999 && Number.isFinite(value[1]) && value[1] >= 0 && value[1] < 1;
 }
 
+// The editor has already sanitized the markup and reuses a panel set until a
+// value changes. Freeze its remaining fields so a scroll can share the HTML.
+export function freezeLivePanels(panels) {
+  if (panels.layout) Object.freeze(panels.layout);
+  if (panels.popupScroll) Object.freeze(panels.popupScroll);
+  if (panels.scroll) {
+    for (const point of Object.values(panels.scroll)) Object.freeze(point);
+    Object.freeze(panels.scroll);
+  }
+  projectedPanels.add(panels);
+  return Object.freeze(panels);
+}
+
 export function isLatestSharedSample(action) {
   return action?.kind === "play-input" && typeof action.value === "string" ||
     action?.kind === "play-slider" && typeof action.value === "number" || action?.kind === "popup-scroll";
@@ -49,7 +63,7 @@ export function isLatestSharedSample(action) {
 
 export function createLiveSceneSnapshot() {
   let sourceRoot, rootJSON, rootSnapshot, fieldsJSON, fieldSnapshot, snapshot;
-  let sourcePanels, panelsJSON, panelSnapshot;
+  let sourcePanels, panelKey, panelSnapshot;
   let sourceDrafts, draftParts, draftSnapshot;
   return ({ root, panels, ...fields }, templateDrafts) => {
     let rootChanged = false;
@@ -71,7 +85,8 @@ export function createLiveSceneSnapshot() {
         rootJSON = nextRootJSON;
       }
     }
-    const nextPanelsJSON = panels === sourcePanels && Object.isFrozen(panels) ? panelsJSON : JSON.stringify(panels);
+    const nextPanelKey = panels === sourcePanels && Object.isFrozen(panels) ? panelKey
+      : projectedPanels.has(panels) ? panels : JSON.stringify(panels);
     // The renderer supplies committed draft XML separately from per-frame options.
     const sameDrafts = templateDrafts === sourceDrafts || templateDrafts && templateDrafts.length === sourceDrafts?.length &&
       templateDrafts.every((draft, index) => draft === sourceDrafts[index]);
@@ -97,16 +112,16 @@ export function createLiveSceneSnapshot() {
     sourceRoot = root;
     sourcePanels = panels;
     sourceDrafts = templateDrafts;
-    if (snapshot && !rootChanged && nextPanelsJSON === panelsJSON && !draftsChanged && nextFieldsJSON === fieldsJSON) return snapshot;
-    if (nextPanelsJSON !== panelsJSON) panelSnapshot = nextPanelsJSON === undefined ? undefined : JSON.parse(nextPanelsJSON);
+    if (snapshot && !rootChanged && nextPanelKey === panelKey && !draftsChanged && nextFieldsJSON === fieldsJSON) return snapshot;
+    if (nextPanelKey !== panelKey) panelSnapshot = typeof nextPanelKey === "string" ? JSON.parse(nextPanelKey) : nextPanelKey;
     if (nextFieldsJSON !== fieldsJSON || draftsChanged) {
       fieldSnapshot = JSON.parse(nextFieldsJSON);
       if (draftSnapshot !== undefined) fieldSnapshot.options = { ...fieldSnapshot.options, templateDrafts: draftSnapshot };
     }
-    panelsJSON = nextPanelsJSON;
+    panelKey = nextPanelKey;
     fieldsJSON = nextFieldsJSON;
     snapshot = { ...(rootSnapshot === undefined ? {} : { root: rootSnapshot }), ...fieldSnapshot,
-      ...(panelsJSON === undefined ? {} : { panels: panelSnapshot }) };
+      ...(panelSnapshot === undefined ? {} : { panels: panelSnapshot }) };
     return snapshot;
   };
 }

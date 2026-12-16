@@ -698,20 +698,22 @@ export function installFairyLiveView({ viewport, roster, context, watch, panels,
     const displayed = shown;
     const motionAvailable = () => shown === displayed && !pending && !pendingInputs.size && !sliderGesture && !scrollGesture && !playPress;
     const observation = view.scene.options.observation;
-    const buttonSample = sameSource && shown.playing && shown.buttonLayoutSignature === buttonLayoutSignature &&
-        shown.frameSignature === frameSignature && shown.scrollSignature === scrollSignature &&
-        shown.gesture === "null" && !view.gesture && motionAvailable();
     const sameScroll = shown?.scrollSignature === scrollSignature;
+    const buttonSample = sameSource && !sameLayout && shown.playing && shown.buttonLayoutSignature === buttonLayoutSignature &&
+        shown.frameSignature === frameSignature && (sameScroll || scrollingDuringRender) &&
+        shown.gesture === "null" && !view.gesture && motionAvailable();
     // Completed transition samples describe the pose already painted on the canvas.
     const positionOrScrollSample = sameLayout && shown.playing &&
         shown.gesture === "null" && !view.gesture && (sameScroll ? motionAvailable()
           : shown.frameSignature === frameSignature && finishedFrames(observation));
     if ((buttonSample || positionOrScrollSample) && deferObservedFrame()) return;
     queuedObservation = false;
-    if (buttonSample && applyButtons(shown.mount, shown.root, shown.playSession, observation?.buttons)) {
+    if (buttonSample && applyButtons(shown.mount, shown.root, shown.playSession, observation?.buttons,
+      sameScroll ? undefined : observation.scroll)) {
       syncSafeAreaGuide(shown, showSafeArea);
       shown.signature = signature;
       shown.layoutSignature = layoutSignature;
+      shown.scrollSignature = scrollSignature;
       shown.version = view.version;
       showPresentedTooltip(shown.mount, view.tooltip);
       return;

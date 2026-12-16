@@ -343,21 +343,31 @@ function validLiveOrders(orders) {
   return true;
 }
 
+// Scene patches replace arrays. Reuse a validated array's cost only at the same
+// depth, and still charge its full contents to each new scene's node budget.
+const liveOptionArraySizes = new WeakMap();
 function validLiveOptions(options, previous) {
-  if (!presenceShape(options, liveOptions) || liveMapOptions.some(key => options[key] !== undefined && !liveMap(options[key])) ||
+  if (!presenceShape(options, liveOptions) || liveMapOptions.some(key =>
+      options[key] !== previous?.[key] && options[key] !== undefined && !liveMap(options[key])) ||
       (options.playing !== undefined && typeof options.playing !== 'boolean') ||
       (options.playSession !== undefined && (options.playing !== true || typeof options.playSession !== 'string' ||
         !uuidPattern.test(options.playSession))) ||
       (options.colorSpace !== undefined && options.colorSpace !== 'gamma' && options.colorSpace !== 'linear') ||
       (options.groupScope !== undefined && !liveControlText(options.groupScope, 1)) ||
-      (options.hiddenIds !== undefined && (!Array.isArray(options.hiddenIds) || options.hiddenIds.some(id => typeof id !== 'string')))) return false;
+      (options.hiddenIds !== previous?.hiddenIds && options.hiddenIds !== undefined &&
+        (!Array.isArray(options.hiddenIds) || options.hiddenIds.some(id => typeof id !== 'string')))) return false;
   const scopes = options.visibilityByScope;
-  if (scopes !== undefined && (!liveMap(scopes) || scopes.some(([scope, items]) =>
+  if (scopes !== previous?.visibilityByScope && scopes !== undefined && (!liveMap(scopes) || scopes.some(([scope, items]) =>
     scope.length > 500 || !liveScrollKeyPattern.test(scope) || !liveMap(items) || items.some(([id, view]) =>
       !liveControlText(id, 1) || !presenceShape(view, ['visible']) || typeof view.visible !== 'boolean')))) return false;
-  const observation = options.observation;
-  if (observation !== undefined && (!presenceShape(observation, liveObservationFields) ||
-      liveObservationFields.some(key => observation[key] !== undefined && !liveMap(observation[key])) ||
+  const sample = options.observation;
+  if (sample !== undefined && !presenceShape(sample, liveObservationFields)) return false;
+  // Only arrays retained from the last accepted server snapshot have already
+  // passed the field validators. Fresh JSON, including a full update, is checked.
+  const observation = sample && previous?.observation
+    ? Object.fromEntries(Object.entries(sample).filter(([key, value]) => value !== previous.observation[key]))
+    : sample;
+  if (observation && (Object.values(observation).some(value => !liveMap(value)) ||
       observation.controllers?.some(([, pages]) => !liveMap(pages)))) return false;
   if ((observation?.orders !== undefined && !validLiveOrders(observation.orders)) ||
       observation?.buttonProperties?.some(([scope, button]) =>
@@ -393,16 +403,26 @@ function validLiveOptions(options, previous) {
         !gear.sample.every(Number.isFinite) || typeof gear.displayLock !== 'boolean')) return false;
 
   let remaining = 12000;
-  function inspect(value, depth) {
+  function inspect(value, depth, reusable = false) {
     if (--remaining < 0 || depth > 16) return false;
     if (value === null || typeof value === 'boolean') return true;
     if (typeof value === 'string') return value.length <= liveStringLimit;
     if (typeof value === 'number') return Number.isFinite(value);
     if (Array.isArray(value)) {
-      return value.length <= liveNodeLimit && value.every(entry => inspect(entry, depth + 1));
+      if (value.length > liveNodeLimit) return false;
+      const known = reusable ? liveOptionArraySizes.get(value) : undefined;
+      if (known?.depth === depth) {
+        remaining -= known.descendants;
+        return remaining >= 0;
+      }
+      const before = remaining;
+      if (!value.every(entry => inspect(entry, depth + 1))) return false;
+      if (reusable) liveOptionArraySizes.set(value, { depth, descendants: before - remaining });
+      return true;
     }
+    // Only top-level options and observation fields can survive a delta independently.
     return presenceObject(value) && Object.entries(value).every(([key, entry]) =>
-      key.length <= 500 && !prototypeKeys.has(key) && inspect(entry, depth + 1));
+      key.length <= 500 && !prototypeKeys.has(key) && inspect(entry, depth + 1, depth === 0 || value === sample));
   }
   if (options.templateDrafts === undefined) return inspect(options, 0);
   const { templateDrafts, ...fields } = options;

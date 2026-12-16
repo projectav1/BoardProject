@@ -1,7 +1,7 @@
 import { browserUUID } from "./fairy-uuid.mjs";
 import { t } from "./fairy-i18n.mjs";
 import { validPanelPopupCursorKey } from "./fairy-cursor-controls.mjs";
-import { validLivePopupScroll } from "./fairy-live-scene.mjs";
+import { freezeLivePanels, validLivePopupScroll } from "./fairy-live-scene.mjs";
 
 const panes = {
   library: { root: "#packages-panel", scroller: ".component-list" },
@@ -31,6 +31,7 @@ const cursorAttribute = "data-fairy-panel-cursor";
 const partNames = new Set(["library-count", "warning-count"]);
 const maxMarkup = 60000;
 const maxPaneBytes = 120000;
+const panelOverscan = 180;
 const encoder = new TextEncoder();
 
 export function validPanelCursorKey(key) {
@@ -268,7 +269,9 @@ function safeTree(source, document, { control, viewport, read = false, maxNodes 
     gap.setAttribute("aria-hidden", "true");
     return gap;
   }
-  return copy(source, 0);
+  const result = copy(source, 0);
+  if (viewport) viewport.truncated = nodes < 0 || characters <= 0;
+  return result;
 }
 
 export function installFairyLivePanels({ document, onPublish, onInteract, onLayout, onPopupLayout, canEdit = () => false }) {
@@ -379,15 +382,26 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     source.addEventListener("input", changed, true);
     source.addEventListener("change", changed, true);
     source.addEventListener("toggle", changed, true);
-    target?.addEventListener("scroll", () => { changed(); if (menu) positionMenu(); }, { passive: true });
+    target?.addEventListener("scroll", () => {
+      part.scrolled = true;
+      if (!part.mirror) onPublish?.();
+      if (menu) positionMenu();
+    }, { passive: true });
     if (target && win.ResizeObserver) new win.ResizeObserver(changed).observe(target);
   }
 
   const scrollAt = (element) => element ? [Math.max(0, Math.round(element.scrollLeft)), Math.max(0, Math.round(element.scrollTop))] : [0, 0];
   function capture(part) {
-    if (!part.dirty || part.mirror && part.html !== undefined) return;
+    if ((!part.dirty && !part.scrolled) || (part.mirror && part.html !== undefined)) return;
+    part.scrolled = false;
+    part.scroll = scrollAt(part.target);
+    // Keep half of the captured margin ahead of the viewer. Compare with the
+    // last rebuilt window, so multiple small scrolls cannot drift past it.
+    if (!part.dirty && (!part.scroller || part.windowTop !== undefined &&
+        Math.abs(part.scroll[1] - part.windowTop) <= panelOverscan / 2)) return;
+    part.windowTop = undefined;
     const box = part.scroller && part.target?.getBoundingClientRect();
-    const viewport = box?.height ? { target: part.target, top: box.top - 180, bottom: box.bottom + 180, rects: new WeakMap() } : undefined;
+    const viewport = box?.height ? { target: part.target, top: box.top - panelOverscan, bottom: box.bottom + panelOverscan, rects: new WeakMap() } : undefined;
     for (const maxNodes of [900, 420, 160, 64]) {
       const controls = new Map();
       const root = safeTree(part.source, document, { viewport, maxNodes, control(element) {
@@ -399,11 +413,11 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
       if (html && html.length <= maxMarkup && encoder.encode(html).length <= maxPaneBytes) {
         part.html = html;
         part.controls = controls;
+        if (viewport && !viewport.truncated) part.windowTop = part.scroll[1];
         break;
       }
     }
     part.dirty = false;
-    part.scroll = scrollAt(part.target);
   }
 
   function snapshot() {
@@ -417,7 +431,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     }
     if (authorPopup && [...parts.values()].some((part) => part.controls.get(authorPopup)?.element.isConnected)) {
       output.popup = authorPopup;
-      output.popupScroll = menu.scrollAnchor;
+      if (menu.scrollAnchor) output.popupScroll = menu.scrollAnchor;
     }
     if (capturedPanels && capturedPanels.layout === layout && capturedPanels.popup === output.popup &&
         capturedPanels.popupScroll === output.popupScroll &&
@@ -425,12 +439,8 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
           const previous = capturedPanels.scroll[name];
           return capturedPanels[name] === output[name] && previous[0] === scroll[name][0] && previous[1] === scroll[name][1];
         })) return capturedPanels;
-    if (layout) Object.freeze(layout);
-    if (parts.size) {
-      for (const point of Object.values(scroll)) Object.freeze(point);
-      output.scroll = Object.freeze(scroll);
-    }
-    return capturedPanels = Object.freeze(output);
+    if (parts.size) output.scroll = scroll;
+    return capturedPanels = freezeLivePanels(output);
   }
 
   function mirrorAnchor(key) {

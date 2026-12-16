@@ -1930,6 +1930,7 @@ function renderLibrary(selectionOnly) {
   const previous = libraryRendering?.catalog === catalog && libraryRendering.storageKey === storageKey &&
     libraryRendering.revision === revision && libraryRendering.docked === docked ? libraryRendering : undefined;
   const selectedPath = current?.path;
+  const sameView = selectionOnly === true && previous?.filters === filters;
   let reveal = false;
   if (tree && current?.path && revealedLibraryPath !== current.path) {
     revealedLibraryPath = current.path;
@@ -1939,18 +1940,16 @@ function renderLibrary(selectionOnly) {
       reveal ||= !expandedLibrary.has(key);
       expandedLibrary.add(key);
     }
-    if (!reveal && selectionOnly === true && previous?.filters === filters) {
-      for (const [resource, record] of previous.rows) {
-        if (resource.path === selectedPath && record.row.closest("details:not([open])")) { reveal = true; break; }
-      }
-    }
+    // Search and package filters can open folders without persisting their state.
+    const selected = sameView && previous.rows.get(selectedPath);
+    if (selected) reveal = selected.some(({ row }) => row.closest("details:not([open])"));
   }
-  if (selectionOnly === true && previous?.filters === filters && (!tree || !query && !pkg && !reveal)) {
+  if (sameView && !reveal) {
     if (previous.selectedPath !== selectedPath) {
       const oldPath = previous.selectedPath;
       previous.selectedPath = selectedPath;
-      for (const [resource, record] of previous.rows) {
-        if (resource.path === oldPath || resource.path === selectedPath) paintLibraryRow(resource, record, previous);
+      for (const path of [oldPath, selectedPath]) {
+        for (const record of previous.rows.get(path) || []) paintLibraryRow(record, previous);
       }
     }
     return;
@@ -2033,7 +2032,7 @@ function imageThumbnail(resource, revision) {
   return thumb;
 }
 
-function paintLibraryRow(resource, { row, item, paintStar }, view) {
+function paintLibraryRow({ resource, row, item, paintStar }, view) {
   row.classList.toggle("selected", view.selectedPath === resource.path);
   if (view.docked) {
     const enabled = resource.kind === "component" && resource.path !== view.selectedPath;
@@ -2050,12 +2049,17 @@ function paintLibraryRow(resource, { row, item, paintStar }, view) {
 }
 
 function libraryRow(resource, view) {
-  const reused = view.previous?.get(resource);
-  if (reused) {
-    view.rows.set(resource, reused);
-    paintLibraryRow(resource, reused, view);
-    return reused.row;
-  }
+  // Multiple resource entries may refer to the same file. Reuse by identity,
+  // but update selection by path, including rows populated on folder expansion.
+  const record = view.previous?.get(resource.path)?.find(entry => entry.resource === resource)
+    ?? createLibraryRow(resource, view);
+  const rows = view.rows.get(resource.path);
+  if (rows) rows.push(record); else view.rows.set(resource.path, [record]);
+  paintLibraryRow(record, view);
+  return record.row;
+}
+
+function createLibraryRow(resource, view) {
   const row = element("div", "tree-row");
   const item = element("button", "row-main");
   const type = resource.extension || types[resource.kind] || ({ font: "Font", sound: "Sound" })[resource.kind] || resource.kind;
@@ -2093,10 +2097,7 @@ function libraryRow(resource, view) {
     star.title = label;
   }
   row.append(item, star);
-  const record = { row, item, paintStar };
-  paintLibraryRow(resource, record, view);
-  view.rows.set(resource, record);
-  return row;
+  return { resource, row, item, paintStar };
 }
 
 async function acceptResourceEdit(id, result, savedNotice, draftNotice) {

@@ -376,9 +376,9 @@ export function applyObservedPreviewScroll(mount, root, session, offsets) {
   return runtime && runtime.session === session ? runtime.applyObservedScroll?.(root, offsets) : undefined;
 }
 
-export function applyObservedPreviewButtons(mount, root, session, buttons) {
+export function applyObservedPreviewButtons(mount, root, session, buttons, scroll) {
   const runtime = previewControllers.get(mount);
-  return runtime && runtime.session === session ? runtime.applyObservedButtons?.(root, buttons) : undefined;
+  return runtime && runtime.session === session ? runtime.applyObservedButtons?.(root, buttons, scroll) : undefined;
 }
 
 export function previewScrollOffsets(mount) {
@@ -3751,7 +3751,7 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
   const sceneColor = (value, fallback, opacity) => paint(value, fallback, opacity, linear && toLinearColor);
   const observation = options.observation;
   const observedControllers = new Map(observation?.controllers);
-  const observedButtons = new Map(observation?.buttons);
+  let observedButtons = new Map(observation?.buttons);
   const observedFrames = new Map(observation?.frames);
   const observedMovies = new Map(observation?.movies);
   const observedSkeletons = new Map(observation?.skeletons);
@@ -10827,11 +10827,25 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
     if (designImage && front) art.append(designImage);
   } else issue("component-root", t("Bu belgede FairyGUI bileşen kökü bulunamadı.", "No FairyGUI component root found in this document."), component?.root);
   let safeAreaGuide;
-  function applyObservedButtons(root, rows) {
+  function simpleHoverPath(group) {
+    // Only the changing control and its ancestors can clip its replacement.
+    // A hard ScrollPane clip stays in place, including its pixel-snapped input plane.
+    if (group.querySelector("[mask], [clip-path]")) return false;
+    for (let node = group; node !== art; node = node.parentNode) {
+      if (node.hasAttribute("mask")) return false;
+      if (!node.hasAttribute("clip-path")) continue;
+      if (node.parentNode === art && node.dataset.fairyLiveFrame === "") continue;
+      if (rectangularClips.get(node)?.paintPixels) continue;
+      if (node.hasAttribute("data-fairy-viewport-input") && rectangularClips.get(node.parentNode)?.paintPixels) continue;
+      return false;
+    }
+    return true;
+  }
+
+  function applyObservedButtons(root, rows, scroll) {
     if (!observation || !current() || !metadata.committed || root !== component.root || art.parentNode !== mount ||
         buttonPresses.size || blendInput || hasBlurCaptures || hasClipExemptArtwork || reverseStencils.size || comboPopup ||
-        art.querySelector("[mask]") || [...art.querySelectorAll("[clip-path]")].some(node =>
-          node.parentNode !== art || node.dataset.fairyLiveFrame !== "") || !Array.isArray(rows)) return;
+        !Array.isArray(rows) || rows.length !== observedButtons.size) return;
     const next = new Map();
     const scalar = value => {
       if (typeof value === "string") return { state: value, shadeApplied: false };
@@ -10840,22 +10854,21 @@ export async function renderPreview({ mount, component, loadComponent, catalog, 
           typeof value.state !== "string" || value.shadeApplied !== undefined && typeof value.shadeApplied !== "boolean") return;
       return { state: value.state, shadeApplied: value.shadeApplied === true };
     };
-    for (const row of rows) {
-      if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" || next.has(row[0]) || !scalar(row[1])) return;
-      next.set(...row);
-    }
-    if (next.size !== observedButtons.size || [...observedButtons.keys()].some(key => !next.has(key))) return;
     const changes = [];
-    for (const [key, value] of next) {
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" || next.has(row[0])) return;
+      const [key, value] = row;
       const before = scalar(observedButtons.get(key)), after = scalar(value);
-      if (!before) return;
+      if (!before || !after) return;
+      next.set(key, value);
       if (before.state === after.state && before.shadeApplied === after.shadeApplied) continue;
       const button = buttonTargets.get(key);
-      if (!button || !art.contains(button.group) || !button.canObserveHover(after)) return;
+      if (!button || !art.contains(button.group) || !button.canObserveHover(after) || !simpleHoverPath(button.group)) return;
       changes.push([button, after]);
     }
-    observedButtons.clear();
-    for (const [key, value] of next) observedButtons.set(key, value);
+    // Validate both parts before changing any button. Scroll also preflights every pane.
+    if (scroll !== undefined && !applyObservedScroll(root, scroll)) return;
+    observedButtons = next;
     for (const [button, value] of changes) button.observeHover(value);
     return metadata;
   }
