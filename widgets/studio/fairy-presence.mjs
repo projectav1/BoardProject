@@ -385,7 +385,8 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
       readNetworkRetry = false;
     }
     const last = lastRequestCanYield && workQueued ? lastUpdateRequest : lastRequest;
-    const scrolling = sharesObservationDelta && (liveSample?.scroll || outgoing.some(isPlayScroll));
+    const scrolling = (sharesObservationDelta && (liveSample?.scroll || outgoing.some(isPlayScroll))) ||
+      (sharesSceneDelta && liveSample?.panels && !liveSample.scroll);
     const spacing = presenceVersion === undefined ? interval : scrolling ? scrollInterval : liveInterval;
     timer = setTimeout(sync, Math.max(delay, last + spacing - now, retryAt - now));
   }
@@ -408,34 +409,51 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   }
 
   function queueLiveSample(read) {
-    if (liveSample && !liveSample.scroll && liveSample.read === read) return;
+    if (liveSample?.read === read) return;
     if ((context() || null) !== scope) refresh();
     if (!scope || publicationBlocked) return;
+    // A full motion sample includes both panel and Play scroll positions.
     liveSample = { read };
     schedule(0, "update");
   }
 
   function queueLiveScroll(read) {
-    // A pending motion snapshot already reads the latest offsets alongside its other changes.
-    if (liveSample && (!liveSample.scroll || liveSample.read === read)) return;
+    if (liveSample?.read || liveSample?.scroll === read) return;
     if ((context() || null) !== scope) refresh();
     const options = publication?.scene?.options;
     if (!scope || publicationBlocked || watched || options?.playing !== true || !options.observation) return;
-    liveSample = { read, scroll: true };
+    liveSample = { ...liveSample, scroll: read };
     schedule(0, "update");
   }
 
-  function updateLiveScroll(read) {
-    const { scene } = publication;
+  function queueLivePanelScroll(read) {
+    if (liveSample?.read || liveSample?.panels === read) return true;
+    if ((context() || null) !== scope) refresh();
+    if (!scope || publicationBlocked || watched || !publication?.scene?.panels) return false;
+    liveSample = { ...liveSample, panels: read };
+    schedule(0, "update");
+    return true;
+  }
+
+  function withPlayScroll(scene, read) {
     const rows = read(scene.options.playSession);
-    if (!Array.isArray(rows)) return;
+    if (!Array.isArray(rows)) return scene;
     const previous = scene.options.observation.scroll;
     if (previous?.length === rows.length && rows.every(([key, [x, y]], index) =>
-      previous[index][0] === key && previous[index][1][0] === x && previous[index][1][1] === y)) return;
-    // Detach the mutable offsets while retaining the rest of the committed Play scene.
+      previous[index][0] === key && previous[index][1][0] === x && previous[index][1][1] === y)) return scene;
+    // Detach mutable Play offsets while retaining the rest of the committed scene.
     const scroll = rows.map(([key, [x, y]]) => [key, [x, y]]);
-    const next = patchLiveScene(scene, { observationDelta: { scroll } });
-    publication = { ...publication, version: ++liveVersion, scene: next };
+    return patchLiveScene(scene, { observationDelta: { scroll } });
+  }
+
+  function updateLiveScroll({ scroll, panels }) {
+    const { scene } = publication;
+    let next = scroll ? withPlayScroll(scene, scroll) : scene;
+    // Read the latest immutable panel window only when the transport is ready.
+    // Merge with any Play movement in this sample and retain the session metadata.
+    const nextPanels = panels?.();
+    if (nextPanels && nextPanels !== scene.panels) next = { ...next, panels: nextPanels };
+    if (next !== scene) publication = { ...publication, version: ++liveVersion, scene: next };
   }
 
   function updateLive(nextScene, dirty = false, tooltip = null) {
@@ -463,7 +481,7 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     const next = scope && typeof id === "string" && id ? id : null;
     if ((watched?.id ?? null) === next) return;
     stopPresenceStream();
-    if (liveSample?.scroll) liveSample = undefined;
+    if (liveSample && !liveSample.read) liveSample = undefined;
     outgoing.length = 0;
     pendingInteraction = undefined;
     watched = next ? { id: next, version: 0 } : undefined;
@@ -639,12 +657,12 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
     if (!url || pending) return;
     if ((context() || null) !== scope) { refresh(); return; }
     if (liveSample) {
-      const { read, scroll } = liveSample;
+      const sample = liveSample;
       liveSample = undefined;
       try {
-        if (scroll) updateLiveScroll(read);
+        if (!sample.read) updateLiveScroll(sample);
         else {
-          const snapshot = read();
+          const snapshot = sample.read();
           if (snapshot) updateLive(...snapshot);
         }
       } catch (error) {
@@ -919,5 +937,5 @@ export function installCanvasPresence({ viewport, scene, context, request, follo
   window.addEventListener("blur", stopPointer);
   window.addEventListener("pagehide", () => { away = true; refresh(); });
   window.addEventListener("pageshow", () => { away = false; refresh(); });
-  return { refresh, position, publishLive, queueLiveSample, queueLiveScroll, publishGesture, watchLive, interact, movieAge };
+  return { refresh, position, publishLive, queueLiveSample, queueLiveScroll, queueLivePanelScroll, publishGesture, watchLive, interact, movieAge };
 }

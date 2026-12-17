@@ -384,7 +384,7 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
     source.addEventListener("toggle", changed, true);
     target?.addEventListener("scroll", () => {
       part.scrolled = true;
-      if (!part.mirror) onPublish?.();
+      if (!part.mirror) onPublish?.("scroll");
       if (menu) positionMenu();
     }, { passive: true });
     if (target && win.ResizeObserver) new win.ResizeObserver(changed).observe(target);
@@ -650,8 +650,9 @@ export function installFairyLivePanels({ document, onPublish, onInteract, onLayo
   function publishPopupScroll(active) {
     const anchor = popupScrollAnchor(active);
     if (active.scrollAnchor?.every((value, index) => value === anchor[index])) return;
+    const opening = !active.scrollAnchor;
     active.scrollAnchor = anchor;
-    onPublish?.();
+    onPublish?.(opening ? "open" : "scroll");
   }
 
   function syncPopupScroll(payload, layoutChanged) {

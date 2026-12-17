@@ -267,7 +267,7 @@ function liveViewContext() {
 
 const livePanels = installFairyLivePanels({
   document, canEdit: () => editable(),
-  onPublish: queueLiveCanvas,
+  onPublish: queueLivePanels,
   onInteract: (action) => canvasLiveView.interact(action),
   onPopupLayout: () => canvasPresence.position(),
   onLayout: () => { updatePanelToggles(); canvasPresence.position(); },
@@ -1265,7 +1265,11 @@ function publishLiveCanvas() {
 }
 
 function hasPublishedPlay() {
-  return playSession && current && lastLivePaint?.owner === current && lastLivePaint.playToken === playSession.token &&
+  return playSession && hasPublishedCanvas() && lastLivePaint.playToken === playSession.token;
+}
+
+function hasPublishedCanvas() {
+  return current && lastLivePaint?.owner === current &&
     publishedCanvas?.owner === current && publishedCanvas.workspaceId === workspace?.id;
 }
 
@@ -1286,6 +1290,19 @@ function readLiveScroll(playToken) {
 function queueLiveScroll() {
   // A pending full publication samples the final offsets along with the controller and panels.
   if (!pendingLiveFrame && !pendingLivePublish) canvasPresence.queueLiveScroll(readLiveScroll);
+}
+
+function readLivePanelScroll() {
+  // An edit may have queued a full frame while the prior request was in flight.
+  if (!pendingLiveFrame && !pendingLivePublish && hasPublishedCanvas() && editable() && !canvasLiveView.followedCanvas()) {
+    return livePanels.snapshot();
+  }
+}
+
+function queueLivePanels(change) {
+  if (pendingLiveFrame || pendingLivePublish) return;
+  // Until the first scene has been published there is no safe base for a panel update.
+  if (change !== "scroll" || !canvasPresence.queueLivePanelScroll(readLivePanelScroll)) queueLiveCanvas();
 }
 
 function queueLiveCanvas() {
